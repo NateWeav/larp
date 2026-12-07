@@ -23,6 +23,43 @@ pub struct Instance {
     pub win32_surface: bool,
     pub swapchain_colorspace: bool,
     pub debug_utils: bool,
+    /// With validation: the messenger that reports to `tracing`
+    /// ([`validation_errors`]).
+    messenger: Option<(ash::ext::debug_utils::Instance, vk::DebugUtilsMessengerEXT)>,
+}
+
+/// Errors the validation layer reported in this process: a test that ran
+/// with it asserts none.
+pub fn validation_errors() -> u64 {
+    VALIDATION_ERRORS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static VALIDATION_ERRORS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+unsafe extern "system" fn on_message(
+    severity: vk::DebugUtilsMessageSeverityFlagsEXT,
+    _kind: vk::DebugUtilsMessageTypeFlagsEXT,
+    data: *const vk::DebugUtilsMessengerCallbackDataEXT<'_>,
+    _user: *mut std::ffi::c_void,
+) -> vk::Bool32 {
+    // SAFETY: the layer hands a valid structure for the call's length.
+    let text = unsafe { data.as_ref() }
+        .and_then(|d| unsafe { d.message_as_c_str() })
+        .map(|m| m.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let error = severity.contains(vk::DebugUtilsMessageSeverityFlagsEXT::ERROR);
+    if error {
+        VALIDATION_ERRORS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    if !tracing::dispatcher::has_been_set() {
+        // A test without a subscriber: said where it is seen.
+        eprintln!("vulkan validation: {text}");
+    } else if error {
+        tracing::error!("vulkan validation: {text}");
+    } else {
+        tracing::warn!("vulkan validation: {text}");
+    }
+    vk::FALSE
 }
 
 /// Who compiles for an adapter: the card, its driver and the driver's own
@@ -168,6 +205,23 @@ impl Instance {
         // SAFETY: `info` and all it points to live across the call.
         let raw =
             unsafe { entry.create_instance(&info, None) }.context("vkCreateInstance failed")?;
+        let messenger = (validation && debug_utils).then(|| {
+            let utils = ash::ext::debug_utils::Instance::new(&entry, &raw);
+            let info = vk::DebugUtilsMessengerCreateInfoEXT::default()
+                .message_severity(
+                    vk::DebugUtilsMessageSeverityFlagsEXT::ERROR
+                        | vk::DebugUtilsMessageSeverityFlagsEXT::WARNING,
+                )
+                .message_type(
+                    vk::DebugUtilsMessageTypeFlagsEXT::VALIDATION
+                        | vk::DebugUtilsMessageTypeFlagsEXT::PERFORMANCE,
+                )
+                .pfn_user_callback(Some(on_message));
+            // SAFETY: a live instance made with the extension.
+            unsafe { utils.create_debug_utils_messenger(&info, None) }
+                .ok()
+                .map(|m| (utils, m))
+        });
         Ok(Self {
             _entry: entry,
             raw,
@@ -175,6 +229,7 @@ impl Instance {
             win32_surface,
             swapchain_colorspace,
             debug_utils,
+            messenger: messenger.flatten(),
         })
     }
 
@@ -423,6 +478,10 @@ impl Instance {
 
 impl Drop for Instance {
     fn drop(&mut self) {
+        if let Some((utils, m)) = self.messenger.take() {
+            // SAFETY: made from this instance, which is still alive.
+            unsafe { utils.destroy_debug_utils_messenger(m, None) };
+        }
         // SAFETY: devices made from the instance hold it ([`crate::Device`]),
         // so none is left when this runs.
         unsafe { self.raw.destroy_instance(None) };
