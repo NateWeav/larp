@@ -1,0 +1,1331 @@
+//! Root signatures, pipeline states and compute on lists, against D3D12:
+//! each body runs on a real D3D12 device and on ours (`d3d12_common`), the
+//! same computation written in HLSL for the one and in SPIR-V laid out as
+//! `larp-bind` says for the other, and what they compute must match. What
+//! only ours can be asked (refusals, the engine's counts) runs on ours
+//! alone.
+
+mod d3d12_common;
+
+use d3d12_common::pipelines::*;
+use d3d12_common::*;
+use windows::Win32::Foundation::{D3D12_ERROR_DRIVER_VERSION_MISMATCH, E_INVALIDARG};
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::*;
+use windows_core::Interface;
+
+const N: usize = 256;
+const GROUPS: u32 = (N / 64) as u32;
+
+fn input(seed: u32) -> Vec<u32> {
+    (0..N as u32)
+        .map(|i| i.wrapping_mul(2_654_435_761).rotate_left(seed) % 100_000)
+        .collect()
+}
+
+// ---------------------------------------------------------------------
+// Shaders.
+
+/// The opening every compute module shares: 64 lanes, the global
+/// invocation id, the notes.
+fn compute_head(capabilities: &str, addressing: &str, interface: &str, notes: &str) -> String {
+    format!(
+        "OpCapability Shader
+{capabilities}
+OpMemoryModel {addressing} GLSL450
+OpEntryPoint GLCompute %main \"main\" %gid {interface}
+OpExecutionMode %main LocalSize 64 1 1
+{notes}
+OpDecorate %gid BuiltIn GlobalInvocationId
+OpDecorate %arr ArrayStride 4
+OpDecorate %Buf Block
+OpMemberDecorate %Buf 0 Offset 0
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%uint = OpTypeInt 32 0
+%v3uint = OpTypeVector %uint 3
+%arr = OpTypeRuntimeArray %uint
+%Buf = OpTypeStruct %arr
+%pIn = OpTypePointer Input %v3uint
+%gid = OpVariable %pIn Input
+%c0 = OpConstant %uint 0
+%c1 = OpConstant %uint 1
+%c2 = OpConstant %uint 2
+%c3 = OpConstant %uint 3
+%c4 = OpConstant %uint 4
+"
+    )
+}
+
+/// `dst[i] = src[i] * k + b` with root constants `k, b` (2 dwords), a root
+/// SRV and a root UAV: the block is 24 bytes, the views by address.
+/// `extra` goes into the entry point (a static sampler's load); `plus`,
+/// where given, replaces the formula with `src[i] + k`.
+fn root_views_spirv(add: bool, sampler: bool) -> Vec<u8> {
+    let mut notes = String::from("OpModuleProcessed \"larp.block 24 0\"");
+    let mut interface = String::from("%pc");
+    if sampler {
+        notes.push_str("\nOpModuleProcessed \"larp.samplers 1\"");
+        interface.push_str(" %samp");
+    }
+    let mut text = compute_head(
+        "OpCapability PhysicalStorageBufferAddresses",
+        "PhysicalStorageBuffer64",
+        &interface,
+        &notes,
+    );
+    text.push_str(
+        "OpDecorate %Push Block
+OpMemberDecorate %Push 0 Offset 0
+OpMemberDecorate %Push 1 Offset 4
+OpMemberDecorate %Push 2 Offset 8
+OpMemberDecorate %Push 3 Offset 16
+%pBuf = OpTypePointer PhysicalStorageBuffer %Buf
+%pElem = OpTypePointer PhysicalStorageBuffer %uint
+%Push = OpTypeStruct %uint %uint %pBuf %pBuf
+%pPush = OpTypePointer PushConstant %Push
+%pPushU = OpTypePointer PushConstant %uint
+%pPushB = OpTypePointer PushConstant %pBuf
+%pc = OpVariable %pPush PushConstant
+",
+    );
+    if sampler {
+        text.push_str(
+            "OpDecorate %samp DescriptorSet 8
+OpDecorate %samp Binding 0
+%sampler = OpTypeSampler
+%pSampler = OpTypePointer UniformConstant %sampler
+%samp = OpVariable %pSampler UniformConstant
+",
+        );
+    }
+    text.push_str(
+        "%main = OpFunction %void None %fn
+%entry = OpLabel
+%id3 = OpLoad %v3uint %gid
+%i = OpCompositeExtract %uint %id3 0
+%pk = OpAccessChain %pPushU %pc %c0
+%k = OpLoad %uint %pk
+%pb = OpAccessChain %pPushU %pc %c1
+%b = OpLoad %uint %pb
+%psrc = OpAccessChain %pPushB %pc %c2
+%src = OpLoad %pBuf %psrc
+%pdst = OpAccessChain %pPushB %pc %c3
+%dst = OpLoad %pBuf %pdst
+%pin = OpAccessChain %pElem %src %c0 %i
+%x = OpLoad %uint %pin Aligned 4
+",
+    );
+    if sampler {
+        text.push_str("%s = OpLoad %sampler %samp\n");
+    }
+    if add {
+        text.push_str("%y = OpIAdd %uint %x %k\n");
+    } else {
+        text.push_str("%m = OpIMul %uint %x %k\n%y = OpIAdd %uint %m %b\n");
+    }
+    text.push_str(
+        "%pout = OpAccessChain %pElem %dst %c0 %i
+OpStore %pout %y Aligned 4
+OpReturn
+OpFunctionEnd
+",
+    );
+    spirv(&text)
+}
+
+const ROOT_VIEWS_HLSL: &str = "
+cbuffer C : register(b0) { uint k; uint b; };
+StructuredBuffer<uint> src : register(t0, space1);
+RWStructuredBuffer<uint> dst : register(u0, space1);
+SamplerState s0 : register(s0);
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) { dst[id.x] = FORMULA; }";
+
+fn root_views_code(add: bool, sampler: bool) -> Code {
+    let formula = if add {
+        "src[id.x] + k"
+    } else {
+        "src[id.x] * k + b"
+    };
+    Code {
+        hlsl: hlsl(&ROOT_VIEWS_HLSL.replace("FORMULA", formula), "cs_5_1"),
+        spirv: root_views_spirv(add, sampler),
+    }
+}
+
+/// `[k, b]` at `b0`, a root SRV at `t0 space1`, a root UAV at `u0 space1`.
+fn root_views_params() -> [D3D12_ROOT_PARAMETER1; 3] {
+    [
+        constants(0, 0, 2),
+        root_view(D3D12_ROOT_PARAMETER_TYPE_SRV, 0, 1),
+        root_view(D3D12_ROOT_PARAMETER_TYPE_UAV, 0, 1),
+    ]
+}
+
+/// The opening of a module that reads the view heap: set 5 (storage
+/// buffers), indices from the push constants, marked non-uniform (the
+/// device has `shaderStorageBufferArrayNonUniformIndexing`).
+fn heap_head(block: u32, push: &[u32]) -> String {
+    let mut text = compute_head(
+        "OpCapability ShaderNonUniform
+OpCapability RuntimeDescriptorArray
+OpCapability StorageBufferArrayNonUniformIndexing",
+        "Logical",
+        "%pc %heap",
+        &format!("OpModuleProcessed \"larp.block {block} 0\""),
+    );
+    text.push_str("OpDecorate %Push Block\n");
+    for (i, o) in push.iter().enumerate() {
+        text.push_str(&format!("OpMemberDecorate %Push {i} Offset {o}\n"));
+    }
+    text.push_str(&format!(
+        "OpDecorate %heap DescriptorSet 5
+OpDecorate %heap Binding 0
+%heapArr = OpTypeRuntimeArray %Buf
+%pHeap = OpTypePointer StorageBuffer %heapArr
+%pElem = OpTypePointer StorageBuffer %uint
+%Push = OpTypeStruct{}
+%pPush = OpTypePointer PushConstant %Push
+%pPushU = OpTypePointer PushConstant %uint
+%pc = OpVariable %pPush PushConstant
+%heap = OpVariable %pHeap StorageBuffer
+",
+        " %uint".repeat(push.len())
+    ));
+    text
+}
+
+/// `dst[i] = src[i] * k + b` through two tables of one view each: the
+/// block is `k, b`, then each table's heap index.
+fn one_view_tables_spirv() -> Vec<u8> {
+    let mut text = heap_head(16, &[0, 4, 8, 12]);
+    text.push_str(
+        "OpDecorate %is NonUniform
+OpDecorate %id NonUniform
+OpDecorate %pin NonUniform
+OpDecorate %pout NonUniform
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%id3 = OpLoad %v3uint %gid
+%i = OpCompositeExtract %uint %id3 0
+%pk = OpAccessChain %pPushU %pc %c0
+%k = OpLoad %uint %pk
+%pb = OpAccessChain %pPushU %pc %c1
+%b = OpLoad %uint %pb
+%pis = OpAccessChain %pPushU %pc %c2
+%is = OpLoad %uint %pis
+%pid = OpAccessChain %pPushU %pc %c3
+%id = OpLoad %uint %pid
+%pin = OpAccessChain %pElem %heap %is %c0 %i
+%x = OpLoad %uint %pin
+%m = OpIMul %uint %x %k
+%y = OpIAdd %uint %m %b
+%pout = OpAccessChain %pElem %heap %id %c0 %i
+OpStore %pout %y
+OpReturn
+OpFunctionEnd
+",
+    );
+    spirv(&text)
+}
+
+const ONE_VIEW_TABLES_HLSL: &str = "
+cbuffer C : register(b0) { uint k; uint b; };
+StructuredBuffer<uint> src : register(t0);
+RWStructuredBuffer<uint> dst : register(u0);
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) { dst[id.x] = src[id.x] * k + b; }";
+
+/// `d[i] = s0[i] * k + s1[i] + b` through one table of three views (two
+/// shader resource views, then an unordered access view): the block is
+/// `k, b` and the table's heap index; the views are at that index and
+/// the two after it.
+fn wide_table_spirv() -> Vec<u8> {
+    let mut text = heap_head(12, &[0, 4, 8]);
+    text.push_str(
+        "OpDecorate %base NonUniform
+OpDecorate %next NonUniform
+OpDecorate %last NonUniform
+OpDecorate %p0 NonUniform
+OpDecorate %p1 NonUniform
+OpDecorate %pout NonUniform
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%id3 = OpLoad %v3uint %gid
+%i = OpCompositeExtract %uint %id3 0
+%pk = OpAccessChain %pPushU %pc %c0
+%k = OpLoad %uint %pk
+%pb = OpAccessChain %pPushU %pc %c1
+%b = OpLoad %uint %pb
+%pbase = OpAccessChain %pPushU %pc %c2
+%base = OpLoad %uint %pbase
+%next = OpIAdd %uint %base %c1
+%last = OpIAdd %uint %base %c2
+%p0 = OpAccessChain %pElem %heap %base %c0 %i
+%x0 = OpLoad %uint %p0
+%p1 = OpAccessChain %pElem %heap %next %c0 %i
+%x1 = OpLoad %uint %p1
+%m = OpIMul %uint %x0 %k
+%s = OpIAdd %uint %m %x1
+%y = OpIAdd %uint %s %b
+%pout = OpAccessChain %pElem %heap %last %c0 %i
+OpStore %pout %y
+OpReturn
+OpFunctionEnd
+",
+    );
+    spirv(&text)
+}
+
+const WIDE_TABLE_HLSL: &str = "
+cbuffer C : register(b0) { uint k; uint b; };
+StructuredBuffer<uint> s0 : register(t0);
+StructuredBuffer<uint> s1 : register(t1);
+RWStructuredBuffer<uint> d : register(u0);
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) { d[id.x] = s0[id.x] * k + s1[id.x] + b; }";
+
+/// Twenty pairs of a root constant and a root view, then four
+/// constants: 64 dwords of root signature, 336 bytes of block, past the
+/// compute stage's 256 bytes of push constants. `dst[i] = src[i] * k0 +
+/// k1 + last[i % 4]`, with `dst` pair 0's view and `src` pair 1's.
+fn indirect_params() -> Vec<D3D12_ROOT_PARAMETER1> {
+    let mut p = Vec::new();
+    for j in 0..20 {
+        p.push(constants(j, 0, 1));
+        p.push(root_view(
+            if j % 2 == 0 {
+                D3D12_ROOT_PARAMETER_TYPE_UAV
+            } else {
+                D3D12_ROOT_PARAMETER_TYPE_SRV
+            },
+            j,
+            1,
+        ));
+    }
+    p.push(constants(20, 0, 4));
+    p
+}
+
+fn indirect_spirv() -> Vec<u8> {
+    let mut text = compute_head(
+        "OpCapability PhysicalStorageBufferAddresses",
+        "PhysicalStorageBuffer64",
+        "%pc",
+        "OpModuleProcessed \"larp.block 336 1\"",
+    );
+    text.push_str(
+        "OpDecorate %Push Block
+OpMemberDecorate %Push 0 Offset 0
+OpDecorate %Args Block
+OpMemberDecorate %Args 0 Offset 0
+OpMemberDecorate %Args 1 Offset 8
+OpMemberDecorate %Args 2 Offset 16
+OpMemberDecorate %Args 3 Offset 24
+OpMemberDecorate %Args 4 Offset 320
+OpDecorate %last4 ArrayStride 4
+%last4 = OpTypeArray %uint %c4
+%pBuf = OpTypePointer PhysicalStorageBuffer %Buf
+%pElem = OpTypePointer PhysicalStorageBuffer %uint
+%Args = OpTypeStruct %uint %pBuf %uint %pBuf %last4
+%pArgs = OpTypePointer PhysicalStorageBuffer %Args
+%pArgsB = OpTypePointer PhysicalStorageBuffer %pBuf
+%Push = OpTypeStruct %pArgs
+%pPush = OpTypePointer PushConstant %Push
+%pPushA = OpTypePointer PushConstant %pArgs
+%pc = OpVariable %pPush PushConstant
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%id3 = OpLoad %v3uint %gid
+%i = OpCompositeExtract %uint %id3 0
+%pa = OpAccessChain %pPushA %pc %c0
+%args = OpLoad %pArgs %pa
+%pk0 = OpAccessChain %pElem %args %c0
+%k0 = OpLoad %uint %pk0 Aligned 4
+%pdst = OpAccessChain %pArgsB %args %c1
+%dst = OpLoad %pBuf %pdst Aligned 8
+%pk1 = OpAccessChain %pElem %args %c2
+%k1 = OpLoad %uint %pk1 Aligned 4
+%psrc = OpAccessChain %pArgsB %args %c3
+%src = OpLoad %pBuf %psrc Aligned 8
+%j = OpUMod %uint %i %c4
+%pl = OpAccessChain %pElem %args %c4 %j
+%l = OpLoad %uint %pl Aligned 4
+%pin = OpAccessChain %pElem %src %c0 %i
+%x = OpLoad %uint %pin Aligned 4
+%m = OpIMul %uint %x %k0
+%s = OpIAdd %uint %m %k1
+%y = OpIAdd %uint %s %l
+%pout = OpAccessChain %pElem %dst %c0 %i
+OpStore %pout %y Aligned 4
+OpReturn
+OpFunctionEnd
+",
+    );
+    spirv(&text)
+}
+
+const INDIRECT_HLSL: &str = "
+cbuffer A0 : register(b0) { uint k0; };
+cbuffer A1 : register(b1) { uint k1; };
+cbuffer L : register(b20) { uint4 last; };
+RWStructuredBuffer<uint> dst : register(u0, space1);
+StructuredBuffer<uint> src : register(t1, space1);
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    uint i = id.x;
+    dst[i] = src[i] * k0 + k1 + last[i % 4];
+}";
+
+// ---------------------------------------------------------------------
+// Compute.
+
+#[test]
+fn a_compute_pipeline_reads_and_writes_buffers_by_root_view_address_with_root_constants() {
+    let code = root_views_code(false, false);
+    let src = input(3);
+    let results = run(|host, device| {
+        let rs = root_signature(
+            device,
+            &root_views_params(),
+            &[],
+            D3D12_ROOT_SIGNATURE_FLAG_NONE,
+        );
+        let pso = compute_pso(device, &rs, code.on(host), &[]).unwrap_or_else(|e| {
+            panic!(
+                "a compute pipeline: {e}
+{}",
+                explain(device)
+            )
+        });
+        let a = upload(device, &src);
+        let out = output(device, N);
+        let (_allocator, l) = list(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+        // SAFETY: live objects; the arguments are those the root
+        // signature declares.
+        unsafe {
+            // The pipeline before the root signature, the arguments in
+            // an order of their own, one set twice: all is read at the
+            // dispatch. (D3D12 wants the root signature before its
+            // arguments.)
+            l.SetPipelineState(&pso);
+            l.SetComputeRootSignature(&rs);
+            l.SetComputeRootUnorderedAccessView(2, address(&a));
+            l.SetComputeRootUnorderedAccessView(2, address(&out));
+            l.SetComputeRoot32BitConstant(0, 3, 0);
+            l.SetComputeRoot32BitConstant(0, 7, 1);
+            l.SetComputeRootShaderResourceView(1, address(&a));
+            l.Dispatch(GROUPS, 1, 1);
+        }
+        finish(device, &l, &[(&out, N)]).remove(0)
+    });
+    if let Some(out) = same("root views", &results) {
+        let want: Vec<u32> = src.iter().map(|x| x * 3 + 7).collect();
+        assert_eq!(out, want);
+    }
+}
+
+#[test]
+fn a_compute_pipeline_reads_and_writes_through_one_view_tables_in_a_heap() {
+    let code = Code {
+        hlsl: hlsl(ONE_VIEW_TABLES_HLSL, "cs_5_1"),
+        spirv: one_view_tables_spirv(),
+    };
+    let src = input(5);
+    let results = run(|host, device| {
+        let srv = [range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0)];
+        let uav = [range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0)];
+        let params = [constants(0, 0, 2), table(&srv), table(&uav)];
+        let rs = root_signature(device, &params, &[], D3D12_ROOT_SIGNATURE_FLAG_NONE);
+        let pso = compute_pso(device, &rs, code.on(host), &[]).unwrap_or_else(|e| {
+            panic!(
+                "a compute pipeline: {e}
+{}",
+                explain(device)
+            )
+        });
+        let heap = view_heap(device, host, 16)?;
+        let a = upload(device, &src);
+        let out = output(device, N);
+        // The source at slot 9, the output at 2.
+        put_view(device, host, &heap, 9, &a, N as u32, false);
+        put_view(device, host, &heap, 2, &out, N as u32, true);
+        let (_allocator, l) = list(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+        // SAFETY: live objects; the handles lie in the heap set.
+        unsafe {
+            l.SetDescriptorHeaps(&heaps_of(&heap));
+            l.SetComputeRootSignature(&rs);
+            l.SetPipelineState(&pso);
+            l.SetComputeRoot32BitConstants(0, 2, [5u32, 11].as_ptr().cast(), 0);
+            l.SetComputeRootDescriptorTable(1, gpu_handle(device, &heap, 9));
+            l.SetComputeRootDescriptorTable(2, gpu_handle(device, &heap, 2));
+            l.Dispatch(GROUPS, 1, 1);
+        }
+        Some(finish(device, &l, &[(&out, N)]).remove(0))
+    });
+    let results: Vec<_> = results
+        .into_iter()
+        .filter_map(|(h, r)| Some((h, r?)))
+        .collect();
+    if let Some(out) = same("one-view tables", &results) {
+        let want: Vec<u32> = src.iter().map(|x| x * 5 + 11).collect();
+        assert_eq!(out, want);
+    }
+}
+
+#[test]
+fn a_table_of_several_views_is_read_from_the_heap_index_of_its_first() {
+    let code = Code {
+        hlsl: hlsl(WIDE_TABLE_HLSL, "cs_5_1"),
+        spirv: wide_table_spirv(),
+    };
+    let (x0, x1) = (input(7), input(11));
+    let results = run(|host, device| {
+        let ranges = [
+            range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2, 0, 0),
+            range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0),
+        ];
+        let params = [constants(0, 0, 2), table(&ranges)];
+        let rs = root_signature(device, &params, &[], D3D12_ROOT_SIGNATURE_FLAG_NONE);
+        let pso = compute_pso(device, &rs, code.on(host), &[]).unwrap_or_else(|e| {
+            panic!(
+                "a compute pipeline: {e}
+{}",
+                explain(device)
+            )
+        });
+        let heap = view_heap(device, host, 16)?;
+        let (a, b) = (upload(device, &x0), upload(device, &x1));
+        let out = output(device, N);
+        put_view(device, host, &heap, 3, &a, N as u32, false);
+        put_view(device, host, &heap, 4, &b, N as u32, false);
+        put_view(device, host, &heap, 5, &out, N as u32, true);
+        let (_allocator, l) = list(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+        // SAFETY: as above.
+        unsafe {
+            l.SetDescriptorHeaps(&heaps_of(&heap));
+            l.SetPipelineState(&pso);
+            l.SetComputeRootSignature(&rs);
+            l.SetComputeRootDescriptorTable(1, gpu_handle(device, &heap, 3));
+            l.SetComputeRoot32BitConstants(0, 2, [2u32, 9].as_ptr().cast(), 0);
+            l.Dispatch(GROUPS, 1, 1);
+        }
+        Some(finish(device, &l, &[(&out, N)]).remove(0))
+    });
+    let results: Vec<_> = results
+        .into_iter()
+        .filter_map(|(h, r)| Some((h, r?)))
+        .collect();
+    if let Some(out) = same("a table of three views", &results) {
+        let want: Vec<u32> = x0.iter().zip(&x1).map(|(a, b)| a * 2 + b + 9).collect();
+        assert_eq!(out, want);
+    }
+}
+
+#[test]
+fn a_block_past_the_push_constants_is_read_from_memory_by_its_address() {
+    let code = Code {
+        hlsl: hlsl(INDIRECT_HLSL, "cs_5_1"),
+        spirv: indirect_spirv(),
+    };
+    let src = input(13);
+    let results = run(|host, device| {
+        let rs = root_signature(
+            device,
+            &indirect_params(),
+            &[],
+            D3D12_ROOT_SIGNATURE_FLAG_NONE,
+        );
+        let pso = compute_pso(device, &rs, code.on(host), &[]).unwrap_or_else(|e| {
+            panic!(
+                "a compute pipeline: {e}
+{}",
+                explain(device)
+            )
+        });
+        let a = upload(device, &src);
+        let out = output(device, N);
+        let (_allocator, l) = list(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+        // SAFETY: live objects; every root view is given a live buffer.
+        unsafe {
+            l.SetComputeRootSignature(&rs);
+            l.SetPipelineState(&pso);
+            for j in 0..20u32 {
+                l.SetComputeRoot32BitConstant(2 * j, 1000 + j, 0);
+                if j % 2 == 0 {
+                    l.SetComputeRootUnorderedAccessView(2 * j + 1, address(&out));
+                } else {
+                    l.SetComputeRootShaderResourceView(2 * j + 1, address(&a));
+                }
+            }
+            l.SetComputeRoot32BitConstant(0, 4, 0);
+            l.SetComputeRoot32BitConstants(40, 4, [10u32, 20, 30, 40].as_ptr().cast(), 0);
+            l.Dispatch(GROUPS, 1, 1);
+        }
+        finish(device, &l, &[(&out, N)]).remove(0)
+    });
+    if let Some(out) = same("an indirect block", &results) {
+        let want: Vec<u32> = src
+            .iter()
+            .enumerate()
+            .map(|(i, x)| x * 4 + 1001 + [10, 20, 30, 40][i % 4])
+            .collect();
+        assert_eq!(out, want);
+    }
+}
+
+#[test]
+fn root_arguments_survive_a_pipeline_change_with_the_same_root_signature() {
+    let (scale, add) = (root_views_code(false, false), root_views_code(true, false));
+    let src = input(17);
+    let results = run(|host, device| {
+        let rs = root_signature(
+            device,
+            &root_views_params(),
+            &[],
+            D3D12_ROOT_SIGNATURE_FLAG_NONE,
+        );
+        let a_pso = compute_pso(device, &rs, scale.on(host), &[]).unwrap_or_else(|e| {
+            panic!(
+                "a compute pipeline: {e}
+{}",
+                explain(device)
+            )
+        });
+        let b_pso = compute_pso(device, &rs, add.on(host), &[]).unwrap_or_else(|e| {
+            panic!(
+                "a compute pipeline: {e}
+{}",
+                explain(device)
+            )
+        });
+        let a = upload(device, &src);
+        let (out_a, out_b) = (output(device, N), output(device, N));
+        let (_allocator, l) = list(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+        // SAFETY: as above.
+        unsafe {
+            l.SetComputeRootSignature(&rs);
+            l.SetComputeRoot32BitConstants(0, 2, [6u32, 1].as_ptr().cast(), 0);
+            l.SetComputeRootShaderResourceView(1, address(&a));
+            l.SetComputeRootUnorderedAccessView(2, address(&out_a));
+            l.SetPipelineState(&a_pso);
+            l.Dispatch(GROUPS, 1, 1);
+            // Another pipeline, the same root signature set again: the
+            // constants and the source stay, the output alone changes.
+            l.SetPipelineState(&b_pso);
+            l.SetComputeRootSignature(&rs);
+            l.SetComputeRootUnorderedAccessView(2, address(&out_b));
+            l.Dispatch(GROUPS, 1, 1);
+        }
+        finish(device, &l, &[(&out_a, N), (&out_b, N)])
+    });
+    if let Some(out) = same("two pipelines, one root signature", &results) {
+        assert_eq!(out[0], src.iter().map(|x| x * 6 + 1).collect::<Vec<_>>());
+        assert_eq!(out[1], src.iter().map(|x| x + 6).collect::<Vec<_>>());
+    }
+}
+
+#[test]
+fn a_pipeline_with_a_static_sampler_binds_it_and_dispatches() {
+    let code = root_views_code(false, true);
+    let src = input(19);
+    let results = run(|host, device| {
+        let rs = root_signature(
+            device,
+            &root_views_params(),
+            &[static_sampler(0)],
+            D3D12_ROOT_SIGNATURE_FLAG_NONE,
+        );
+        let pso = compute_pso(device, &rs, code.on(host), &[]).unwrap_or_else(|e| {
+            panic!(
+                "a compute pipeline: {e}
+{}",
+                explain(device)
+            )
+        });
+        let a = upload(device, &src);
+        let out = output(device, N);
+        let (_allocator, l) = list(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+        // SAFETY: as above.
+        unsafe {
+            l.SetComputeRootSignature(&rs);
+            l.SetPipelineState(&pso);
+            l.SetComputeRoot32BitConstants(0, 2, [2u32, 3].as_ptr().cast(), 0);
+            l.SetComputeRootShaderResourceView(1, address(&a));
+            l.SetComputeRootUnorderedAccessView(2, address(&out));
+            l.Dispatch(GROUPS, 1, 1);
+        }
+        finish(device, &l, &[(&out, N)]).remove(0)
+    });
+    if let Some(out) = same("a static sampler", &results) {
+        assert_eq!(out, src.iter().map(|x| x * 2 + 3).collect::<Vec<_>>());
+    }
+}
+
+// ---------------------------------------------------------------------
+// Graphics pipelines (made, not drawn: render targets are the textures
+// part's).
+
+const VS_HLSL: &str =
+    "float4 main(float2 p : POSITION) : SV_Position { return float4(p, 0.5, 1); }";
+const VS_WGSL: &str = "@vertex fn main(@location(0) p: vec2<f32>) -> @builtin(position) vec4<f32> {
+    return vec4<f32>(p, 0.5, 1.0);
+}";
+const GS_HLSL: &str = "
+struct V { float4 p : SV_Position; };
+[maxvertexcount(3)]
+void main(triangle V v[3], inout TriangleStream<V> s) { s.Append(v[0]); s.Append(v[1]); s.Append(v[2]); }";
+const GS_SPIRV: &str = "OpCapability Geometry
+OpMemoryModel Logical GLSL450
+OpEntryPoint Geometry %main \"main\" %in %out
+OpExecutionMode %main Triangles
+OpExecutionMode %main Invocations 1
+OpExecutionMode %main OutputTriangleStrip
+OpExecutionMode %main OutputVertices 3
+OpDecorate %in BuiltIn Position
+OpDecorate %out BuiltIn Position
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%float = OpTypeFloat 32
+%v4 = OpTypeVector %float 4
+%uint = OpTypeInt 32 0
+%c0 = OpConstant %uint 0
+%c1 = OpConstant %uint 1
+%c2 = OpConstant %uint 2
+%c3 = OpConstant %uint 3
+%arr3 = OpTypeArray %v4 %c3
+%pInArr = OpTypePointer Input %arr3
+%pInV = OpTypePointer Input %v4
+%pOut = OpTypePointer Output %v4
+%in = OpVariable %pInArr Input
+%out = OpVariable %pOut Output
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%p0 = OpAccessChain %pInV %in %c0
+%v0 = OpLoad %v4 %p0
+OpStore %out %v0
+OpEmitVertex
+%p1 = OpAccessChain %pInV %in %c1
+%v1 = OpLoad %v4 %p1
+OpStore %out %v1
+OpEmitVertex
+%p2 = OpAccessChain %pInV %in %c2
+%v2 = OpLoad %v4 %p2
+OpStore %out %v2
+OpEmitVertex
+OpEndPrimitive
+OpReturn
+OpFunctionEnd
+";
+
+fn vertex() -> Code {
+    Code {
+        hlsl: hlsl(VS_HLSL, "vs_5_1"),
+        spirv: wgsl(VS_WGSL, &["larp.in 0 0 POSITION"]),
+    }
+}
+
+fn pixel(color: [f32; 3]) -> Code {
+    let [r, g, b] = color;
+    Code {
+        hlsl: hlsl(
+            &format!("float4 main() : SV_Target {{ return float4({r:?}, {g:?}, {b:?}, 1); }}"),
+            "ps_5_1",
+        ),
+        spirv: wgsl(
+            &format!(
+                "@fragment fn main() -> @location(0) vec4<f32> {{ return vec4<f32>({r:?}, {g:?}, {b:?}, 1.0); }}"
+            ),
+            &[],
+        ),
+    }
+}
+
+fn geometry() -> Code {
+    Code {
+        hlsl: hlsl(GS_HLSL, "gs_5_1"),
+        spirv: spirv(GS_SPIRV),
+    }
+}
+
+/// `POSITION`, two floats in slot 0.
+fn position() -> [D3D12_INPUT_ELEMENT_DESC; 1] {
+    [D3D12_INPUT_ELEMENT_DESC {
+        SemanticName: windows_core::PCSTR(c"POSITION".as_ptr().cast()),
+        SemanticIndex: 0,
+        Format: DXGI_FORMAT_R32G32_FLOAT,
+        InputSlot: 0,
+        AlignedByteOffset: 0,
+        InputSlotClass: D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,
+        InstanceDataStepRate: 0,
+    }]
+}
+
+fn graphics_root(device: &ID3D12Device) -> ID3D12RootSignature {
+    root_signature(
+        device,
+        &[],
+        &[],
+        D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT,
+    )
+}
+
+/// A graphics pipeline of `vs` and `ps` drawing triangles to one
+/// `R8G8B8A8_UNORM` target, no depth.
+fn graphics_pso(
+    device: &ID3D12Device,
+    host: Host,
+    rs: &ID3D12RootSignature,
+    vs: &Code,
+    ps: &Code,
+) -> windows_core::Result<ID3D12PipelineState> {
+    let elements = position();
+    let mut formats = [DXGI_FORMAT_UNKNOWN; 8];
+    formats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+        pRootSignature: std::mem::ManuallyDrop::new(Some(rs.clone())),
+        VS: vs.bytecode(host),
+        PS: ps.bytecode(host),
+        BlendState: blend(false),
+        SampleMask: u32::MAX,
+        RasterizerState: D3D12_RASTERIZER_DESC {
+            FillMode: D3D12_FILL_MODE_SOLID,
+            CullMode: D3D12_CULL_MODE_NONE,
+            DepthClipEnable: true.into(),
+            ..Default::default()
+        },
+        InputLayout: D3D12_INPUT_LAYOUT_DESC {
+            pInputElementDescs: elements.as_ptr(),
+            NumElements: 1,
+        },
+        PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+        NumRenderTargets: 1,
+        RTVFormats: formats,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        ..Default::default()
+    };
+    // SAFETY: the description points at live data.
+    let made = unsafe { device.CreateGraphicsPipelineState(&desc) };
+    drop(std::mem::ManuallyDrop::into_inner(desc.pRootSignature));
+    made
+}
+
+fn blend(on: bool) -> D3D12_BLEND_DESC {
+    let rt = D3D12_RENDER_TARGET_BLEND_DESC {
+        BlendEnable: on.into(),
+        LogicOpEnable: false.into(),
+        SrcBlend: if on {
+            D3D12_BLEND_SRC_ALPHA
+        } else {
+            D3D12_BLEND_ONE
+        },
+        DestBlend: if on {
+            D3D12_BLEND_INV_SRC_ALPHA
+        } else {
+            D3D12_BLEND_ZERO
+        },
+        BlendOp: D3D12_BLEND_OP_ADD,
+        SrcBlendAlpha: D3D12_BLEND_ONE,
+        DestBlendAlpha: D3D12_BLEND_ZERO,
+        BlendOpAlpha: D3D12_BLEND_OP_ADD,
+        LogicOp: D3D12_LOGIC_OP_NOOP,
+        RenderTargetWriteMask: D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8,
+    };
+    D3D12_BLEND_DESC {
+        AlphaToCoverageEnable: false.into(),
+        IndependentBlendEnable: false.into(),
+        RenderTarget: [rt; 8],
+    }
+}
+
+#[test]
+fn two_pipelines_sharing_a_vertex_shader_compile_it_once() {
+    let (vs, red, green) = (vertex(), pixel([1.0, 0.0, 0.0]), pixel([0.0, 1.0, 0.0]));
+    let results = run(|host, device| {
+        let rs = graphics_root(device);
+        let a = graphics_pso(device, host, &rs, &vs, &red);
+        let b = graphics_pso(device, host, &rs, &vs, &green);
+        if host == Host::Vulkan {
+            let c = larp_vk::d3d12::pso::engine_counts(device).expect("our device");
+            let pre = larp_vk::pipeline::Part::PreRaster.index();
+            let frag = larp_vk::pipeline::Part::Fragment.index();
+            assert_eq!(
+                c.libraries[pre].n(),
+                1,
+                "the vertex shader's library, made once"
+            );
+            assert_eq!(
+                c.libraries_reused[pre], 1,
+                "and taken by the second pipeline"
+            );
+            assert_eq!(c.libraries[frag].n(), 2, "a library for each pixel shader");
+        }
+        (a.is_ok(), b.is_ok())
+    });
+    same("two pipelines made", &results);
+    for (host, made) in results {
+        assert_eq!(made, (true, true), "on {host:?}");
+    }
+}
+
+#[test]
+fn pipelines_are_made_from_eight_threads_at_once() {
+    let (vs, ps) = (vertex(), [pixel([1.0, 0.0, 0.0]), pixel([0.0, 0.0, 1.0])]);
+    let cs = [root_views_code(false, false), root_views_code(true, false)];
+    let results = run(|host, device| {
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|s| {
+            let threads: Vec<_> = (0..8)
+                .map(|t| {
+                    let (start, vs, ps, cs) = (&start, &vs, &ps, &cs);
+                    s.spawn(move || {
+                        let compute_rs = root_signature(
+                            device,
+                            &root_views_params(),
+                            &[],
+                            D3D12_ROOT_SIGNATURE_FLAG_NONE,
+                        );
+                        let rs = graphics_root(device);
+                        start.wait();
+                        let c = compute_pso(device, &compute_rs, cs[t % 2].on(host), &[]);
+                        let g = graphics_pso(device, host, &rs, vs, &ps[t / 4]);
+                        c.is_ok() && g.is_ok()
+                    })
+                })
+                .collect();
+            threads
+                .into_iter()
+                .map(|t| t.join().expect("a thread"))
+                .collect::<Vec<_>>()
+        })
+    });
+    if let Some(made) = same("pipelines made from eight threads", &results) {
+        assert!(made.iter().all(|&m| m));
+    }
+}
+
+/// A subobject of a stream, as `d3dx12.h` and `larp-gpu` lay one out.
+#[repr(C, align(8))]
+struct Sub<T>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE, T);
+
+/// A stream with every subobject `larp-gpu` passes for a graphics
+/// pipeline with a geometry stage, depth bounds and a cached blob.
+#[repr(C)]
+struct Stream {
+    root: Sub<*mut core::ffi::c_void>,
+    vs: Sub<D3D12_SHADER_BYTECODE>,
+    ps: Sub<D3D12_SHADER_BYTECODE>,
+    gs: Sub<D3D12_SHADER_BYTECODE>,
+    blend: Sub<D3D12_BLEND_DESC>,
+    mask: Sub<u32>,
+    raster: Sub<D3D12_RASTERIZER_DESC>,
+    depth: Sub<D3D12_DEPTH_STENCIL_DESC1>,
+    input: Sub<D3D12_INPUT_LAYOUT_DESC>,
+    strip_cut: Sub<D3D12_INDEX_BUFFER_STRIP_CUT_VALUE>,
+    topology: Sub<D3D12_PRIMITIVE_TOPOLOGY_TYPE>,
+    targets: Sub<D3D12_RT_FORMAT_ARRAY>,
+    dsv: Sub<DXGI_FORMAT>,
+    samples: Sub<DXGI_SAMPLE_DESC>,
+    node_mask: Sub<u32>,
+    flags: Sub<D3D12_PIPELINE_STATE_FLAGS>,
+    cached: Sub<D3D12_CACHED_PIPELINE_STATE>,
+}
+
+/// The same with the plain depth-stencil description and no geometry
+/// stage, as a pipeline without depth bounds has it.
+#[repr(C)]
+struct PlainStream {
+    root: Sub<*mut core::ffi::c_void>,
+    vs: Sub<D3D12_SHADER_BYTECODE>,
+    ps: Sub<D3D12_SHADER_BYTECODE>,
+    depth: Sub<D3D12_DEPTH_STENCIL_DESC>,
+    input: Sub<D3D12_INPUT_LAYOUT_DESC>,
+    topology: Sub<D3D12_PRIMITIVE_TOPOLOGY_TYPE>,
+    targets: Sub<D3D12_RT_FORMAT_ARRAY>,
+    dsv: Sub<DXGI_FORMAT>,
+}
+
+fn create_stream<S>(
+    device: &ID3D12Device,
+    stream: &mut S,
+) -> windows_core::Result<ID3D12PipelineState> {
+    let device2: ID3D12Device2 = device.cast()?;
+    let desc = D3D12_PIPELINE_STATE_STREAM_DESC {
+        SizeInBytes: size_of::<S>(),
+        pPipelineStateSubobjectStream: std::ptr::from_mut(stream).cast(),
+    };
+    // SAFETY: the stream holds whole subobjects pointing at live data.
+    unsafe { device2.CreatePipelineState(&desc) }
+}
+
+fn depth(bounds: bool) -> D3D12_DEPTH_STENCIL_DESC1 {
+    let face = D3D12_DEPTH_STENCILOP_DESC {
+        StencilFailOp: D3D12_STENCIL_OP_KEEP,
+        StencilDepthFailOp: D3D12_STENCIL_OP_KEEP,
+        StencilPassOp: D3D12_STENCIL_OP_REPLACE,
+        StencilFunc: D3D12_COMPARISON_FUNC_ALWAYS,
+    };
+    D3D12_DEPTH_STENCIL_DESC1 {
+        DepthEnable: true.into(),
+        DepthWriteMask: D3D12_DEPTH_WRITE_MASK_ALL,
+        DepthFunc: D3D12_COMPARISON_FUNC_LESS_EQUAL,
+        StencilEnable: true.into(),
+        StencilReadMask: 0xff,
+        StencilWriteMask: 0xff,
+        FrontFace: face,
+        BackFace: face,
+        DepthBoundsTestEnable: bounds.into(),
+    }
+}
+
+#[test]
+fn a_pipeline_stream_with_every_subobject_is_made_and_its_cached_blob_taken_back() {
+    let (vs, ps, gs) = (vertex(), pixel([0.5, 0.25, 1.0]), geometry());
+    let results = run(|host, device| {
+        let rs = graphics_root(device);
+        let elements = position();
+        let mut formats = [DXGI_FORMAT_UNKNOWN; 8];
+        formats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        formats[1] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        let input = D3D12_INPUT_LAYOUT_DESC {
+            pInputElementDescs: elements.as_ptr(),
+            NumElements: 1,
+        };
+        let targets = D3D12_RT_FORMAT_ARRAY {
+            RTFormats: formats,
+            NumRenderTargets: 2,
+        };
+        let stream = |cached: &[u8]| Stream {
+            root: Sub(
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE,
+                rs.as_raw(),
+            ),
+            vs: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, vs.bytecode(host)),
+            ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps.bytecode(host)),
+            gs: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS, gs.bytecode(host)),
+            blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, blend(true)),
+            mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, 0x0f),
+            raster: Sub(
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER,
+                D3D12_RASTERIZER_DESC {
+                    FillMode: D3D12_FILL_MODE_SOLID,
+                    CullMode: D3D12_CULL_MODE_BACK,
+                    FrontCounterClockwise: true.into(),
+                    DepthBias: 4,
+                    SlopeScaledDepthBias: 0.5,
+                    DepthClipEnable: true.into(),
+                    ..Default::default()
+                },
+            ),
+            depth: Sub(
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1,
+                depth(true),
+            ),
+            input: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT, input),
+            strip_cut: Sub(
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_IB_STRIP_CUT_VALUE,
+                D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFFFFFF,
+            ),
+            topology: Sub(
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY,
+                D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+            ),
+            targets: Sub(
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS,
+                targets,
+            ),
+            dsv: Sub(
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT,
+                DXGI_FORMAT_D24_UNORM_S8_UINT,
+            ),
+            samples: Sub(
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC,
+                DXGI_SAMPLE_DESC {
+                    Count: 4,
+                    Quality: 0,
+                },
+            ),
+            node_mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_NODE_MASK, 0),
+            flags: Sub(
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS,
+                D3D12_PIPELINE_STATE_FLAG_NONE,
+            ),
+            cached: Sub(
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO,
+                cached_pso(cached),
+            ),
+        };
+        let first = create_stream(device, &mut stream(&[])).unwrap_or_else(|e| {
+            panic!(
+                "a stream pipeline: {e}
+{}",
+                explain(device)
+            )
+        });
+        let blob = cached_blob(&first);
+        let again = create_stream(device, &mut stream(&blob));
+        let mut plain = PlainStream {
+            root: Sub(
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE,
+                rs.as_raw(),
+            ),
+            vs: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, vs.bytecode(host)),
+            ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps.bytecode(host)),
+            depth: Sub(
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL,
+                D3D12_DEPTH_STENCIL_DESC {
+                    DepthEnable: true.into(),
+                    DepthWriteMask: D3D12_DEPTH_WRITE_MASK_ZERO,
+                    DepthFunc: D3D12_COMPARISON_FUNC_GREATER,
+                    ..Default::default()
+                },
+            ),
+            input: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT, input),
+            topology: Sub(
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY,
+                D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+            ),
+            targets: Sub(
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS,
+                targets,
+            ),
+            dsv: Sub(
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT,
+                DXGI_FORMAT_D32_FLOAT,
+            ),
+        };
+        let plain = create_stream(device, &mut plain);
+        (!blob.is_empty(), again.is_ok(), plain.is_ok())
+    });
+    if let Some(r) = same("stream pipelines", &results) {
+        assert_eq!(r, (true, true, true));
+    }
+}
+
+#[test]
+fn a_cached_blob_is_taken_on_the_same_device() {
+    let code = root_views_code(false, false);
+    let results = run(|host, device| {
+        let rs = root_signature(
+            device,
+            &root_views_params(),
+            &[],
+            D3D12_ROOT_SIGNATURE_FLAG_NONE,
+        );
+        let pso = compute_pso(device, &rs, code.on(host), &[]).unwrap_or_else(|e| {
+            panic!(
+                "a compute pipeline: {e}
+{}",
+                explain(device)
+            )
+        });
+        let blob = cached_blob(&pso);
+        (
+            !blob.is_empty(),
+            compute_pso(device, &rs, code.on(host), &blob).is_ok(),
+        )
+    });
+    if let Some(r) = same("a cached blob handed back", &results) {
+        assert_eq!(r, (true, true));
+    }
+}
+
+// ---------------------------------------------------------------------
+// Ours alone.
+
+#[test]
+fn a_damaged_or_foreign_cached_blob_is_refused_with_d3d12_s_codes() {
+    let code = root_views_code(false, false);
+    let other = root_views_code(true, false);
+    on_vulkan_alone(|device| {
+        let rs = root_signature(
+            &device,
+            &root_views_params(),
+            &[],
+            D3D12_ROOT_SIGNATURE_FLAG_NONE,
+        );
+        let pso = compute_pso(&device, &rs, &code.spirv, &[]).unwrap_or_else(|e| {
+            panic!(
+                "a compute pipeline: {e}
+{}",
+                explain(&device)
+            )
+        });
+        let mut blob = cached_blob(&pso);
+        // Another description's blob.
+        let e = compute_pso(&device, &rs, &other.spirv, &blob).unwrap_err();
+        assert_eq!(e.code(), E_INVALIDARG);
+        // Damaged.
+        let last = blob.len() - 1;
+        blob[last] ^= 0x40;
+        let e = compute_pso(&device, &rs, &code.spirv, &blob).unwrap_err();
+        assert_eq!(e.code(), D3D12_ERROR_DRIVER_VERSION_MISMATCH);
+        assert!(compute_pso(&device, &rs, &code.spirv, &[1, 2, 3]).is_err());
+    });
+}
+
+#[test]
+fn bytecode_that_is_not_spirv_is_refused() {
+    let dxbc = hlsl(&ROOT_VIEWS_HLSL.replace("FORMULA", "src[id.x]"), "cs_5_1");
+    let vs = vertex();
+    let ps = pixel([1.0, 1.0, 1.0]);
+    on_vulkan_alone(|device| {
+        let rs = root_signature(
+            &device,
+            &root_views_params(),
+            &[],
+            D3D12_ROOT_SIGNATURE_FLAG_NONE,
+        );
+        let e = compute_pso(&device, &rs, &dxbc, &[]).unwrap_err();
+        assert_eq!(e.code(), E_INVALIDARG);
+        let rs = graphics_root(&device);
+        let dxbc_vs = Code {
+            hlsl: Vec::new(),
+            spirv: vs.hlsl.clone(),
+        };
+        let e = graphics_pso(&device, Host::Vulkan, &rs, &dxbc_vs, &ps).unwrap_err();
+        assert_eq!(e.code(), E_INVALIDARG);
+    });
+}
+
+#[test]
+fn a_module_whose_notes_disagree_with_the_root_signature_is_refused() {
+    let code = root_views_code(false, false);
+    on_vulkan_alone(|device| {
+        // One root view fewer: a block of 16 bytes, the module reads 24.
+        let params = [
+            constants(0, 0, 2),
+            root_view(D3D12_ROOT_PARAMETER_TYPE_UAV, 0, 1),
+        ];
+        let rs = root_signature(&device, &params, &[], D3D12_ROOT_SIGNATURE_FLAG_NONE);
+        let e = compute_pso(&device, &rs, &code.spirv, &[]).unwrap_err();
+        assert_eq!(e.code(), E_INVALIDARG);
+        // The pixel shader in the vertex slot.
+        let rs = graphics_root(&device);
+        let ps = pixel([0.0, 0.0, 0.0]);
+        let e = graphics_pso(&device, Host::Vulkan, &rs, &ps, &ps).unwrap_err();
+        assert_eq!(e.code(), E_INVALIDARG);
+    });
+}
+
+const MESH_WGSL: &str = "
+enable wgpu_mesh_shader;
+struct Vertex { @builtin(position) position: vec4<f32>, }
+struct Primitive { @builtin(triangle_indices) indices: vec3<u32>, }
+struct Output {
+    @builtin(vertices) vertices: array<Vertex, 3>,
+    @builtin(primitives) primitives: array<Primitive, 1>,
+    @builtin(vertex_count) vertex_count: u32,
+    @builtin(primitive_count) primitive_count: u32,
+}
+var<workgroup> out: Output;
+@mesh(out) @workgroup_size(1)
+fn main() {
+    out.vertex_count = 3u;
+    out.primitive_count = 1u;
+    out.vertices[0].position = vec4<f32>(-1.0, -1.0, 0.5, 1.0);
+    out.vertices[1].position = vec4<f32>(3.0, -1.0, 0.5, 1.0);
+    out.vertices[2].position = vec4<f32>(-1.0, 3.0, 0.5, 1.0);
+    out.primitives[0].indices = vec3<u32>(0u, 1u, 2u);
+}";
+
+#[test]
+fn a_mesh_pipeline_is_made_from_a_stream() {
+    // fxc compiles no mesh shaders: ours alone.
+    let ps = pixel([0.0, 1.0, 1.0]);
+    on_vulkan_alone(|device| {
+        let ms = wgsl(MESH_WGSL, &[]);
+        #[repr(C)]
+        struct MeshStream {
+            root: Sub<*mut core::ffi::c_void>,
+            ms: Sub<D3D12_SHADER_BYTECODE>,
+            ps: Sub<D3D12_SHADER_BYTECODE>,
+            blend: Sub<D3D12_BLEND_DESC>,
+            mask: Sub<u32>,
+            raster: Sub<D3D12_RASTERIZER_DESC>,
+            depth: Sub<D3D12_DEPTH_STENCIL_DESC>,
+            targets: Sub<D3D12_RT_FORMAT_ARRAY>,
+            dsv: Sub<DXGI_FORMAT>,
+            samples: Sub<DXGI_SAMPLE_DESC>,
+            topology: Sub<D3D12_PRIMITIVE_TOPOLOGY_TYPE>,
+        }
+        let rs = root_signature(&device, &[], &[], D3D12_ROOT_SIGNATURE_FLAG_NONE);
+        let mut formats = [DXGI_FORMAT_UNKNOWN; 8];
+        formats[0] = DXGI_FORMAT_B8G8R8A8_UNORM;
+        let mut stream = MeshStream {
+            root: Sub(
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE,
+                rs.as_raw(),
+            ),
+            ms: Sub(
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS,
+                D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: ms.as_ptr().cast(),
+                    BytecodeLength: ms.len(),
+                },
+            ),
+            ps: Sub(
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS,
+                ps.bytecode(Host::Vulkan),
+            ),
+            blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, blend(false)),
+            mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, u32::MAX),
+            raster: Sub(
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER,
+                D3D12_RASTERIZER_DESC {
+                    FillMode: D3D12_FILL_MODE_SOLID,
+                    CullMode: D3D12_CULL_MODE_NONE,
+                    DepthClipEnable: true.into(),
+                    ..Default::default()
+                },
+            ),
+            depth: Sub(
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL,
+                D3D12_DEPTH_STENCIL_DESC::default(),
+            ),
+            targets: Sub(
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS,
+                D3D12_RT_FORMAT_ARRAY {
+                    RTFormats: formats,
+                    NumRenderTargets: 1,
+                },
+            ),
+            dsv: Sub(
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT,
+                DXGI_FORMAT_UNKNOWN,
+            ),
+            samples: Sub(
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC,
+                DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+            ),
+            topology: Sub(
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY,
+                D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+            ),
+        };
+        let made = create_stream(&device, &mut stream);
+        let mut o7 = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
+        // SAFETY: a live device and a structure of the feature's size.
+        let mesh = unsafe {
+            device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS7,
+                std::ptr::from_mut(&mut o7).cast(),
+                size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS7>() as u32,
+            )
+        }
+        .is_ok_and(|()| o7.MeshShaderTier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED);
+        if mesh {
+            made.expect("a mesh pipeline on a device with mesh shaders");
+        } else {
+            assert!(made.is_err(), "a mesh pipeline on a device without them");
+            eprintln!("skipped: no mesh shaders");
+        }
+    });
+}

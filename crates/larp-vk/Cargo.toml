@@ -31,6 +31,9 @@ windows-core.workspace = true
 # Test shaders written as text and compiled to SPIR-V in the test
 # (MIT OR Apache-2.0, pure Rust).
 naga = { version = "31", features = ["wgsl-in", "glsl-in", "spv-out"] }
+# The differential tests' HLSL, compiled for real D3D12 as `larp-gpu`
+# compiles its own passes.
+windows = { workspace = true, features = ["Win32_Graphics_Direct3D_Fxc"] }
 
 [lints]
 workspace = true

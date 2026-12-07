@@ -11,6 +11,9 @@
 
 #![allow(dead_code)]
 
+pub mod pipelines;
+pub mod spirv;
+
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
