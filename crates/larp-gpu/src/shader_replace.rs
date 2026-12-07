@@ -38,6 +38,30 @@
 //! replacement comes with `<hash>.<stage>.interface` ([`Interface`]): the
 //! interface is made from the console's layout and that file
 //! ([`without_translation`]).
+//!
+//! # On the Vulkan host
+//!
+//! The folder is read for the code the host takes ([`Code`]): DXIL
+//! containers (`.dxil`) on D3D12, SPIR-V modules (`<hash>.<stage>.spv`, the
+//! build's beside the containers, from the same sources) on the Vulkan host
+//! ([`crate::host::on_vulkan`]); the files of the other are not looked at,
+//! and the `.views` and `.interface` files mean the same for both. A SPIR-V
+//! replacement binds as `larp-bind` lays the translation's root signature
+//! out, and a module has no registers for a root signature to bind late:
+//! its block of root arguments is the push constant block whose members
+//! are named for the registers they read (`larp_user`, `larp_t<n>`, ...;
+//! `shaders/replace/larp_bindings.hlsli`). At the program's first use the
+//! loader lays the block out from the interface as the D3D12 host binds
+//! registers ([`lay_out`]): each member at its argument's offset in
+//! `larp_bind::block` of the translation's root arguments, checked to be
+//! one the host declares, of the argument's form (an address, a heap
+//! index, the user data within its dwords), a structure exactly where one
+//! binds; every descriptor in a set and binding larp-bind lays out for the
+//! stage (the heaps by kind, the stage's immediate samplers the
+//! translation has); the stage's inputs and outputs among the
+//! translation's; and its notes (`larp_bind::Notes`) given the block's
+//! size, which the host checks the pipeline layout by. What does not fit
+//! is refused by name and the translation runs, as for a container.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -50,6 +74,33 @@ use larp_shader::emit::{
     USER_GROUP_BASE, UserData,
 };
 use larp_shader::{Container, DxilProgram, FourCC, HwStage, NativeProgram, ResourceType, RootType, ShaderKind};
+
+mod spirv;
+
+/// The code a folder's replacements are read as: the host's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Code {
+    /// DXIL containers, `<hash>.<stage>.dxil`, for host D3D12.
+    Dxil,
+    /// SPIR-V modules laid out by `larp-bind`, `<hash>.<stage>.spv`, for the
+    /// Vulkan host.
+    Spirv,
+}
+
+impl Code {
+    /// The host this process runs on ([`crate::host::on_vulkan`]).
+    pub fn of_host() -> Self {
+        if crate::host::on_vulkan() { Code::Spirv } else { Code::Dxil }
+    }
+
+    /// The extension of its files.
+    fn extension(self) -> &'static str {
+        match self {
+            Code::Dxil => "dxil",
+            Code::Spirv => "spv",
+        }
+    }
+}
 
 /// The stages a replacement can be for, as the layer names them.
 const STAGES: [(&str, ShaderKind); 4] = [
@@ -145,15 +196,28 @@ impl ReplacementHash {
     }
 }
 
+/// A usable file's code.
+enum FileCode {
+    Dxil {
+        /// The container, its digest set if the file's did not match.
+        bytes: Vec<u8>,
+        /// Whether the file's digest was wrong (zero: compiled without
+        /// validation) and was set.
+        digest_set: bool,
+        bindings: Vec<Binding>,
+    },
+    Spirv {
+        /// The module as the build wrote it (its block laid out when a
+        /// program uses it: [`lay_out`]).
+        words: Vec<u32>,
+        module: spirv::Module,
+    },
+}
+
 /// A usable file of the folder.
 struct File {
     path: PathBuf,
-    /// The container, its digest set if the file's did not match.
-    bytes: Vec<u8>,
-    /// Whether the file's digest was wrong (zero: compiled without
-    /// validation) and was set.
-    digest_set: bool,
-    bindings: Vec<Binding>,
+    code: FileCode,
     /// The structure views its `.views` file declares (none without one).
     views: Vec<View>,
     /// Its `.views` file has a `heap` line: it picks structures from the view heap.
@@ -166,9 +230,9 @@ struct File {
     od: Option<Box<File>>,
 }
 
-/// The usable files of the folder, or why the folder was not read.
-static FOLDER: OnceLock<Result<HashMap<(ReplacementHash, &'static str), File>, String>> =
-    OnceLock::new();
+/// The usable files of the folder, read as `Code`, or why the folder was not read.
+type Files = HashMap<(ReplacementHash, &'static str), File>;
+static FOLDER: OnceLock<(Code, Result<Files, String>)> = OnceLock::new();
 
 /// Programs replaced; files refused (when the folder was read, or at a
 /// program's first use); files whose program does not translate.
@@ -216,23 +280,29 @@ fn file(hash: &str, stage: &str) -> Option<&'static File> {
     entry(hash, stage).and_then(pick_heap_variant)
 }
 
-/// Reads the folder, once. Called at the start of `larp run` and
+/// Reads the folder, once, for the code of the host this process runs on
+/// ([`Code::of_host`]). Called at the start of `larp run` and
 /// `translate`, before any program is translated; each stops on the error,
 /// which names the folders looked for.
 pub fn open() -> Result<(), String> {
-    FOLDER
-        .get_or_init(|| {
-            if switched_off() {
-                tracing::info!(
-                    "shader replacements: off (LARP_SHADER_REPLACE=0), every shader is the translation's"
-                );
-                return Ok(HashMap::new());
-            }
-            folder().and_then(|dir| read(&dir).map(compact))
-        })
-        .as_ref()
-        .map(|_| ())
-        .map_err(Clone::clone)
+    open_for(Code::of_host())
+}
+
+/// [`open`] for the code `code`: `larp translate --spirv` reads the SPIR-V
+/// replacements whatever the host. An error if the folder was read for the
+/// other already.
+pub fn open_for(code: Code) -> Result<(), String> {
+    let (read_as, files) = FOLDER.get_or_init(|| {
+        if switched_off() {
+            tracing::info!("shader replacements: off (LARP_SHADER_REPLACE=0), every shader is the translation's");
+            return (code, Ok(HashMap::new()));
+        }
+        (code, folder().and_then(|dir| read(&dir, code).map(compact)))
+    });
+    if *read_as != code {
+        return Err(format!("the replacement shaders were read as {read_as:?} already, not as {code:?}"));
+    }
+    files.as_ref().map(|_| ()).map_err(Clone::clone)
 }
 
 /// `LARP_SHADER_REPLACE=0` (or `off`): no replacement is read and every
@@ -263,15 +333,15 @@ fn named_folder(value: &std::ffi::OsStr) -> Option<PathBuf> {
 }
 
 /// The usable files, read by [`open`] at the start.
-fn files() -> &'static HashMap<(ReplacementHash, &'static str), File> {
-    FOLDER.get().and_then(|f| f.as_ref().ok()).expect("shader_replace::open succeeded at the start")
+fn files() -> &'static Files {
+    FOLDER.get().and_then(|f| f.1.as_ref().ok()).expect("shader_replace::open succeeded at the start")
 }
 
 /// Active replacements that cannot be used with the wide descriptor heap.
 pub(super) fn missing_wide_variants() -> usize {
     FOLDER
         .get()
-        .and_then(|folder| folder.as_ref().ok())
+        .and_then(|folder| folder.1.as_ref().ok())
         .map_or(0, |files| files.values().filter(|file| file.wide.is_none()).count())
 }
 
@@ -309,7 +379,7 @@ fn candidates(at: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
+fn read(dir: &Path, code: Code) -> Result<HashMap<(String, &'static str), File>, String> {
     let mut files = HashMap::new();
     let mut refused = 0u64;
     let entries = std::fs::read_dir(dir)
@@ -322,8 +392,15 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "views"));
     let (interfaces, paths): (Vec<PathBuf>, Vec<PathBuf>) =
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "interface"));
+    // The other host's code is not this host's to read or refuse.
+    let other = match code {
+        Code::Dxil => Code::Spirv,
+        Code::Spirv => Code::Dxil,
+    };
+    let paths = paths.into_iter().filter(|p| !p.extension().is_some_and(|e| e == other.extension()));
+    let ext = code.extension();
     for path in paths {
-        match load(&path) {
+        match load(&path, code) {
             Ok((key, file)) => {
                 files.insert(key, file);
             }
@@ -342,7 +419,7 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
             let key = (hash, stage);
             if !files.contains_key(&key) {
                 return Err(format!(
-                    "a declaration of structure views with no usable {}.{}.dxil beside it",
+                    "a declaration of structure views with no usable {}.{}.{ext} beside it",
                     key.0, key.1
                 ));
             }
@@ -373,7 +450,7 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
             .and_then(|(hash, stage, _)| {
                 let key = (hash, stage);
                 if !files.contains_key(&key) {
-                    return Err(format!("an interface with no usable {}.{}.dxil beside it", key.0, key.1));
+                    return Err(format!("an interface with no usable {}.{}.{ext} beside it", key.0, key.1));
                 }
                 let interface = read_interface(&path)?;
                 files.get_mut(&key).expect("checked above").interface = Some(interface);
@@ -384,7 +461,7 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
             tracing::warn!(file = %path.display(), "shader replacement interface refused: {why}");
         }
     }
-    attach_variants(dir, &mut files, &mut refused);
+    attach_variants(dir, code, &mut files, &mut refused);
     REFUSED.fetch_add(refused, Relaxed);
     tracing::info!(
         folder = %dir.display(),
@@ -394,17 +471,17 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
         refused,
         "shader replacements: folder read"
     );
-    if let Some(why) = nothing_usable(files.len(), &names) {
+    if let Some(why) = nothing_usable(files.len(), &names, code) {
         tracing::warn!(folder = %dir.display(), "shader replacements: {why}");
     }
     Ok(files)
 }
 
-fn load_variant(path: &Path, base: &File, label: &str, refused: &mut u64) -> Option<File> {
+fn load_variant(path: &Path, code: Code, base: &File, label: &str, refused: &mut u64) -> Option<File> {
     if !path.is_file() {
         return None;
     }
-    match load(path) {
+    match load(path, code) {
         Ok((_, mut variant)) => {
             variant.views.clone_from(&base.views);
             variant.interface.clone_from(&base.interface);
@@ -434,17 +511,22 @@ fn compact(
 
 /// A variant inherits the portable file's interface and structure views.
 /// Only installed replacements qualify, so removing one also removes its variant.
-fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>, refused: &mut u64) {
+/// The `-Od` variants are a D3D12 driver's workaround: DXIL only.
+fn attach_variants(dir: &Path, code: Code, files: &mut HashMap<(String, &'static str), File>, refused: &mut u64) {
     for file in files.values_mut() {
         let fname = file
             .path
             .file_name()
             .expect("loaded from the folder")
             .to_owned();
-        file.wide = load_variant(&dir.join("heap-2097152").join(&fname), file, "wide", refused).map(Box::new);
-        if let Some(mut od) = load_variant(&dir.join("nvidia-od").join(&fname), file, "-Od", refused) {
+        file.wide = load_variant(&dir.join("heap-2097152").join(&fname), code, file, "wide", refused).map(Box::new);
+        if code != Code::Dxil {
+            continue;
+        }
+        if let Some(mut od) = load_variant(&dir.join("nvidia-od").join(&fname), code, file, "-Od", refused) {
             od.wide = load_variant(
                 &dir.join("nvidia-od").join("heap-2097152").join(&fname),
+                code,
                 file,
                 "-Od wide",
                 refused,
@@ -473,14 +555,15 @@ fn is_hlsl(name: &str) -> bool {
 /// naming the HLSL sources (`shaders\replace`) in place of the compiled
 /// folder the build writes (`target\shader-replace`). `None` when something
 /// is usable.
-fn nothing_usable(usable: usize, names: &[String]) -> Option<String> {
+fn nothing_usable(usable: usize, names: &[String], code: Code) -> Option<String> {
     if usable > 0 {
         return None;
     }
     let sources = names.iter().filter(|n| is_hlsl(n)).count();
+    let ext = code.extension();
     Some(if sources > 0 {
         format!(
-            "no usable replacement: the folder holds {sources} HLSL sources (.hlsl), not compiled .dxil files; \
+            "no usable replacement: the folder holds {sources} HLSL sources (.hlsl), not compiled .{ext} files; \
              name the compiled folder the build writes (target\\shader-replace, or bin\\shader-replace in the \
              package). Without them ray traced shadows and reflections are missing"
         )
@@ -496,11 +579,12 @@ fn nothing_usable(usable: usize, names: &[String]) -> Option<String> {
 fn a_folder_of_sources_or_of_nothing_is_warned_about_and_a_usable_one_is_not() {
     let names = |list: &[&str]| list.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
     let sources = names(&["002e93a6cc2aa355.compute.hlsl", "002e93a6cc2aa355.compute.views"]);
-    assert!(nothing_usable(0, &sources).is_some_and(|w| w.contains("1 HLSL sources") && w.contains("target\\shader-replace")));
-    assert!(nothing_usable(0, &names(&[])).is_some_and(|w| w.contains("no usable replacement in the folder")));
-    assert_eq!(nothing_usable(85, &sources), None);
+    assert!(nothing_usable(0, &sources, Code::Dxil).is_some_and(|w| w.contains("1 HLSL sources") && w.contains("target\\shader-replace")));
+    assert!(nothing_usable(0, &names(&[]), Code::Dxil).is_some_and(|w| w.contains("no usable replacement in the folder")));
+    assert_eq!(nothing_usable(85, &sources, Code::Dxil), None);
     // Any case of the extension.
-    assert!(nothing_usable(0, &names(&["002E93A6CC2AA355.COMPUTE.HLSL"])).is_some_and(|w| w.contains("1 HLSL sources")));
+    assert!(nothing_usable(0, &names(&["002E93A6CC2AA355.COMPUTE.HLSL"]), Code::Dxil).is_some_and(|w| w.contains("1 HLSL sources")));
+    assert!(nothing_usable(0, &sources, Code::Spirv).is_some_and(|w| w.contains("compiled .spv files")));
 }
 
 #[cfg(test)]
@@ -511,10 +595,10 @@ fn a_folder_of_hlsl_sources_reads_as_nothing_usable_and_its_names_give_the_hint(
     for name in ["002e93a6cc2aa355.compute.hlsl", "02737aba304c298a.compute.HLSL", "002e93a6cc2aa355.compute.views"] {
         std::fs::write(dir.join(name), b"// source, not a container").unwrap();
     }
-    let files = read(&dir).expect("a readable folder");
+    let files = read(&dir, Code::Dxil).expect("a readable folder");
     let mut paths: Vec<PathBuf> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).collect();
     paths.sort();
-    let warning = nothing_usable(files.len(), &file_names(&paths));
+    let warning = nothing_usable(files.len(), &file_names(&paths), Code::Dxil);
     std::fs::remove_dir_all(&dir).unwrap();
     assert!(files.is_empty());
     assert!(warning.is_some_and(|w| w.contains("2 HLSL sources") && w.contains("target\\shader-replace")));
@@ -629,7 +713,75 @@ fn read_interface(path: &Path) -> Result<Interface, String> {
 
 /// A file of the folder: its key (hash, stage) and contents, or why it is
 /// refused.
-fn load(path: &Path) -> Result<((String, &'static str), File), String> {
+fn load(path: &Path, code: Code) -> Result<((String, &'static str), File), String> {
+    match code {
+        Code::Dxil => load_dxil(path),
+        Code::Spirv => load_spirv(path),
+    }
+}
+
+/// A SPIR-V module of the folder ([`load`]): one entry point, `main`, of the stage its name says, at most one
+/// block of push constants whose members all name a root argument (`spirv::member_register`).
+fn load_spirv(path: &Path) -> Result<((String, &'static str), File), String> {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    let Some((hash, stage, kind)) = key(name, ".spv") else {
+        return Err(
+            "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>.spv (or .views, a declaration)".to_owned()
+        );
+    };
+    let bytes = std::fs::read(path).map_err(|e| format!("unreadable: {e}"))?;
+    let words = spirv::words(&bytes).ok_or("not a SPIR-V module")?;
+    let module = spirv::read(&words).map_err(|e| format!("its module does not parse ({e})"))?;
+    if module.entries != ["main"] {
+        return Err(format!("entry points {:?}; a replacement has one, `main`", module.entries));
+    }
+    if module.stage != Some(bind_stage_of_kind(kind)) {
+        return Err(format!("a {:?} module, named {stage}", module.stage));
+    }
+    if module.blocks > 1 {
+        return Err(format!("{} blocks of push constants; a stage has one", module.blocks));
+    }
+    if let Some(m) = module.members.iter().find(|m| spirv::member_register(&m.name).is_none()) {
+        return Err(format!(
+            "its push constant block has `{}`, which names no root argument (shaders/replace/larp_bindings.hlsli)",
+            m.name
+        ));
+    }
+    let file = File {
+        path: path.to_owned(),
+        code: FileCode::Spirv { words, module },
+        views: Vec::new(),
+        heap: false,
+        interface: None,
+        wide: None,
+        od: None,
+    };
+    Ok(((hash, stage), file))
+}
+
+/// larp-bind's stage of a replacement's stage.
+fn bind_stage_of_kind(kind: ShaderKind) -> larp_bind::Stage {
+    match kind {
+        ShaderKind::Vertex => larp_bind::Stage::Vertex,
+        ShaderKind::Pixel => larp_bind::Stage::Pixel,
+        ShaderKind::Mesh => larp_bind::Stage::Mesh,
+        _ => larp_bind::Stage::Compute,
+    }
+}
+
+/// larp-bind's stage of a translated program's.
+fn bind_stage(stage: HwStage) -> Option<larp_bind::Stage> {
+    match stage {
+        HwStage::Vs => Some(larp_bind::Stage::Vertex),
+        HwStage::Ps => Some(larp_bind::Stage::Pixel),
+        HwStage::Cs => Some(larp_bind::Stage::Compute),
+        HwStage::Ms => Some(larp_bind::Stage::Mesh),
+        _ => None,
+    }
+}
+
+/// A DXIL container of the folder ([`load`]).
+fn load_dxil(path: &Path) -> Result<((String, &'static str), File), String> {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
     let Some((hash, stage, kind)) = key(name, ".dxil") else {
         return Err(
@@ -657,9 +809,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
     }
     let file = File {
         path: path.to_owned(),
-        bytes,
-        digest_set,
-        bindings,
+        code: FileCode::Dxil { bytes, digest_set, bindings },
         views: Vec::new(),
         heap: false,
         interface: None,
@@ -765,11 +915,152 @@ fn views_text(views: &[View]) -> String {
         .join(" ")
 }
 
-/// Whether a container binds the positions' pool (`u<SLOT_POOL> space1`).
+/// Whether a replacement binds the positions' pool (`u<SLOT_POOL> space1`).
 fn reads_positions(file: &File) -> bool {
-    file.bindings.iter().any(|b| {
-        b.kind == 7 && b.space == ROOT_CBV_SPACE && (b.lower..=b.upper).contains(&u32::from(crate::rt::SLOT_POOL))
-    })
+    match &file.code {
+        FileCode::Dxil { bindings, .. } => bindings.iter().any(|b| {
+            b.kind == 7 && b.space == ROOT_CBV_SPACE && (b.lower..=b.upper).contains(&u32::from(crate::rt::SLOT_POOL))
+        }),
+        FileCode::Spirv { module, .. } => {
+            module.members.iter().any(|m| spirv::member_register(&m.name) == Some(Some(('u', crate::rt::SLOT_POOL))))
+        }
+    }
+}
+
+/// Replacement `words` (its module `m`) laid out for a program whose interface is `with` (the translation's, with
+/// the declared structure views): its block's members placed where `larp_bind::block` puts the root arguments they
+/// name, after checking each is one `with` declares and of its argument's form; its descriptors checked to lie
+/// where larp-bind lays them out for the stage; its inputs and outputs checked to be the translation's
+/// (`translation`, the translation's own module, where there is one); its notes given the block. Why not, where it
+/// does not fit.
+fn lay_out(
+    words: &[u32],
+    m: &spirv::Module,
+    with: &HostShader,
+    translation: Option<&[u32]>,
+) -> Result<Vec<u32>, String> {
+    let stage = bind_stage(with.stage).ok_or_else(|| format!("a {:?} program has no replacement", with.stage))?;
+    if m.stage != Some(stage) {
+        return Err(format!("a {:?} module for a {stage:?} program", m.stage));
+    }
+    let args = with.root_args(crate::rt::is_positions_slot);
+    let block = larp_bind::block(stage, &args);
+    let user = usize::from(with.user_data_dwords() > 0);
+    let cbvs = with.root_cbvs.len();
+    let srvs = with.root_srvs.len();
+    let position = |list: &[u8], n: u8| list.iter().position(|&s| s == n);
+    let mut places = Vec::new();
+    for member in &m.members {
+        let register = spirv::member_register(&member.name).ok_or_else(|| format!("its block has `{}`", member.name))?;
+        let (named, at) = match register {
+            None => ("the user data b0 space0".to_owned(), (user == 1).then_some(0)),
+            Some(('b', n)) => (format!("the root CBV b{n} space1"), position(&with.root_cbvs, n).map(|p| user + p)),
+            Some(('t', n)) => (format!("the root SRV t{n} space1"), position(&with.root_srvs, n).map(|p| user + cbvs + p)),
+            Some((_, n)) => (
+                format!("the root UAV u{n} space1"),
+                position(&with.root_uavs, n).map(|p| user + cbvs + srvs + p),
+            ),
+        };
+        let Some(at) = at else {
+            return Err(format!(
+                "it reads {named} (`{}`), which the host does not declare for this program (it declares: {})",
+                member.name,
+                interface(with)
+            ));
+        };
+        let fits = match args[at] {
+            larp_bind::Arg::Address => member.int_bits == Some(64),
+            larp_bind::Arg::Table => member.int_bits == Some(32),
+            larp_bind::Arg::Constants(dwords) => member.bytes.is_some_and(|b| b <= dwords * 4),
+        };
+        if !fits {
+            let wanted = match args[at] {
+                larp_bind::Arg::Address => "the buffer's 64-bit device address".to_owned(),
+                larp_bind::Arg::Table => "a 32-bit heap index (a table of one view)".to_owned(),
+                larp_bind::Arg::Constants(dwords) => format!("at most {dwords} dwords of root constants"),
+            };
+            return Err(format!(
+                "it reads {named} as `{}` of {} bytes{}; the host binds it as {wanted}",
+                member.name,
+                member.bytes.map_or_else(|| "unknown".to_owned(), |b| b.to_string()),
+                member.int_bits.map_or_else(String::new, |b| format!(" ({b}-bit)")),
+            ));
+        }
+        let structure_slot = matches!(register, Some(('t', n)) if is_rtas_slot(n));
+        if member.structure && !structure_slot {
+            return Err(format!("it takes {named} as a ray-tracing structure, which binds only at t{SLOT_RTAS}..t{}", SLOT_RTAS + RTAS_VIEWS - 1));
+        }
+        if structure_slot && member.loaded && !member.structure {
+            return Err(format!("it reads {named}, a ray-tracing structure, as something else"));
+        }
+        places.push((member.index, block.push_offset + block.offsets[at]));
+    }
+    if !places.is_empty() && block.indirect {
+        return Err(format!(
+            "its root arguments take {} bytes, past the {stage:?} stage's share of the push constants: the host reads \
+             them through an address, which a replacement does not",
+            block.size
+        ));
+    }
+    let set = |kind: larp_bind::HeapKind| kind.set();
+    for d in &m.descriptors {
+        let laid_out = match &d.kind {
+            spirv::Kind::Heap(kind) => d.set == set(*kind) && d.binding == larp_bind::HEAP_BINDING && d.array,
+            spirv::Kind::Sampler if d.set == larp_bind::SAMPLER_SET => d.binding == larp_bind::HEAP_BINDING && d.array,
+            spirv::Kind::Sampler => {
+                d.set == stage.static_sampler_set() && !d.array && (d.binding as usize) < with.static_samplers.len()
+            }
+            spirv::Kind::Other(_) => false,
+        };
+        if !laid_out {
+            let what = match &d.kind {
+                spirv::Kind::Heap(kind) => format!("{kind:?} heap{}", if d.array { "" } else { " view, not an array" }),
+                spirv::Kind::Sampler => format!("sampler{}", if d.array { "s" } else { "" }),
+                spirv::Kind::Other(what) => what.clone(),
+            };
+            return Err(format!(
+                "it binds `{}` ({what}) at set {} binding {}, which the host does not lay out for this program (the \
+                 view heap in sets 0..{} by kind, the samplers' in set {}, s0..s{} in set {})",
+                d.name,
+                d.set,
+                d.binding,
+                larp_bind::HeapKind::ALL.len() - 1,
+                larp_bind::SAMPLER_SET,
+                with.static_samplers.len() as i64 - 1,
+                stage.static_sampler_set()
+            ));
+        }
+    }
+    if m.notes.static_samplers as usize > with.static_samplers.len() {
+        return Err(format!(
+            "it declares {} immediate samplers, the translation {}",
+            m.notes.static_samplers,
+            with.static_samplers.len()
+        ));
+    }
+    let translated = translation.map(spirv::read).transpose().map_err(|e| format!("the translation's module: {e}"))?;
+    if let Some(t) = &translated
+        && let Some(io) = m.io.iter().find(|io| !t.io.contains(io))
+    {
+        return Err(format!(
+            "its {} at location {} component {} is not the translation's (it has {:?})",
+            if io.output { "output" } else { "input" },
+            io.location,
+            io.component,
+            t.io
+        ));
+    }
+    let words = match m.block {
+        Some(b) if !places.is_empty() => spirv::set_offsets(words, b, &places)?,
+        _ => words.to_vec(),
+    };
+    let notes = larp_bind::Notes {
+        block: (!places.is_empty()).then_some((block.size, block.indirect)),
+        // A vertex stage's inputs are the translation's, whose notes say where.
+        inputs: translated.map(|t| t.notes.inputs).unwrap_or_default(),
+        ..m.notes.clone()
+    };
+    spirv::with_notes(&words, &notes)
 }
 
 /// vkd3d-proton's hash of a shader (`vkd3d_shader_hash`, FNV-1 over the
@@ -862,6 +1153,42 @@ fn nvidia_shadow_policy(
     NvidiaShadowPolicy::UseO3
 }
 
+/// The interface and code a replacement `file` gives a program translated as
+/// `host`: the interface with the structure views it declares, and its code
+/// for it (a container as it is, once it binds only what the host declares;
+/// a module laid out for the interface, [`lay_out`]). Why not where it does
+/// not fit.
+fn replaced(file: &File, host: &HostShader) -> Result<(HostShader, Vec<u8>), String> {
+    let with = with_views(host, &file.views)?;
+    // A program without a translation (an interface from the layout) has no code to say which host it is for.
+    let translation = host.spirv();
+    match &file.code {
+        FileCode::Dxil { bytes, bindings, .. } => {
+            if translation.is_some() {
+                return Err("a DXIL container for a program translated to SPIR-V".to_owned());
+            }
+            let undeclared = bindings.iter().find(|b| {
+                let unbounded = b.upper < b.lower || b.upper - b.lower >= 256;
+                unbounded || (b.lower..=b.upper).any(|r| !declared(&with, b, r))
+            });
+            if let Some(b) = undeclared {
+                return Err(format!(
+                    "it binds {b}, which the host does not declare for this program (it declares: {})",
+                    interface(&with)
+                ));
+            }
+            Ok((with, bytes.clone()))
+        }
+        FileCode::Spirv { words, module } => {
+            if translation.is_none() && !host.dxil.is_empty() {
+                return Err("a SPIR-V module for a program translated to DXIL".to_owned());
+            }
+            let laid = lay_out(words, module, &with, translation.as_deref())?;
+            Ok((with, spirv::bytes(&laid)))
+        }
+    }
+}
+
 /// Puts the replacement for program `hash` of `stage`, if the folder has a
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.
@@ -870,7 +1197,9 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     let o3_variant = pick_heap_variant(base);
     let od_variant = base.od.as_deref().and_then(pick_heap_variant);
     let env = std::env::var("LARP_NVIDIA_SHADOW_REPLACE").ok();
-    let file = if stage == "compute" && hash == "191ecaed66eea3b1" {
+    // The NVIDIA policy is of a D3D12 driver's compiler (DXIL): the SPIR-V is the one module.
+    let dxil = matches!(base.code, FileCode::Dxil { .. });
+    let file = if dxil && stage == "compute" && hash == "191ecaed66eea3b1" {
         let host_info = crate::host::host();
         let ver = host_info.and_then(|h| h.nvidia_driver_version());
         let blackwell = host_info.is_some_and(|h| h.is_nvidia_blackwell());
@@ -918,8 +1247,8 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     } else {
         o3_variant?
     };
-    let with = match with_views(host, &file.views) {
-        Ok(with) => with,
+    let (with, code) = match replaced(file, host) {
+        Ok(done) => done,
         Err(why) => {
             REFUSED.fetch_add(1, Relaxed);
             tracing::warn!(
@@ -931,24 +1260,8 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
             return None;
         }
     };
-    let undeclared = file.bindings.iter().find_map(|b| {
-        let unbounded = b.upper < b.lower || b.upper - b.lower >= 256;
-        (unbounded || (b.lower..=b.upper).any(|r| !declared(&with, b, r))).then_some(b)
-    });
-    if let Some(b) = undeclared {
-        REFUSED.fetch_add(1, Relaxed);
-        tracing::warn!(
-            hash,
-            stage,
-            file = %file.path.display(),
-            "shader replacement refused: it binds {b}, which the host does not declare for this program (it \
-             declares: {}); the translation is used",
-            interface(&with)
-        );
-        return None;
-    }
     *host = with;
-    host.dxil = file.bytes.clone();
+    host.dxil = code;
     // The replacement's own code says how it reads its views: no place is
     // shown an unsigned twin for it (`crate::halves`).
     host.half_views.clear();
@@ -978,10 +1291,14 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         hash,
         stage,
         file = %file.path.display(),
-        size = file.bytes.len(),
-        blake3 = %&blake3::hash(&file.bytes).to_hex()[..16],
-        vkd3d_hash = format_args!("{:016x}", fnv1(&file.bytes)),
-        digest = if file.digest_set { "set (the file's did not match)" } else { "kept" },
+        size = host.dxil.len(),
+        blake3 = %&blake3::hash(&host.dxil).to_hex()[..16],
+        vkd3d_hash = format_args!("{:016x}", fnv1(&host.dxil)),
+        digest = match &file.code {
+            FileCode::Dxil { digest_set: true, .. } => "set (the file's did not match)",
+            FileCode::Dxil { .. } => "kept",
+            FileCode::Spirv { .. } => "none (SPIR-V)",
+        },
         structure_views = %views_text(&file.views),
         heap_structures = file.heap,
         positions = if reads_positions(file) { "read" } else { "not read" },
@@ -1121,6 +1438,43 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
     Some(host)
 }
 
+/// For program `hash` of `stage` (its console container `container`), whose
+/// translation to SPIR-V fails, the interface its SPIR-V replacement is laid
+/// out by, where the folder was read as SPIR-V and has one without an
+/// `.interface`: the program's translation to DXIL's, whose binding
+/// interface is the SPIR-V one's (the two targets share every step before
+/// the writer, `larp_shader::emit::translate_for`), its code left out. So a
+/// program the SPIR-V writer refuses still runs its replacement, as on
+/// D3D12. `None` otherwise (a program whose DXIL translation fails too has
+/// its `.interface` or nothing: [`without_translation`]).
+pub fn spirv_without_its_translation(hash: &str, stage: &str, container: &[u8]) -> Option<HostShader> {
+    if FOLDER.get().map(|f| f.0) != Some(Code::Spirv) {
+        return None;
+    }
+    let file = file(hash, stage)?;
+    if file.interface.is_some() {
+        return None;
+    }
+    match larp_shader::emit::translate(container) {
+        Ok(mut host) => {
+            host.dxil.clear();
+            WITHOUT.fetch_add(1, Relaxed);
+            tracing::debug!(
+                hash,
+                stage,
+                file = %file.path.display(),
+                interface = %interface(&host),
+                "shader replacement: the program does not translate to SPIR-V, the replacement's interface is its DXIL                  translation's"
+            );
+            Some(host)
+        }
+        Err(e) => {
+            tracing::debug!(hash, stage, error = %e, "shader replacement: the program translates to neither");
+            None
+        }
+    }
+}
+
 /// Whether the replacement in use for program `hash` picks structures from
 /// the view heap (its `.views` file's `heap` line).
 pub fn heap_structures(hash: &str) -> bool {
@@ -1249,5 +1603,114 @@ mod env_tests {
         assert_eq!(named_folder(OsStr::new(r"D:\larp\shader-replace")), Some(PathBuf::from(r"D:\larp\shader-replace")));
         // Only spaces: as if unset, the default folders are looked for.
         assert_eq!(named_folder(OsStr::new("  ")), None);
+    }
+}
+
+#[cfg(test)]
+mod hosts;
+
+#[cfg(test)]
+mod spirv_tests {
+    use super::spirv::tests::module;
+    use super::*;
+
+    /// A compute translation's interface: `dwords` of user data, root SRVs `srvs`, root UAVs `uavs`, `samplers`
+    /// immediate samplers.
+    fn host(dwords: u32, srvs: &[u8], uavs: &[u8], samplers: usize) -> HostShader {
+        HostShader {
+            stage: HwStage::Cs,
+            dxil: Vec::new(),
+            user_data: (0..dwords).map(|i| UserData { index: i, slot: 0, root: RootType::Constants, dword: i }).collect(),
+            samplers: vec![[0; 4]; samplers],
+            static_samplers: vec![StaticSampler::from_words([0; 4]); samplers],
+            root_cbvs: Vec::new(),
+            root_srvs: srvs.to_vec(),
+            root_uavs: uavs.to_vec(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+        }
+    }
+
+    /// A SPIR-V replacement of `words` as the folder would hold it.
+    fn file(words: Vec<u32>) -> File {
+        let module = spirv::read(&words).unwrap();
+        File {
+            path: PathBuf::from("0123456789abcdef.compute.spv"),
+            code: FileCode::Spirv { words, module },
+            views: Vec::new(),
+            heap: false,
+            interface: None,
+            wide: None,
+            od: None,
+        }
+    }
+
+    fn heap() -> u32 {
+        larp_bind::HeapKind::StorageBuffer.set()
+    }
+
+    #[test]
+    fn a_spirv_replacement_s_members_lie_where_larp_bind_puts_their_arguments_and_its_notes_give_the_block() {
+        // The user data (8 dwords), the tables' lists (a table of one view) and the shifts (an address): at 0, 32, 40.
+        let with = host(8, &[SLOT_TABLES, SLOT_SHIFTS], &[], 1);
+        let f = file(module(&[("larp_t253", 64), ("larp_t252", 32)], heap()));
+        let (_, code) = replaced(&f, &with).unwrap();
+        let words = spirv::words(&code).unwrap();
+        let laid = spirv::read(&words).unwrap();
+        let offsets: Vec<(&str, u32)> = laid.members.iter().map(|m| (m.name.as_str(), m.offset)).collect();
+        assert_eq!(offsets, [("larp_t253", 40), ("larp_t252", 32)]);
+        assert_eq!(laid.notes.block, Some((48, false)));
+    }
+
+    #[test]
+    fn a_module_that_reads_no_root_argument_has_no_block_note() {
+        let with = host(8, &[SLOT_TABLES], &[], 1);
+        let (_, code) = replaced(&file(module(&[], heap())), &with).unwrap();
+        assert_eq!(spirv::read(&spirv::words(&code).unwrap()).unwrap().notes.block, None);
+    }
+
+    #[test]
+    fn spirv_replacements_that_do_not_fit_the_interface_are_refused_by_name() {
+        let with = host(8, &[SLOT_TABLES, SLOT_SHIFTS], &[], 1);
+        let refused = |members: &[(&str, u32)], heap_set: u32, with: &HostShader| {
+            replaced(&file(module(members, heap_set)), with).err().unwrap_or_default()
+        };
+        // A root view the translation does not have.
+        assert!(refused(&[("larp_t255", 64)], heap(), &with).contains("the root SRV t255 space1 (`larp_t255`), which the host does not declare"));
+        // An address read as an index, and an index as an address.
+        assert!(refused(&[("larp_t253", 32)], heap(), &with).contains("the buffer's 64-bit device address"));
+        assert!(refused(&[("larp_t252", 64)], heap(), &with).contains("a 32-bit heap index"));
+        // The user data past its dwords: a 64-bit member where there are none.
+        assert!(refused(&[("larp_user", 64)], heap(), &host(0, &[SLOT_TABLES], &[], 1)).contains("the user data"));
+        // The heap's storage buffers in another kind's set.
+        assert!(refused(&[], larp_bind::HeapKind::SampledImage.set(), &with).contains("`heap` (StorageBuffer heap) at set 0"));
+        // An immediate sampler the translation does not have.
+        assert!(refused(&[], heap(), &host(8, &[], &[], 0)).contains("`samp` (sampler) at set 8 binding 0"));
+        // A SPIR-V module for a DXIL translation.
+        let mut dxil = with.clone();
+        dxil.dxil = b"DXBC".to_vec();
+        assert!(refused(&[], heap(), &dxil).contains("translated to DXIL"));
+    }
+
+    #[test]
+    fn the_folder_is_read_for_one_host_s_code_and_the_other_s_files_are_passed_over() {
+        let dir = std::env::temp_dir().join(format!("larp-shader-replace-code-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let words = module(&[("larp_t253", 64)], heap());
+        std::fs::write(dir.join("0123456789abcdef.compute.spv"), spirv::bytes(&words)).unwrap();
+        std::fs::write(dir.join("0123456789abcdef.compute.views"), "0 1 8\n").unwrap();
+        // Not a container: refused when read as DXIL, not looked at when read as SPIR-V.
+        std::fs::write(dir.join("0123456789abcdef.compute.dxil"), b"not a container").unwrap();
+        let spirv = read(&dir, Code::Spirv).unwrap();
+        let dxil = read(&dir, Code::Dxil).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let f = &spirv[&("0123456789abcdef".to_owned(), "compute")];
+        assert!(matches!(f.code, FileCode::Spirv { .. }));
+        assert_eq!(f.views, [View { k: 0, slot: 1, dword: 8, positions: false }]);
+        assert!(dxil.is_empty());
     }
 }
