@@ -58,6 +58,7 @@ pub mod core;
 pub mod descriptor;
 pub mod device;
 pub mod draw;
+pub(crate) mod exclusive;
 pub mod features;
 pub mod fence;
 pub mod foreign;
@@ -107,6 +108,11 @@ pub struct Options {
     /// What vendor SDKs need of the instance and device
     /// ([`crate::vendor`]), each item where offered.
     pub requirements: crate::vendor::Requirements,
+    /// Forces the pipeline engine to other choices than the device's
+    /// (tests and measurements: descriptor sets in place of descriptor
+    /// buffers, fewer dynamic states, a link mode). Its folder and capture
+    /// flag are the two above, whatever it says.
+    pub engine: crate::pipeline::EngineOptions,
 }
 
 /// A D3D12 device on Vulkan: the instance, the adapter, the Vulkan device

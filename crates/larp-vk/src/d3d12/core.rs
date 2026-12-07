@@ -196,7 +196,7 @@ impl Core {
             crate::pipeline::EngineOptions {
                 pipelines_dir: options.pipelines_dir.clone(),
                 capture: options.capture,
-                ..Default::default()
+                ..options.engine.clone()
             },
         )
         .context("the pipeline engine")?;
