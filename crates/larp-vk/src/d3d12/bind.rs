@@ -373,6 +373,25 @@ impl Binder {
         }
     }
 
+    /// The command buffer is about to be, or was, recorded into by
+    /// someone else (a vendor library, [`crate::vendor::interop`]): what
+    /// the binder has open in it is ended, and everything it bound
+    /// (pipelines, descriptor buffers and sets, push constants) is taken
+    /// as gone, so the next dispatch or draw binds it all again. **The
+    /// draw path keeps this true of what it adds**: a rendering scope it
+    /// has open is ended here, and dynamic state it applied is marked to
+    /// be applied again. The one hook for foreign commands.
+    pub fn interrupt(&mut self, _device: &ash::Device, _command: vk::CommandBuffer) {
+        for point in [&mut self.compute, &mut self.graphics] {
+            point.bound_pipeline = vk::Pipeline::null();
+            point.bound_layout = vk::PipelineLayout::null();
+            point.pushed_for = None;
+            point.heaps_for = 0;
+        }
+        // A generation no heaps have: their buffers are bound again.
+        self.heaps.bound = u64::MAX;
+    }
+
     pub fn point(&mut self, kind: Kind) -> &mut Point {
         match kind {
             Kind::Compute => &mut self.compute,
