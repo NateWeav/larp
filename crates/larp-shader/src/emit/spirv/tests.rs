@@ -274,3 +274,73 @@ fn random_structured_programs_compute_on_the_gpu_what_the_cpu_does() {
     eprintln!("{ran} random programs ran on {}", gpu.name);
     assert!(ran > 100);
 }
+
+/// The execution model and local size of a module's entry point, and its
+/// notes.
+fn entry_of(words: &[u32]) -> Option<(u32, u32, larp_bind::Notes)> {
+    let (mut model, mut local) = (None, 1);
+    let mut at = 5;
+    while at < words.len() {
+        let (count, op) = ((words[at] >> 16) as usize, words[at] & 0xffff);
+        if count == 0 {
+            return None;
+        }
+        match op {
+            // OpEntryPoint
+            15 => model = Some(words[at + 1]),
+            // OpExecutionMode LocalSize
+            16 if words[at + 2] == 17 => local = words[at + 3],
+            54 => break,
+            _ => {}
+        }
+        at += count;
+    }
+    Some((model?, local, larp_bind::Notes::read(words)?))
+}
+
+/// The driver takes the compute and mesh modules of a corpus: every `.spv`
+/// in the folder `LARP_SPIRV_CORPUS` (`larp translate --spirv --validate`
+/// with `LARP_SPIRV_KEEP=Cs,Ms` keeps those it validated in the temporary
+/// directory's `larp-spirv`) is made into a pipeline with the bindings of
+/// `larp_bind`. The modules are no part of the repository.
+#[test]
+#[ignore = "reads a corpus of SPIR-V modules from LARP_SPIRV_CORPUS"]
+fn corpus_compute_and_mesh_modules_make_pipelines_on_the_driver() {
+    use super::vulkan::Gpu;
+    let Some(dir) = std::env::var_os("LARP_SPIRV_CORPUS") else {
+        eprintln!("no LARP_SPIRV_CORPUS: skipped");
+        return;
+    };
+    let Some(gpu) = Gpu::get() else { return };
+    let gpu = gpu.lock().unwrap_or_else(|e| e.into_inner());
+    let mut made = 0;
+    let mut failed: std::collections::BTreeMap<String, usize> = Default::default();
+    for entry in std::fs::read_dir(dir)
+        .expect("the corpus folder")
+        .filter_map(Result::ok)
+    {
+        let Ok(bytes) = std::fs::read(entry.path()) else {
+            continue;
+        };
+        let words = words_of(&bytes);
+        let Some((model, local, notes)) = entry_of(&words) else {
+            continue;
+        };
+        let made_one = if model == spirv::ExecutionModel::GLCompute as u32 {
+            gpu.compute_pipeline(&words, local, notes.wave)
+        } else if model == spirv::ExecutionModel::MeshEXT as u32 && gpu.meshes {
+            gpu.mesh_pipeline(&words)
+        } else {
+            continue;
+        };
+        match made_one {
+            Ok(()) => made += 1,
+            Err(e) => *failed.entry(e).or_default() += 1,
+        }
+    }
+    eprintln!(
+        "{made} compute and mesh pipelines made on {}; refused: {failed:?}",
+        gpu.name
+    );
+    assert!(failed.is_empty(), "{failed:?}");
+}

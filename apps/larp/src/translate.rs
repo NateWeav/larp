@@ -715,7 +715,9 @@ fn check_spirv(words: &[u32], stage: HwStage, t: &mut Tally, label: impl Fn() ->
         .args(["--target-env", "vulkan1.3"])
         .arg(&file)
         .output();
-    let keep = std::env::var_os("LARP_SPIRV_KEEP").is_some();
+    // `LARP_SPIRV_KEEP`: keep the modules (`Cs,Ms`...: of those stages).
+    let keep = std::env::var("LARP_SPIRV_KEEP")
+        .is_ok_and(|k| k.is_empty() || k == "1" || k.split(',').any(|s| s == format!("{stage:?}")));
     match out {
         Ok(o) if o.status.success() => {
             *counter(t, stage, 2) += 1;

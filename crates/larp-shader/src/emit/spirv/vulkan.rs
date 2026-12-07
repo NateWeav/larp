@@ -54,6 +54,8 @@ pub struct Gpu {
     pub name: String,
     /// The device's subgroup sizes, smallest and largest.
     pub subgroups: (u32, u32),
+    /// Mesh shaders are enabled.
+    pub meshes: bool,
 }
 
 // SAFETY: every use goes through the stand's mutex.
@@ -190,6 +192,7 @@ impl Gpu {
                 .subgroup_size_control(true)
                 .compute_full_subgroups(true)
                 .shader_demote_to_helper_invocation(true)
+                .dynamic_rendering(v13.dynamic_rendering != 0)
                 .maintenance4(v13.maintenance4 != 0);
             let mut e11 = vk::PhysicalDeviceVulkan11Features::default()
                 .shader_draw_parameters(v11.shader_draw_parameters != 0);
@@ -197,12 +200,46 @@ impl Gpu {
             let queues = [vk::DeviceQueueCreateInfo::default()
                 .queue_family_index(family)
                 .queue_priorities(&priorities)];
-            let info = vk::DeviceCreateInfo::default()
+            // Ray queries, where the device has them (the translations of
+            // programs whose structure walks are host ray queries need them).
+            let offered: Vec<String> = instance
+                .enumerate_device_extension_properties(pick)
+                .unwrap_or_default()
+                .iter()
+                .map(|e| {
+                    CStr::from_ptr(e.extension_name.as_ptr())
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .collect();
+            let has = |name: &CStr| offered.iter().any(|o| o.as_bytes() == name.to_bytes());
+            let rays = [
+                ash::khr::deferred_host_operations::NAME,
+                ash::khr::acceleration_structure::NAME,
+                ash::khr::ray_query::NAME,
+            ];
+            let mut extensions: Vec<*const std::ffi::c_char> = Vec::new();
+            let mut accel = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default()
+                .acceleration_structure(true);
+            let mut rayq = vk::PhysicalDeviceRayQueryFeaturesKHR::default().ray_query(true);
+            let mut info = vk::DeviceCreateInfo::default()
                 .queue_create_infos(&queues)
                 .enabled_features(&core)
                 .push_next(&mut e11)
                 .push_next(&mut e12)
                 .push_next(&mut e13);
+            if rays.iter().all(|&r| has(r)) {
+                extensions.extend(rays.iter().map(|r| r.as_ptr()));
+                info = info.push_next(&mut accel).push_next(&mut rayq);
+            }
+            // Mesh shaders, where the device has them.
+            let mut mesh = vk::PhysicalDeviceMeshShaderFeaturesEXT::default().mesh_shader(true);
+            let meshes = has(ash::ext::mesh_shader::NAME);
+            if meshes {
+                extensions.push(ash::ext::mesh_shader::NAME.as_ptr());
+                info = info.push_next(&mut mesh);
+            }
+            let info = info.enabled_extension_names(&extensions);
             let device = instance
                 .create_device(pick, &info, None)
                 .map_err(err("vkCreateDevice"))?;
@@ -228,8 +265,8 @@ impl Gpu {
                 None,
             ];
             let mut layouts = Vec::new();
-            for ty in types {
-                let bindings: Vec<vk::DescriptorSetLayoutBinding> = ty
+            for (set, ty) in types.into_iter().enumerate() {
+                let mut bindings: Vec<vk::DescriptorSetLayoutBinding> = ty
                     .map(|ty| {
                         vk::DescriptorSetLayoutBinding::default()
                             .binding(larp_bind::HEAP_BINDING)
@@ -239,9 +276,19 @@ impl Gpu {
                     })
                     .into_iter()
                     .collect();
-                let flags = [vk::DescriptorBindingFlags::PARTIALLY_BOUND];
-                let mut flag_info = vk::DescriptorSetLayoutBindingFlagsCreateInfo::default()
-                    .binding_flags(&flags[..bindings.len()]);
+                // (the static sampler sets: sampler `n` at binding `n`)
+                if set >= 8 {
+                    bindings.extend((0..64).map(|n| {
+                        vk::DescriptorSetLayoutBinding::default()
+                            .binding(n)
+                            .descriptor_type(vk::DescriptorType::SAMPLER)
+                            .descriptor_count(1)
+                            .stage_flags(vk::ShaderStageFlags::ALL)
+                    }));
+                }
+                let flags = vec![vk::DescriptorBindingFlags::PARTIALLY_BOUND; bindings.len()];
+                let mut flag_info =
+                    vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&flags);
                 let info = vk::DescriptorSetLayoutCreateInfo::default()
                     .bindings(&bindings)
                     .push_next(&mut flag_info);
@@ -281,6 +328,7 @@ impl Gpu {
                 layout,
                 name,
                 subgroups,
+                meshes,
             })
         }
     }
@@ -357,25 +405,72 @@ impl Gpu {
         }
     }
 
-    /// Runs compute module `words` (local size `local_x` wide, needing
-    /// subgroups of `wave` if any) over `groups` groups with `bind`, and
-    /// waits for it.
-    pub fn run(
+    /// Makes a compute pipeline of module `words` (local size `local_x`
+    /// wide, needing subgroups of `wave` if any) and throws it away: whether
+    /// the driver takes it.
+    pub fn compute_pipeline(
         &self,
         words: &[u32],
         local_x: u32,
         wave: Option<u32>,
-        groups: [u32; 3],
-        bind: &Bindings,
     ) -> Result<(), String> {
+        let (module, pipeline) = self.make_compute(words, local_x, wave)?;
+        // SAFETY: made just now and used by nothing.
+        unsafe {
+            self.device.destroy_pipeline(pipeline, None);
+            self.device.destroy_shader_module(module, None);
+        }
+        Ok(())
+    }
+
+    /// Makes a mesh pipeline of module `words` alone (rasterization
+    /// discarded: no pixel stage needed) and throws it away: whether the
+    /// driver takes it.
+    pub fn mesh_pipeline(&self, words: &[u32]) -> Result<(), String> {
         let d = &self.device;
-        let err = |what: &'static str| move |e: vk::Result| format!("{what}: {e:?}");
-        // SAFETY: every object made here is destroyed before returning,
-        // after the queue is idle.
+        // SAFETY: valid descriptions; what is made is destroyed.
         unsafe {
             let module = d
                 .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(words), None)
-                .map_err(err("shader module"))?;
+                .map_err(|e| format!("shader module: {e:?}"))?;
+            let stages = [vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::MESH_EXT)
+                .module(module)
+                .name(c"main")];
+            let raster = vk::PipelineRasterizationStateCreateInfo::default()
+                .rasterizer_discard_enable(true)
+                .line_width(1.0);
+            let mut rendering = vk::PipelineRenderingCreateInfo::default();
+            let info = vk::GraphicsPipelineCreateInfo::default()
+                .stages(&stages)
+                .rasterization_state(&raster)
+                .layout(self.layout)
+                .push_next(&mut rendering);
+            let made = d.create_graphics_pipelines(vk::PipelineCache::null(), &[info], None);
+            d.destroy_shader_module(module, None);
+            match made {
+                Ok(p) => {
+                    d.destroy_pipeline(p[0], None);
+                    Ok(())
+                }
+                Err((_, e)) => Err(format!("mesh pipeline: {e:?}")),
+            }
+        }
+    }
+
+    /// The module and the compute pipeline of [`Self::compute_pipeline`].
+    fn make_compute(
+        &self,
+        words: &[u32],
+        local_x: u32,
+        wave: Option<u32>,
+    ) -> Result<(vk::ShaderModule, vk::Pipeline), String> {
+        let d = &self.device;
+        // SAFETY: valid descriptions; on failure what was made is destroyed.
+        unsafe {
+            let module = d
+                .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(words), None)
+                .map_err(|e| format!("shader module: {e:?}"))?;
             let mut size = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default();
             let mut stage = vk::PipelineShaderStageCreateInfo::default()
                 .stage(vk::ShaderStageFlags::COMPUTE)
@@ -395,9 +490,33 @@ impl Gpu {
             let info = vk::ComputePipelineCreateInfo::default()
                 .stage(stage)
                 .layout(self.layout);
-            let pipeline = d
-                .create_compute_pipelines(vk::PipelineCache::null(), &[info], None)
-                .map_err(|(_, e)| format!("compute pipeline: {e:?}"))?[0];
+            match d.create_compute_pipelines(vk::PipelineCache::null(), &[info], None) {
+                Ok(p) => Ok((module, p[0])),
+                Err((_, e)) => {
+                    d.destroy_shader_module(module, None);
+                    Err(format!("compute pipeline: {e:?}"))
+                }
+            }
+        }
+    }
+
+    /// Runs compute module `words` (local size `local_x` wide, needing
+    /// subgroups of `wave` if any) over `groups` groups with `bind`, and
+    /// waits for it.
+    pub fn run(
+        &self,
+        words: &[u32],
+        local_x: u32,
+        wave: Option<u32>,
+        groups: [u32; 3],
+        bind: &Bindings,
+    ) -> Result<(), String> {
+        let d = &self.device;
+        let err = |what: &'static str| move |e: vk::Result| format!("{what}: {e:?}");
+        let (module, pipeline) = self.make_compute(words, local_x, wave)?;
+        // SAFETY: every object made here is destroyed before returning,
+        // after the queue is idle.
+        unsafe {
             let sizes = [vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::STORAGE_BUFFER)
                 .descriptor_count(HEAP_SLOTS)];
