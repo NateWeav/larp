@@ -15,16 +15,37 @@ use ash::vk;
 use crate::caps::Caps;
 use crate::instance::{Adapter, Instance};
 
-/// A device and its one queue. Objects made from it hold it (an `Arc`),
-/// so it outlives them all.
+/// One queue of the device. Vulkan wants its use from one thread at a
+/// time, so it is behind a lock.
+pub struct Queue {
+    /// The queue's family and what that family runs.
+    pub family: u32,
+    pub flags: vk::QueueFlags,
+    /// The bits of a time stamp the family writes, 0 for none.
+    pub timestamp_bits: u32,
+    raw: Mutex<vk::Queue>,
+}
+
+impl Queue {
+    /// Runs `f` with the queue, one caller at a time.
+    pub fn with<T>(&self, f: impl FnOnce(vk::Queue) -> T) -> T {
+        let queue = self.raw.lock().unwrap_or_else(|e| e.into_inner());
+        f(*queue)
+    }
+}
+
+/// A device and its queues. Objects made from it hold it (an `Arc`), so
+/// it outlives them all.
 pub struct Device {
     raw: ash::Device,
     /// What the device was made on.
     pub adapter: Adapter,
-    /// The family of [`Device::queue`]: graphics, compute and transfer.
+    /// The family of [`Device::with_queue`]'s queue: graphics, compute and
+    /// transfer.
     pub queue_family: u32,
-    /// The queue. Vulkan wants its use from one thread at a time.
-    queue: Mutex<vk::Queue>,
+    /// The queues ([`queue_plan`]): the first is the one of
+    /// [`Device::with_queue`].
+    queues: Vec<Queue>,
     // Dropped after the device: the device's functions are the instance's.
     instance: Arc<Instance>,
 }
@@ -54,6 +75,13 @@ impl Device {
             .position(|f| f.queue_count > 0 && f.queue_flags.contains(wanted))
             .with_context(|| format!("{} has no graphics and compute queue", adapter.name))?
             as u32;
+        let plan = queue_plan(
+            &families
+                .iter()
+                .map(|f| (f.queue_flags, f.queue_count))
+                .collect::<Vec<_>>(),
+            queue_family,
+        );
 
         let extensions: Vec<*const std::ffi::c_char> =
             extensions(&c).into_iter().map(CStr::as_ptr).collect();
@@ -146,10 +174,15 @@ impl Device {
         let mut clip =
             vk::PhysicalDeviceDepthClipEnableFeaturesEXT::default().depth_clip_enable(true);
 
-        let priorities = [1.0];
-        let queues = [vk::DeviceQueueCreateInfo::default()
-            .queue_family_index(queue_family)
-            .queue_priorities(&priorities)];
+        let priorities = [1.0; 2];
+        let queues: Vec<vk::DeviceQueueCreateInfo> = plan
+            .iter()
+            .map(|&(family, count)| {
+                vk::DeviceQueueCreateInfo::default()
+                    .queue_family_index(family)
+                    .queue_priorities(&priorities[..count as usize])
+            })
+            .collect();
         let mut info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queues)
             .enabled_extension_names(&extensions)
@@ -197,8 +230,17 @@ impl Device {
         // feature asked for was reported by this physical device.
         let raw = unsafe { instance.raw().create_device(adapter.physical, &info, None) }
             .with_context(|| format!("vkCreateDevice failed on {}", adapter.name))?;
-        // SAFETY: the family was created with one queue.
-        let queue = unsafe { raw.get_device_queue(queue_family, 0) };
+        let queues: Vec<Queue> = plan
+            .iter()
+            .flat_map(|&(family, count)| (0..count).map(move |index| (family, index)))
+            .map(|(family, index)| Queue {
+                family,
+                flags: families[family as usize].queue_flags,
+                timestamp_bits: families[family as usize].timestamp_valid_bits,
+                // SAFETY: the family was created with more than `index` queues.
+                raw: Mutex::new(unsafe { raw.get_device_queue(family, index) }),
+            })
+            .collect();
         tracing::info!(
             adapter = %adapter.name,
             driver = %adapter.driver_info,
@@ -212,7 +254,7 @@ impl Device {
             raw,
             adapter,
             queue_family,
-            queue: Mutex::new(queue),
+            queues,
             instance,
         }))
     }
@@ -232,16 +274,24 @@ impl Device {
         &self.adapter.caps
     }
 
-    /// Runs `f` with the queue, one caller at a time.
+    /// Runs `f` with the first queue, one caller at a time.
     pub fn with_queue<T>(&self, f: impl FnOnce(vk::Queue) -> T) -> T {
-        let queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-        f(*queue)
+        self.queues[0].with(f)
+    }
+
+    /// Every queue of the device ([`queue_plan`]).
+    pub fn queues(&self) -> &[Queue] {
+        &self.queues
     }
 
     /// Waits until the device has nothing left to run.
     pub fn wait_idle(&self) -> Result<()> {
-        let _queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-        // SAFETY: a live device; the queue is held, as the call wants.
+        let _held: Vec<_> = self
+            .queues
+            .iter()
+            .map(|q| q.raw.lock().unwrap_or_else(|e| e.into_inner()))
+            .collect();
+        // SAFETY: a live device; every queue is held, as the call wants.
         unsafe { self.raw.device_wait_idle() }?;
         Ok(())
     }
@@ -256,6 +306,25 @@ impl Drop for Device {
             self.raw.destroy_device(None);
         }
     }
+}
+
+/// The queues a device is made with, as (family, count), from its
+/// families' flags and counts and the graphics family: two of the graphics
+/// family where it has two (D3D12's graphics and compute queues each get
+/// one; where there is one they share it), and one of a family that copies
+/// and does nothing else where there is such a family (the DMA engine, for
+/// the copy queue).
+pub fn queue_plan(families: &[(vk::QueueFlags, u32)], graphics: u32) -> Vec<(u32, u32)> {
+    let mut plan = vec![(graphics, families[graphics as usize].1.min(2))];
+    let copies = families.iter().position(|&(flags, count)| {
+        count > 0
+            && flags.contains(vk::QueueFlags::TRANSFER)
+            && !flags.intersects(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE)
+    });
+    if let Some(family) = copies {
+        plan.push((family as u32, 1));
+    }
+    plan
 }
 
 /// Whether anything of `VK_EXT_extended_dynamic_state2` beyond what 1.3
@@ -331,6 +400,15 @@ pub fn extensions(c: &Caps) -> Vec<&'static CStr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_queues_are_two_of_the_graphics_family_and_one_that_only_copies() {
+        let g = vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE | vk::QueueFlags::TRANSFER;
+        let c = vk::QueueFlags::COMPUTE | vk::QueueFlags::TRANSFER;
+        let t = vk::QueueFlags::TRANSFER | vk::QueueFlags::SPARSE_BINDING;
+        assert_eq!(queue_plan(&[(g, 1), (c, 4), (t, 2)], 0), [(0, 1), (2, 1)]);
+        assert_eq!(queue_plan(&[(g, 16), (c, 8)], 0), [(0, 2)]);
+    }
 
     #[test]
     fn a_bare_device_is_made_with_the_swapchain_extension_alone() {

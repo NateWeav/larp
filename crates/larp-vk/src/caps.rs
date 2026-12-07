@@ -124,6 +124,12 @@ pub struct Caps {
     pub sparse_residency_image_3d: bool,
     pub sparse_residency_aliased: bool,
 
+    // Waves.
+    /// The fewest and most lanes a wave (subgroup) has
+    /// (`minSubgroupSize`, `maxSubgroupSize`; 0 where not read).
+    pub min_subgroup_size: u32,
+    pub max_subgroup_size: u32,
+
     // The rest.
     pub fragment_shading_rate: bool,
     pub custom_border_color: bool,

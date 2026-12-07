@@ -1,0 +1,1160 @@
+//! `ID3D12CommandAllocator` and `ID3D12GraphicsCommandList`.
+//!
+//! An allocator is a command pool; a list records straight into a
+//! command buffer of the pool of the allocator it was last reset onto.
+//! The command buffer belongs to the allocator, not the list: as on
+//! D3D12, a list submitted may be reset onto another allocator at once
+//! while its recording runs, and what it recorded is given back only when
+//! its allocator is reset (`vkResetCommandPool`) or let go.
+//!
+//! D3D12 finishes and flushes all work at the end of each
+//! `ExecuteCommandLists` (Microsoft's enhanced barriers specification:
+//! "D3D12 requires a full finish and flush of all GPU work at
+//! ExecuteCommandLists completion"); Vulkan has nothing of the kind
+//! between submissions. So every list ends with a barrier from all work
+//! and all writes to all later work and the CPU's reads: what a list
+//! wrote is seen by the lists after it on its queue and, once a fence
+//! says the work is done, by the CPU (`VK_ACCESS_2_HOST_READ_BIT`).
+//!
+//! Barriers: a buffer needs no layout, so `ResourceBarrier` on buffers
+//! (transition, aliasing, unordered access) is a barrier from all work to
+//! all work, and `Barrier`'s global and buffer barriers are barriers
+//! between the stages D3D12's sync bits name ([`stages`]), with all
+//! writes made visible ([`accesses`]).
+
+use std::sync::{Arc, Mutex};
+
+use ash::vk;
+use windows::Win32::Foundation;
+use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG};
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::{Direct3D, Dxgi};
+use windows_core::{ComObject, HRESULT, Interface, Ref, implement};
+
+use crate::d3d12::core::Core;
+use crate::d3d12::device::Device;
+use crate::d3d12::object::{Base, device_child, stub};
+use crate::d3d12::resource::Resource;
+
+/// An allocator's command pool and the command buffers made from it.
+pub struct Pool {
+    core: Arc<Core>,
+    pub family: u32,
+    /// Whether the family runs graphics work (not only copies).
+    pub graphics: bool,
+    state: Mutex<PoolState>,
+}
+
+struct PoolState {
+    raw: vk::CommandPool,
+    /// Reset and ready to record.
+    free: Vec<vk::CommandBuffer>,
+    /// Recorded since the last reset.
+    used: Vec<vk::CommandBuffer>,
+    /// Lists recording on it now: D3D12 allows one.
+    recording: u32,
+}
+
+impl Pool {
+    fn new(core: &Arc<Core>, family: u32) -> Result<Self, HRESULT> {
+        let info = vk::CommandPoolCreateInfo::default().queue_family_index(family);
+        // SAFETY: a live device; the family exists.
+        let raw = unsafe { core.vk.raw().create_command_pool(&info, None) }
+            .map_err(|r| core.failed(r))?;
+        let graphics = core
+            .slots
+            .iter()
+            .any(|s| s.family == family && s.flags.contains(vk::QueueFlags::GRAPHICS));
+        Ok(Self {
+            core: core.clone(),
+            family,
+            graphics,
+            state: Mutex::new(PoolState {
+                raw,
+                free: Vec::new(),
+                used: Vec::new(),
+                recording: 0,
+            }),
+        })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, PoolState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A command buffer of the pool, begun. `E_INVALIDARG` where a list
+    /// records on the pool already.
+    fn begin(&self) -> Result<vk::CommandBuffer, HRESULT> {
+        let device = self.core.vk.raw();
+        let mut s = self.lock();
+        if s.recording > 0 {
+            return Err(E_INVALIDARG);
+        }
+        let command = match s.free.pop() {
+            Some(c) => c,
+            None => {
+                let info = vk::CommandBufferAllocateInfo::default()
+                    .command_pool(s.raw)
+                    .level(vk::CommandBufferLevel::PRIMARY)
+                    .command_buffer_count(1);
+                // SAFETY: the pool is held.
+                unsafe { device.allocate_command_buffers(&info) }
+                    .map_err(|r| self.core.failed(r))?[0]
+            }
+        };
+        // D3D12 lets a closed list be executed again, also while an
+        // earlier execution runs: the buffer may be pending more than once.
+        let info = vk::CommandBufferBeginInfo::default()
+            .flags(vk::CommandBufferUsageFlags::SIMULTANEOUS_USE);
+        // SAFETY: the pool is held; the buffer is in the initial state
+        // (new, or reset with the pool).
+        unsafe { device.begin_command_buffer(command, &info) }.map_err(|r| self.core.failed(r))?;
+        s.used.push(command);
+        s.recording += 1;
+        Ok(command)
+    }
+
+    fn end_recording(&self) {
+        let mut s = self.lock();
+        s.recording = s.recording.saturating_sub(1);
+    }
+
+    /// `ID3D12CommandAllocator::Reset`: every command buffer of the pool
+    /// back to the initial state. `E_FAIL` while a list records on it, as
+    /// D3D12 answers.
+    fn reset(&self) -> Result<(), HRESULT> {
+        let mut s = self.lock();
+        if s.recording > 0 {
+            return Err(E_FAIL);
+        }
+        // SAFETY: the pool is held; none of its buffers runs any more (the
+        // title's promise to D3D12 for an allocator it resets).
+        unsafe {
+            self.core
+                .vk
+                .raw()
+                .reset_command_pool(s.raw, vk::CommandPoolResetFlags::empty())
+        }
+        .map_err(|r| self.core.failed(r))?;
+        let used = std::mem::take(&mut s.used);
+        s.free.extend(used);
+        Ok(())
+    }
+}
+
+impl Drop for Pool {
+    fn drop(&mut self) {
+        let raw = self.lock().raw;
+        self.core.retire(move |device| {
+            // SAFETY: none of its command buffers runs any more.
+            unsafe { device.destroy_command_pool(raw, None) };
+        });
+    }
+}
+
+/// `ID3D12CommandAllocator`.
+#[implement(ID3D12CommandAllocator)]
+pub struct Allocator {
+    pub base: Base,
+    pub device: ComObject<Device>,
+    pub kind: D3D12_COMMAND_LIST_TYPE,
+    pub pool: Arc<Pool>,
+}
+
+impl Allocator {
+    pub fn new(
+        device: &ComObject<Device>,
+        kind: D3D12_COMMAND_LIST_TYPE,
+    ) -> windows_core::Result<Self> {
+        let family = device.family_for(kind)?;
+        Ok(Self {
+            base: Base::default(),
+            device: device.clone(),
+            kind,
+            pool: Arc::new(Pool::new(&device.core, family)?),
+        })
+    }
+}
+
+impl Drop for Allocator {
+    fn drop(&mut self) {
+        // The pool goes when the lists recorded on it let it go too; its
+        // `Drop` defers the destruction. The private data goes after it.
+        let private = self.base.take();
+        self.device.core.retire(move |_| drop(private));
+    }
+}
+
+device_child!(Allocator_Impl);
+
+impl ID3D12Pageable_Impl for Allocator_Impl {}
+
+impl ID3D12CommandAllocator_Impl for Allocator_Impl {
+    fn Reset(&self) -> windows_core::Result<()> {
+        self.pool.reset().map_err(Into::into)
+    }
+}
+
+/// What a list records into now.
+struct Recording {
+    pool: Arc<Pool>,
+    command: vk::CommandBuffer,
+}
+
+struct ListState {
+    /// The pool and command buffer of the last reset, kept after `Close`
+    /// for the submission.
+    current: Option<Recording>,
+    open: bool,
+    /// The first error of the recording, which `Close` answers.
+    error: Option<HRESULT>,
+}
+
+/// `ID3D12GraphicsCommandList`.
+#[implement(ID3D12GraphicsCommandList10)]
+pub struct List {
+    pub base: Base,
+    pub device: ComObject<Device>,
+    pub kind: D3D12_COMMAND_LIST_TYPE,
+    state: Mutex<ListState>,
+}
+
+/// A barrier from all work and its writes to all later work, and to the
+/// CPU's reads and writes.
+fn full_barrier(device: &ash::Device, command: vk::CommandBuffer, host: bool) {
+    let mut dst_stage = vk::PipelineStageFlags2::ALL_COMMANDS;
+    let mut dst_access = vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE;
+    if host {
+        dst_stage |= vk::PipelineStageFlags2::HOST;
+        dst_access |= vk::AccessFlags2::HOST_READ | vk::AccessFlags2::HOST_WRITE;
+    }
+    let barrier = [vk::MemoryBarrier2::default()
+        .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+        .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+        .dst_stage_mask(dst_stage)
+        .dst_access_mask(dst_access)];
+    // SAFETY: a command buffer recording, its pool held by the list's
+    // recording (D3D12's one list per allocator).
+    unsafe {
+        device.cmd_pipeline_barrier2(
+            command,
+            &vk::DependencyInfo::default().memory_barriers(&barrier),
+        )
+    };
+}
+
+/// The Vulkan stages D3D12's sync bits name, on a family that runs
+/// graphics work or one that copies only (where every stage but copies is
+/// all commands). Split barriers and the stages this device has no
+/// extension for are all commands: never less than D3D12 asked.
+pub fn stages(
+    sync: D3D12_BARRIER_SYNC,
+    graphics: bool,
+    caps: &crate::Caps,
+) -> vk::PipelineStageFlags2 {
+    use vk::PipelineStageFlags2 as S;
+    let s = sync.0;
+    if s == D3D12_BARRIER_SYNC_NONE.0 {
+        return S::NONE;
+    }
+    if s & (D3D12_BARRIER_SYNC_ALL.0 | D3D12_BARRIER_SYNC_SPLIT.0) != 0 {
+        return S::ALL_COMMANDS;
+    }
+    let has = |bit: D3D12_BARRIER_SYNC| s & bit.0 != 0;
+    let mut out = S::NONE;
+    let mut all = false;
+    let vertex = S::VERTEX_INPUT | S::PRE_RASTERIZATION_SHADERS;
+    for (bit, stages) in [
+        (D3D12_BARRIER_SYNC_DRAW, S::ALL_GRAPHICS),
+        (D3D12_BARRIER_SYNC_INDEX_INPUT, S::INDEX_INPUT),
+        (D3D12_BARRIER_SYNC_VERTEX_SHADING, vertex),
+        (D3D12_BARRIER_SYNC_PIXEL_SHADING, S::FRAGMENT_SHADER),
+        (
+            D3D12_BARRIER_SYNC_DEPTH_STENCIL,
+            S::EARLY_FRAGMENT_TESTS | S::LATE_FRAGMENT_TESTS,
+        ),
+        (D3D12_BARRIER_SYNC_RENDER_TARGET, S::COLOR_ATTACHMENT_OUTPUT),
+        (D3D12_BARRIER_SYNC_COMPUTE_SHADING, S::COMPUTE_SHADER),
+        (D3D12_BARRIER_SYNC_COPY, S::COPY),
+        (D3D12_BARRIER_SYNC_RESOLVE, S::RESOLVE),
+        (D3D12_BARRIER_SYNC_EXECUTE_INDIRECT, S::DRAW_INDIRECT),
+        (
+            D3D12_BARRIER_SYNC_ALL_SHADING,
+            vertex | S::FRAGMENT_SHADER | S::COMPUTE_SHADER,
+        ),
+        (
+            D3D12_BARRIER_SYNC_NON_PIXEL_SHADING,
+            vertex | S::COMPUTE_SHADER,
+        ),
+        (
+            D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW,
+            S::CLEAR | S::COMPUTE_SHADER | S::COPY,
+        ),
+    ] {
+        if has(bit) {
+            out |= stages;
+        }
+    }
+    let structures = D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0
+        | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE.0
+        | D3D12_BARRIER_SYNC_EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO.0;
+    if s & structures != 0 {
+        if caps.acceleration_structure {
+            out |= S::ACCELERATION_STRUCTURE_BUILD_KHR;
+        } else {
+            all = true;
+        }
+    }
+    // Ray-tracing pipelines are not asked of the driver; video is not
+    // run here: all commands.
+    let known = D3D12_BARRIER_SYNC_DRAW.0
+        | D3D12_BARRIER_SYNC_INDEX_INPUT.0
+        | D3D12_BARRIER_SYNC_VERTEX_SHADING.0
+        | D3D12_BARRIER_SYNC_PIXEL_SHADING.0
+        | D3D12_BARRIER_SYNC_DEPTH_STENCIL.0
+        | D3D12_BARRIER_SYNC_RENDER_TARGET.0
+        | D3D12_BARRIER_SYNC_COMPUTE_SHADING.0
+        | D3D12_BARRIER_SYNC_COPY.0
+        | D3D12_BARRIER_SYNC_RESOLVE.0
+        | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0
+        | D3D12_BARRIER_SYNC_ALL_SHADING.0
+        | D3D12_BARRIER_SYNC_NON_PIXEL_SHADING.0
+        | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0
+        | structures;
+    if s & !known != 0 || all {
+        return S::ALL_COMMANDS;
+    }
+    if !graphics && !(S::COPY | S::CLEAR).contains(out) {
+        return S::ALL_COMMANDS;
+    }
+    out
+}
+
+/// The access masks of a barrier whose D3D12 accesses are `before` and
+/// `after`: all writes made available where `before` wrote (or is
+/// `COMMON`, which allows any), and visible to all reads and writes
+/// unless `after` is no access. Precise masks would buy nothing for a
+/// buffer, which has no layout and no compression; these are valid with
+/// every stage.
+pub fn accesses(
+    before: D3D12_BARRIER_ACCESS,
+    after: D3D12_BARRIER_ACCESS,
+) -> (vk::AccessFlags2, vk::AccessFlags2) {
+    let writes = D3D12_BARRIER_ACCESS_RENDER_TARGET.0
+        | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
+        | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE.0
+        | D3D12_BARRIER_ACCESS_STREAM_OUTPUT.0
+        | D3D12_BARRIER_ACCESS_COPY_DEST.0
+        | D3D12_BARRIER_ACCESS_RESOLVE_DEST.0
+        | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0
+        | D3D12_BARRIER_ACCESS_VIDEO_DECODE_WRITE.0
+        | D3D12_BARRIER_ACCESS_VIDEO_PROCESS_WRITE.0
+        | D3D12_BARRIER_ACCESS_VIDEO_ENCODE_WRITE.0;
+    let none = D3D12_BARRIER_ACCESS_NO_ACCESS.0;
+    let src = if before.0 == none {
+        vk::AccessFlags2::NONE
+    } else if before == D3D12_BARRIER_ACCESS_COMMON || before.0 & writes != 0 {
+        vk::AccessFlags2::MEMORY_WRITE
+    } else {
+        vk::AccessFlags2::NONE
+    };
+    let dst = if after.0 == none {
+        vk::AccessFlags2::NONE
+    } else {
+        vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE
+    };
+    (src, dst)
+}
+
+impl List {
+    pub fn new(
+        device: &ComObject<Device>,
+        kind: D3D12_COMMAND_LIST_TYPE,
+    ) -> windows_core::Result<Self> {
+        device.family_for(kind)?;
+        Ok(Self {
+            base: Base::default(),
+            device: device.clone(),
+            kind,
+            state: Mutex::new(ListState {
+                current: None,
+                open: false,
+                error: None,
+            }),
+        })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, ListState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The closed recording to submit, with the family it is for; `None`
+    /// for a list open or never recorded.
+    pub fn submission(&self) -> Option<(vk::CommandBuffer, u32)> {
+        let s = self.lock();
+        if s.open {
+            return None;
+        }
+        s.current.as_ref().map(|r| (r.command, r.pool.family))
+    }
+
+    /// Records with the open command buffer: nothing where the list is not
+    /// open (D3D12 removes the device then; here the call is dropped and
+    /// `Close` says so).
+    fn record(&self, f: impl FnOnce(&ash::Device, vk::CommandBuffer, &Pool)) {
+        let mut s = self.lock();
+        if !s.open {
+            s.error.get_or_insert(E_FAIL);
+            return;
+        }
+        let r = s.current.as_ref().expect("an open list records");
+        f(self.device.core.vk.raw(), r.command, &r.pool);
+    }
+
+    fn fail(&self, e: HRESULT) {
+        self.lock().error.get_or_insert(e);
+    }
+
+    /// `Reset`: opens the list on `allocator`, whose type must be the
+    /// list's. `E_FAIL` for a list open, as on D3D12.
+    fn reset(
+        &self,
+        allocator: Ref<ID3D12CommandAllocator>,
+        _state: Ref<ID3D12PipelineState>,
+    ) -> windows_core::Result<()> {
+        let allocator = allocator
+            .ok()?
+            .cast_object_ref::<Allocator>()
+            .map_err(|_| E_INVALIDARG)?;
+        if allocator.kind != self.kind {
+            return Err(E_INVALIDARG.into());
+        }
+        let mut s = self.lock();
+        if s.open {
+            return Err(E_FAIL.into());
+        }
+        let command = allocator.pool.begin()?;
+        s.current = Some(Recording {
+            pool: allocator.pool.clone(),
+            command,
+        });
+        s.open = true;
+        s.error = None;
+        Ok(())
+    }
+
+    /// `Close`: ends the recording with the barrier every list ends with
+    /// (the module's notes). The first error of the recording, if any.
+    fn close(&self) -> windows_core::Result<()> {
+        let mut s = self.lock();
+        if !s.open {
+            return Err(E_FAIL.into());
+        }
+        s.open = false;
+        let r = s.current.as_ref().expect("an open list records");
+        let device = self.device.core.vk.raw();
+        full_barrier(device, r.command, true);
+        // SAFETY: recording, its pool held by this list's recording.
+        let ended = unsafe { device.end_command_buffer(r.command) };
+        r.pool.end_recording();
+        if let Err(e) = ended {
+            return Err(self.device.core.failed(e).into());
+        }
+        match s.error.take() {
+            Some(e) => Err(e.into()),
+            None => Ok(()),
+        }
+    }
+
+    fn get_type(&self) -> D3D12_COMMAND_LIST_TYPE {
+        self.kind
+    }
+
+    fn copy_buffer_region(
+        &self,
+        dst: Ref<ID3D12Resource>,
+        dst_offset: u64,
+        src: Ref<ID3D12Resource>,
+        src_offset: u64,
+        bytes: u64,
+    ) {
+        let (Some(dst), Some(src)) = (buffer_of(&dst), buffer_of(&src)) else {
+            return self.fail(E_INVALIDARG);
+        };
+        self.copy(dst, dst_offset, src, src_offset, bytes);
+    }
+
+    fn copy(&self, dst: &Resource, dst_offset: u64, src: &Resource, src_offset: u64, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        if dst_offset.saturating_add(bytes) > dst.desc.Width
+            || src_offset.saturating_add(bytes) > src.desc.Width
+        {
+            return self.fail(E_INVALIDARG);
+        }
+        self.record(|device, command, _| {
+            let region = [vk::BufferCopy {
+                src_offset,
+                dst_offset,
+                size: bytes,
+            }];
+            // SAFETY: recording; both buffers are live (the title's
+            // promise to D3D12 until the list has run), the range inside
+            // both.
+            unsafe { device.cmd_copy_buffer(command, src.buffer, dst.buffer, &region) };
+        });
+    }
+
+    fn copy_resource(&self, dst: Ref<ID3D12Resource>, src: Ref<ID3D12Resource>) {
+        let (Some(d), Some(s)) = (buffer_of(&dst), buffer_of(&src)) else {
+            return self.fail(E_INVALIDARG);
+        };
+        if d.desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER
+            || s.desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER
+        {
+            let () = stub!("ID3D12GraphicsCommandList::CopyResource of a texture");
+            return;
+        }
+        if d.desc.Width != s.desc.Width {
+            return self.fail(E_INVALIDARG);
+        }
+        self.copy(d, 0, s, 0, d.desc.Width);
+    }
+
+    /// `ResourceBarrier`: on buffers, a barrier from all work to all work
+    /// (the module's notes); on textures, the textures part's.
+    fn resource_barrier(&self, count: u32, barriers: *const D3D12_RESOURCE_BARRIER) {
+        if count == 0 || barriers.is_null() {
+            return;
+        }
+        // SAFETY: the caller passes `count` barriers.
+        let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
+        let textures = barriers.iter().any(|b| {
+            // SAFETY: the union member the barrier's type names.
+            let resource = unsafe {
+                match b.Type {
+                    D3D12_RESOURCE_BARRIER_TYPE_TRANSITION => {
+                        b.Anonymous.Transition.pResource.as_ref()
+                    }
+                    D3D12_RESOURCE_BARRIER_TYPE_UAV => b.Anonymous.UAV.pResource.as_ref(),
+                    _ => None,
+                }
+            };
+            resource
+                .and_then(|r| r.cast_object_ref::<Resource>().ok())
+                .is_some_and(|r| r.desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
+        });
+        if textures {
+            let () = stub!("ID3D12GraphicsCommandList::ResourceBarrier on a texture");
+        }
+        self.record(|device, command, _| full_barrier(device, command, false));
+    }
+
+    /// `ID3D12GraphicsCommandList7::Barrier`: global and buffer barriers
+    /// between the stages their sync bits name; texture barriers are the
+    /// textures part's.
+    fn barrier(&self, count: u32, groups: *const D3D12_BARRIER_GROUP) {
+        if count == 0 || groups.is_null() {
+            return;
+        }
+        // SAFETY: the caller passes `count` groups.
+        let groups = unsafe { std::slice::from_raw_parts(groups, count as usize) };
+        let caps = *self.device.core.vk.caps();
+        self.record(|device, command, pool| {
+            let mut memory = Vec::new();
+            let mut add = |sync_before, sync_after, access_before, access_after| {
+                let (src_access, dst_access) = accesses(access_before, access_after);
+                memory.push(
+                    vk::MemoryBarrier2::default()
+                        .src_stage_mask(stages(sync_before, pool.graphics, &caps))
+                        .dst_stage_mask(stages(sync_after, pool.graphics, &caps))
+                        .src_access_mask(src_access)
+                        .dst_access_mask(dst_access),
+                );
+            };
+            for g in groups {
+                let n = g.NumBarriers as usize;
+                match g.Type {
+                    D3D12_BARRIER_TYPE_GLOBAL => {
+                        // SAFETY: the union member the group's type names,
+                        // `n` of them.
+                        let list =
+                            unsafe { std::slice::from_raw_parts(g.Anonymous.pGlobalBarriers, n) };
+                        for b in list {
+                            add(b.SyncBefore, b.SyncAfter, b.AccessBefore, b.AccessAfter);
+                        }
+                    }
+                    D3D12_BARRIER_TYPE_BUFFER => {
+                        // SAFETY: as above.
+                        let list =
+                            unsafe { std::slice::from_raw_parts(g.Anonymous.pBufferBarriers, n) };
+                        // A buffer barrier is a memory barrier: Vulkan's
+                        // buffer barriers add only a range and an owner,
+                        // neither of which matters here.
+                        for b in list {
+                            add(b.SyncBefore, b.SyncAfter, b.AccessBefore, b.AccessAfter);
+                        }
+                    }
+                    _ => {
+                        let () = stub!("ID3D12GraphicsCommandList7::Barrier on a texture");
+                    }
+                }
+            }
+            if !memory.is_empty() {
+                // SAFETY: recording; the barriers' stages are of the
+                // pool's family ([`stages`]).
+                unsafe {
+                    device.cmd_pipeline_barrier2(
+                        command,
+                        &vk::DependencyInfo::default().memory_barriers(&memory),
+                    )
+                };
+            }
+        });
+    }
+}
+
+/// The buffer `resource` is, where it is one of ours.
+fn buffer_of<'a>(resource: &'a Ref<'_, ID3D12Resource>) -> Option<&'a Resource> {
+    let r = resource.as_ref()?.cast_object_ref::<Resource>().ok()?;
+    Some(&**r)
+}
+
+impl Drop for List {
+    fn drop(&mut self) {
+        let s = self.state.get_mut().unwrap_or_else(|e| e.into_inner());
+        if s.open
+            && let Some(r) = &s.current
+        {
+            r.pool.end_recording();
+        }
+        // The private data goes when the recording it may be in has run.
+        let private = self.base.take();
+        let recording = s.current.take().map(|r| r.pool);
+        self.device.core.retire(move |_| {
+            drop(recording);
+            drop(private);
+        });
+    }
+}
+
+device_child!(List_Impl);
+
+impl ID3D12CommandList_Impl for List_Impl {
+    fn GetType(&self) -> D3D12_COMMAND_LIST_TYPE {
+        self.get_type()
+    }
+}
+
+impl ID3D12GraphicsCommandList_Impl for List_Impl {
+    fn Close(&self) -> windows_core::Result<()> {
+        self.close()
+    }
+    fn Reset(
+        &self,
+        pallocator: windows_core::Ref<ID3D12CommandAllocator>,
+        pinitialstate: windows_core::Ref<ID3D12PipelineState>,
+    ) -> windows_core::Result<()> {
+        self.reset(pallocator, pinitialstate)
+    }
+    fn ClearState(&self, _ppipelinestate: windows_core::Ref<ID3D12PipelineState>) {
+        stub!("ID3D12GraphicsCommandList::ClearState")
+    }
+    fn DrawInstanced(
+        &self,
+        _vertexcountperinstance: u32,
+        _instancecount: u32,
+        _startvertexlocation: u32,
+        _startinstancelocation: u32,
+    ) {
+        stub!("ID3D12GraphicsCommandList::DrawInstanced")
+    }
+    fn DrawIndexedInstanced(
+        &self,
+        _indexcountperinstance: u32,
+        _instancecount: u32,
+        _startindexlocation: u32,
+        _basevertexlocation: i32,
+        _startinstancelocation: u32,
+    ) {
+        stub!("ID3D12GraphicsCommandList::DrawIndexedInstanced")
+    }
+    fn Dispatch(&self, _threadgroupcountx: u32, _threadgroupcounty: u32, _threadgroupcountz: u32) {
+        stub!("ID3D12GraphicsCommandList::Dispatch")
+    }
+    fn CopyBufferRegion(
+        &self,
+        pdstbuffer: windows_core::Ref<ID3D12Resource>,
+        dstoffset: u64,
+        psrcbuffer: windows_core::Ref<ID3D12Resource>,
+        srcoffset: u64,
+        numbytes: u64,
+    ) {
+        self.copy_buffer_region(pdstbuffer, dstoffset, psrcbuffer, srcoffset, numbytes)
+    }
+    fn CopyTextureRegion(
+        &self,
+        _pdst: *const D3D12_TEXTURE_COPY_LOCATION,
+        _dstx: u32,
+        _dsty: u32,
+        _dstz: u32,
+        _psrc: *const D3D12_TEXTURE_COPY_LOCATION,
+        _psrcbox: *const D3D12_BOX,
+    ) {
+        stub!("ID3D12GraphicsCommandList::CopyTextureRegion")
+    }
+    fn CopyResource(
+        &self,
+        pdstresource: windows_core::Ref<ID3D12Resource>,
+        psrcresource: windows_core::Ref<ID3D12Resource>,
+    ) {
+        self.copy_resource(pdstresource, psrcresource)
+    }
+    fn CopyTiles(
+        &self,
+        _ptiledresource: windows_core::Ref<ID3D12Resource>,
+        _ptileregionstartcoordinate: *const D3D12_TILED_RESOURCE_COORDINATE,
+        _ptileregionsize: *const D3D12_TILE_REGION_SIZE,
+        _pbuffer: windows_core::Ref<ID3D12Resource>,
+        _bufferstartoffsetinbytes: u64,
+        _flags: D3D12_TILE_COPY_FLAGS,
+    ) {
+        stub!("ID3D12GraphicsCommandList::CopyTiles")
+    }
+    fn ResolveSubresource(
+        &self,
+        _pdstresource: windows_core::Ref<ID3D12Resource>,
+        _dstsubresource: u32,
+        _psrcresource: windows_core::Ref<ID3D12Resource>,
+        _srcsubresource: u32,
+        _format: Dxgi::Common::DXGI_FORMAT,
+    ) {
+        stub!("ID3D12GraphicsCommandList::ResolveSubresource")
+    }
+    fn IASetPrimitiveTopology(&self, _primitivetopology: Direct3D::D3D_PRIMITIVE_TOPOLOGY) {
+        stub!("ID3D12GraphicsCommandList::IASetPrimitiveTopology")
+    }
+    fn RSSetViewports(&self, _numviewports: u32, _pviewports: *const D3D12_VIEWPORT) {
+        stub!("ID3D12GraphicsCommandList::RSSetViewports")
+    }
+    fn RSSetScissorRects(&self, _numrects: u32, _prects: *const Foundation::RECT) {
+        stub!("ID3D12GraphicsCommandList::RSSetScissorRects")
+    }
+    fn OMSetBlendFactor(&self, _blendfactor: *const f32) {
+        stub!("ID3D12GraphicsCommandList::OMSetBlendFactor")
+    }
+    fn OMSetStencilRef(&self, _stencilref: u32) {
+        stub!("ID3D12GraphicsCommandList::OMSetStencilRef")
+    }
+    fn SetPipelineState(&self, _ppipelinestate: windows_core::Ref<ID3D12PipelineState>) {
+        stub!("ID3D12GraphicsCommandList::SetPipelineState")
+    }
+    fn ResourceBarrier(&self, numbarriers: u32, pbarriers: *const D3D12_RESOURCE_BARRIER) {
+        self.resource_barrier(numbarriers, pbarriers)
+    }
+    fn ExecuteBundle(&self, _pcommandlist: windows_core::Ref<ID3D12GraphicsCommandList>) {
+        stub!("ID3D12GraphicsCommandList::ExecuteBundle")
+    }
+    fn SetDescriptorHeaps(
+        &self,
+        _numdescriptorheaps: u32,
+        _ppdescriptorheaps: *const Option<ID3D12DescriptorHeap>,
+    ) {
+        stub!("ID3D12GraphicsCommandList::SetDescriptorHeaps")
+    }
+    fn SetComputeRootSignature(&self, _prootsignature: windows_core::Ref<ID3D12RootSignature>) {
+        stub!("ID3D12GraphicsCommandList::SetComputeRootSignature")
+    }
+    fn SetGraphicsRootSignature(&self, _prootsignature: windows_core::Ref<ID3D12RootSignature>) {
+        stub!("ID3D12GraphicsCommandList::SetGraphicsRootSignature")
+    }
+    fn SetComputeRootDescriptorTable(
+        &self,
+        _rootparameterindex: u32,
+        _basedescriptor: &D3D12_GPU_DESCRIPTOR_HANDLE,
+    ) {
+        stub!("ID3D12GraphicsCommandList::SetComputeRootDescriptorTable")
+    }
+    fn SetGraphicsRootDescriptorTable(
+        &self,
+        _rootparameterindex: u32,
+        _basedescriptor: &D3D12_GPU_DESCRIPTOR_HANDLE,
+    ) {
+        stub!("ID3D12GraphicsCommandList::SetGraphicsRootDescriptorTable")
+    }
+    fn SetComputeRoot32BitConstant(
+        &self,
+        _rootparameterindex: u32,
+        _srcdata: u32,
+        _destoffsetin32bitvalues: u32,
+    ) {
+        stub!("ID3D12GraphicsCommandList::SetComputeRoot32BitConstant")
+    }
+    fn SetGraphicsRoot32BitConstant(
+        &self,
+        _rootparameterindex: u32,
+        _srcdata: u32,
+        _destoffsetin32bitvalues: u32,
+    ) {
+        stub!("ID3D12GraphicsCommandList::SetGraphicsRoot32BitConstant")
+    }
+    fn SetComputeRoot32BitConstants(
+        &self,
+        _rootparameterindex: u32,
+        _num32bitvaluestoset: u32,
+        _psrcdata: *const core::ffi::c_void,
+        _destoffsetin32bitvalues: u32,
+    ) {
+        stub!("ID3D12GraphicsCommandList::SetComputeRoot32BitConstants")
+    }
+    fn SetGraphicsRoot32BitConstants(
+        &self,
+        _rootparameterindex: u32,
+        _num32bitvaluestoset: u32,
+        _psrcdata: *const core::ffi::c_void,
+        _destoffsetin32bitvalues: u32,
+    ) {
+        stub!("ID3D12GraphicsCommandList::SetGraphicsRoot32BitConstants")
+    }
+    fn SetComputeRootConstantBufferView(&self, _rootparameterindex: u32, _bufferlocation: u64) {
+        stub!("ID3D12GraphicsCommandList::SetComputeRootConstantBufferView")
+    }
+    fn SetGraphicsRootConstantBufferView(&self, _rootparameterindex: u32, _bufferlocation: u64) {
+        stub!("ID3D12GraphicsCommandList::SetGraphicsRootConstantBufferView")
+    }
+    fn SetComputeRootShaderResourceView(&self, _rootparameterindex: u32, _bufferlocation: u64) {
+        stub!("ID3D12GraphicsCommandList::SetComputeRootShaderResourceView")
+    }
+    fn SetGraphicsRootShaderResourceView(&self, _rootparameterindex: u32, _bufferlocation: u64) {
+        stub!("ID3D12GraphicsCommandList::SetGraphicsRootShaderResourceView")
+    }
+    fn SetComputeRootUnorderedAccessView(&self, _rootparameterindex: u32, _bufferlocation: u64) {
+        stub!("ID3D12GraphicsCommandList::SetComputeRootUnorderedAccessView")
+    }
+    fn SetGraphicsRootUnorderedAccessView(&self, _rootparameterindex: u32, _bufferlocation: u64) {
+        stub!("ID3D12GraphicsCommandList::SetGraphicsRootUnorderedAccessView")
+    }
+    fn IASetIndexBuffer(&self, _pview: *const D3D12_INDEX_BUFFER_VIEW) {
+        stub!("ID3D12GraphicsCommandList::IASetIndexBuffer")
+    }
+    fn IASetVertexBuffers(
+        &self,
+        _startslot: u32,
+        _numviews: u32,
+        _pviews: *const D3D12_VERTEX_BUFFER_VIEW,
+    ) {
+        stub!("ID3D12GraphicsCommandList::IASetVertexBuffers")
+    }
+    fn SOSetTargets(
+        &self,
+        _startslot: u32,
+        _numviews: u32,
+        _pviews: *const D3D12_STREAM_OUTPUT_BUFFER_VIEW,
+    ) {
+        stub!("ID3D12GraphicsCommandList::SOSetTargets")
+    }
+    fn OMSetRenderTargets(
+        &self,
+        _numrendertargetdescriptors: u32,
+        _prendertargetdescriptors: *const D3D12_CPU_DESCRIPTOR_HANDLE,
+        _rtssinglehandletodescriptorrange: windows_core::BOOL,
+        _pdepthstencildescriptor: *const D3D12_CPU_DESCRIPTOR_HANDLE,
+    ) {
+        stub!("ID3D12GraphicsCommandList::OMSetRenderTargets")
+    }
+    fn ClearDepthStencilView(
+        &self,
+        _depthstencilview: &D3D12_CPU_DESCRIPTOR_HANDLE,
+        _clearflags: D3D12_CLEAR_FLAGS,
+        _depth: f32,
+        _stencil: u8,
+        _numrects: u32,
+        _prects: *const Foundation::RECT,
+    ) {
+        stub!("ID3D12GraphicsCommandList::ClearDepthStencilView")
+    }
+    fn ClearRenderTargetView(
+        &self,
+        _rendertargetview: &D3D12_CPU_DESCRIPTOR_HANDLE,
+        _colorrgba: *const f32,
+        _numrects: u32,
+        _prects: *const Foundation::RECT,
+    ) {
+        stub!("ID3D12GraphicsCommandList::ClearRenderTargetView")
+    }
+    fn ClearUnorderedAccessViewUint(
+        &self,
+        _viewgpuhandleincurrentheap: &D3D12_GPU_DESCRIPTOR_HANDLE,
+        _viewcpuhandle: &D3D12_CPU_DESCRIPTOR_HANDLE,
+        _presource: windows_core::Ref<ID3D12Resource>,
+        _values: *const u32,
+        _numrects: u32,
+        _prects: *const Foundation::RECT,
+    ) {
+        stub!("ID3D12GraphicsCommandList::ClearUnorderedAccessViewUint")
+    }
+    fn ClearUnorderedAccessViewFloat(
+        &self,
+        _viewgpuhandleincurrentheap: &D3D12_GPU_DESCRIPTOR_HANDLE,
+        _viewcpuhandle: &D3D12_CPU_DESCRIPTOR_HANDLE,
+        _presource: windows_core::Ref<ID3D12Resource>,
+        _values: *const f32,
+        _numrects: u32,
+        _prects: *const Foundation::RECT,
+    ) {
+        stub!("ID3D12GraphicsCommandList::ClearUnorderedAccessViewFloat")
+    }
+    fn DiscardResource(
+        &self,
+        _presource: windows_core::Ref<ID3D12Resource>,
+        _pregion: *const D3D12_DISCARD_REGION,
+    ) {
+        stub!("ID3D12GraphicsCommandList::DiscardResource")
+    }
+    fn BeginQuery(
+        &self,
+        _pqueryheap: windows_core::Ref<ID3D12QueryHeap>,
+        _kind: D3D12_QUERY_TYPE,
+        _index: u32,
+    ) {
+        stub!("ID3D12GraphicsCommandList::BeginQuery")
+    }
+    fn EndQuery(
+        &self,
+        _pqueryheap: windows_core::Ref<ID3D12QueryHeap>,
+        _kind: D3D12_QUERY_TYPE,
+        _index: u32,
+    ) {
+        stub!("ID3D12GraphicsCommandList::EndQuery")
+    }
+    fn ResolveQueryData(
+        &self,
+        _pqueryheap: windows_core::Ref<ID3D12QueryHeap>,
+        _kind: D3D12_QUERY_TYPE,
+        _startindex: u32,
+        _numqueries: u32,
+        _pdestinationbuffer: windows_core::Ref<ID3D12Resource>,
+        _aligneddestinationbufferoffset: u64,
+    ) {
+        stub!("ID3D12GraphicsCommandList::ResolveQueryData")
+    }
+    fn SetPredication(
+        &self,
+        _pbuffer: windows_core::Ref<ID3D12Resource>,
+        _alignedbufferoffset: u64,
+        _operation: D3D12_PREDICATION_OP,
+    ) {
+        stub!("ID3D12GraphicsCommandList::SetPredication")
+    }
+    fn SetMarker(&self, _metadata: u32, _pdata: *const core::ffi::c_void, _size: u32) {
+        stub!("ID3D12GraphicsCommandList::SetMarker")
+    }
+    fn BeginEvent(&self, _metadata: u32, _pdata: *const core::ffi::c_void, _size: u32) {
+        stub!("ID3D12GraphicsCommandList::BeginEvent")
+    }
+    fn EndEvent(&self) {
+        stub!("ID3D12GraphicsCommandList::EndEvent")
+    }
+    fn ExecuteIndirect(
+        &self,
+        _pcommandsignature: windows_core::Ref<ID3D12CommandSignature>,
+        _maxcommandcount: u32,
+        _pargumentbuffer: windows_core::Ref<ID3D12Resource>,
+        _argumentbufferoffset: u64,
+        _pcountbuffer: windows_core::Ref<ID3D12Resource>,
+        _countbufferoffset: u64,
+    ) {
+        stub!("ID3D12GraphicsCommandList::ExecuteIndirect")
+    }
+}
+
+impl ID3D12GraphicsCommandList1_Impl for List_Impl {
+    fn AtomicCopyBufferUINT(
+        &self,
+        _pdstbuffer: windows_core::Ref<ID3D12Resource>,
+        _dstoffset: u64,
+        _psrcbuffer: windows_core::Ref<ID3D12Resource>,
+        _srcoffset: u64,
+        _dependencies: u32,
+        _ppdependentresources: *const Option<ID3D12Resource>,
+        _pdependentsubresourceranges: *const D3D12_SUBRESOURCE_RANGE_UINT64,
+    ) {
+        stub!("ID3D12GraphicsCommandList1::AtomicCopyBufferUINT")
+    }
+    fn AtomicCopyBufferUINT64(
+        &self,
+        _pdstbuffer: windows_core::Ref<ID3D12Resource>,
+        _dstoffset: u64,
+        _psrcbuffer: windows_core::Ref<ID3D12Resource>,
+        _srcoffset: u64,
+        _dependencies: u32,
+        _ppdependentresources: *const Option<ID3D12Resource>,
+        _pdependentsubresourceranges: *const D3D12_SUBRESOURCE_RANGE_UINT64,
+    ) {
+        stub!("ID3D12GraphicsCommandList1::AtomicCopyBufferUINT64")
+    }
+    fn OMSetDepthBounds(&self, _min: f32, _max: f32) {
+        stub!("ID3D12GraphicsCommandList1::OMSetDepthBounds")
+    }
+    fn SetSamplePositions(
+        &self,
+        _numsamplesperpixel: u32,
+        _numpixels: u32,
+        _psamplepositions: *const D3D12_SAMPLE_POSITION,
+    ) {
+        stub!("ID3D12GraphicsCommandList1::SetSamplePositions")
+    }
+    fn ResolveSubresourceRegion(
+        &self,
+        _pdstresource: windows_core::Ref<ID3D12Resource>,
+        _dstsubresource: u32,
+        _dstx: u32,
+        _dsty: u32,
+        _psrcresource: windows_core::Ref<ID3D12Resource>,
+        _srcsubresource: u32,
+        _psrcrect: *const Foundation::RECT,
+        _format: Dxgi::Common::DXGI_FORMAT,
+        _resolvemode: D3D12_RESOLVE_MODE,
+    ) {
+        stub!("ID3D12GraphicsCommandList1::ResolveSubresourceRegion")
+    }
+    fn SetViewInstanceMask(&self, _mask: u32) {
+        stub!("ID3D12GraphicsCommandList1::SetViewInstanceMask")
+    }
+}
+
+impl ID3D12GraphicsCommandList2_Impl for List_Impl {
+    fn WriteBufferImmediate(
+        &self,
+        _count: u32,
+        _pparams: *const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER,
+        _pmodes: *const D3D12_WRITEBUFFERIMMEDIATE_MODE,
+    ) {
+        stub!("ID3D12GraphicsCommandList2::WriteBufferImmediate")
+    }
+}
+
+impl ID3D12GraphicsCommandList3_Impl for List_Impl {
+    fn SetProtectedResourceSession(
+        &self,
+        _pprotectedresourcesession: windows_core::Ref<ID3D12ProtectedResourceSession>,
+    ) {
+        stub!("ID3D12GraphicsCommandList3::SetProtectedResourceSession")
+    }
+}
+
+impl ID3D12GraphicsCommandList4_Impl for List_Impl {
+    fn BeginRenderPass(
+        &self,
+        _numrendertargets: u32,
+        _prendertargets: *const D3D12_RENDER_PASS_RENDER_TARGET_DESC,
+        _pdepthstencil: *const D3D12_RENDER_PASS_DEPTH_STENCIL_DESC,
+        _flags: D3D12_RENDER_PASS_FLAGS,
+    ) {
+        stub!("ID3D12GraphicsCommandList4::BeginRenderPass")
+    }
+    fn EndRenderPass(&self) {
+        stub!("ID3D12GraphicsCommandList4::EndRenderPass")
+    }
+    fn InitializeMetaCommand(
+        &self,
+        _pmetacommand: windows_core::Ref<ID3D12MetaCommand>,
+        _pinitializationparametersdata: *const core::ffi::c_void,
+        _initializationparametersdatasizeinbytes: usize,
+    ) {
+        stub!("ID3D12GraphicsCommandList4::InitializeMetaCommand")
+    }
+    fn ExecuteMetaCommand(
+        &self,
+        _pmetacommand: windows_core::Ref<ID3D12MetaCommand>,
+        _pexecutionparametersdata: *const core::ffi::c_void,
+        _executionparametersdatasizeinbytes: usize,
+    ) {
+        stub!("ID3D12GraphicsCommandList4::ExecuteMetaCommand")
+    }
+    fn BuildRaytracingAccelerationStructure(
+        &self,
+        _pdesc: *const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC,
+        _numpostbuildinfodescs: u32,
+        _ppostbuildinfodescs: *const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC,
+    ) {
+        stub!("ID3D12GraphicsCommandList4::BuildRaytracingAccelerationStructure")
+    }
+    fn EmitRaytracingAccelerationStructurePostbuildInfo(
+        &self,
+        _pdesc: *const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC,
+        _numsourceaccelerationstructures: u32,
+        _psourceaccelerationstructuredata: *const u64,
+    ) {
+        stub!("ID3D12GraphicsCommandList4::EmitRaytracingAccelerationStructurePostbuildInfo")
+    }
+    fn CopyRaytracingAccelerationStructure(
+        &self,
+        _destaccelerationstructuredata: u64,
+        _sourceaccelerationstructuredata: u64,
+        _mode: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE,
+    ) {
+        stub!("ID3D12GraphicsCommandList4::CopyRaytracingAccelerationStructure")
+    }
+    fn SetPipelineState1(&self, _pstateobject: windows_core::Ref<ID3D12StateObject>) {
+        stub!("ID3D12GraphicsCommandList4::SetPipelineState1")
+    }
+    fn DispatchRays(&self, _pdesc: *const D3D12_DISPATCH_RAYS_DESC) {
+        stub!("ID3D12GraphicsCommandList4::DispatchRays")
+    }
+}
+
+impl ID3D12GraphicsCommandList5_Impl for List_Impl {
+    fn RSSetShadingRate(
+        &self,
+        _baseshadingrate: D3D12_SHADING_RATE,
+        _combiners: *const D3D12_SHADING_RATE_COMBINER,
+    ) {
+        stub!("ID3D12GraphicsCommandList5::RSSetShadingRate")
+    }
+    fn RSSetShadingRateImage(&self, _shadingrateimage: windows_core::Ref<ID3D12Resource>) {
+        stub!("ID3D12GraphicsCommandList5::RSSetShadingRateImage")
+    }
+}
+
+impl ID3D12GraphicsCommandList6_Impl for List_Impl {
+    fn DispatchMesh(
+        &self,
+        _threadgroupcountx: u32,
+        _threadgroupcounty: u32,
+        _threadgroupcountz: u32,
+    ) {
+        stub!("ID3D12GraphicsCommandList6::DispatchMesh")
+    }
+}
+
+impl ID3D12GraphicsCommandList7_Impl for List_Impl {
+    fn Barrier(&self, numbarriergroups: u32, pbarriergroups: *const D3D12_BARRIER_GROUP) {
+        self.barrier(numbarriergroups, pbarriergroups)
+    }
+}
+
+impl ID3D12GraphicsCommandList8_Impl for List_Impl {
+    fn OMSetFrontAndBackStencilRef(&self, _frontstencilref: u32, _backstencilref: u32) {
+        stub!("ID3D12GraphicsCommandList8::OMSetFrontAndBackStencilRef")
+    }
+}
+
+impl ID3D12GraphicsCommandList9_Impl for List_Impl {
+    fn RSSetDepthBias(&self, _depthbias: f32, _depthbiasclamp: f32, _slopescaleddepthbias: f32) {
+        stub!("ID3D12GraphicsCommandList9::RSSetDepthBias")
+    }
+    fn IASetIndexBufferStripCutValue(&self, _ibstripcutvalue: D3D12_INDEX_BUFFER_STRIP_CUT_VALUE) {
+        stub!("ID3D12GraphicsCommandList9::IASetIndexBufferStripCutValue")
+    }
+}
+
+impl ID3D12GraphicsCommandList10_Impl for List_Impl {
+    fn SetProgram(&self, _pdesc: *const D3D12_SET_PROGRAM_DESC) {
+        stub!("ID3D12GraphicsCommandList10::SetProgram")
+    }
+    fn DispatchGraph(&self, _pdesc: *const D3D12_DISPATCH_GRAPH_DESC) {
+        stub!("ID3D12GraphicsCommandList10::DispatchGraph")
+    }
+}

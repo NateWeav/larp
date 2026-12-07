@@ -7,6 +7,8 @@
 //! ([`Identity::scope`]).
 
 use std::ffi::CStr;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, bail};
 use ash::vk;
@@ -23,41 +25,56 @@ pub struct Instance {
     pub win32_surface: bool,
     pub swapchain_colorspace: bool,
     pub debug_utils: bool,
-    /// With validation: the messenger that reports to `tracing`
-    /// ([`validation_errors`]).
+    /// Where the validation layer's reports go, with validation on.
     messenger: Option<(ash::ext::debug_utils::Instance, vk::DebugUtilsMessengerEXT)>,
 }
 
-/// Errors the validation layer reported in this process: a test that ran
-/// with it asserts none.
+/// Errors the validation layer reported in this process, and the first of
+/// their texts: what a test run with validation reads to fail on them.
+static VALIDATION_ERRORS: AtomicU64 = AtomicU64::new(0);
+static VALIDATION_TEXTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// The errors the validation layer reported in this process so far.
 pub fn validation_errors() -> u64 {
-    VALIDATION_ERRORS.load(std::sync::atomic::Ordering::Relaxed)
+    VALIDATION_ERRORS.load(Ordering::Acquire)
 }
 
-static VALIDATION_ERRORS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The texts of the first errors [`validation_errors`] counts.
+pub fn validation_messages() -> Vec<String> {
+    VALIDATION_TEXTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
 
-unsafe extern "system" fn on_message(
+/// The validation layer's report: errors and warnings to `tracing`,
+/// errors counted.
+unsafe extern "system" fn report(
     severity: vk::DebugUtilsMessageSeverityFlagsEXT,
     _kind: vk::DebugUtilsMessageTypeFlagsEXT,
     data: *const vk::DebugUtilsMessengerCallbackDataEXT<'_>,
     _user: *mut std::ffi::c_void,
 ) -> vk::Bool32 {
-    // SAFETY: the layer hands a valid structure for the call's length.
+    // SAFETY: the layer passes its report, alive for the call.
     let text = unsafe { data.as_ref() }
+        // SAFETY: as above; the message is a null-terminated string.
         .and_then(|d| unsafe { d.message_as_c_str() })
         .map(|m| m.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let error = severity.contains(vk::DebugUtilsMessageSeverityFlagsEXT::ERROR);
-    if error {
-        VALIDATION_ERRORS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    }
-    if !tracing::dispatcher::has_been_set() {
-        // A test without a subscriber: said where it is seen.
-        eprintln!("vulkan validation: {text}");
-    } else if error {
-        tracing::error!("vulkan validation: {text}");
+    if severity.contains(vk::DebugUtilsMessageSeverityFlagsEXT::ERROR) {
+        VALIDATION_ERRORS.fetch_add(1, Ordering::AcqRel);
+        let mut texts = VALIDATION_TEXTS.lock().unwrap_or_else(|e| e.into_inner());
+        if texts.len() < 32 {
+            texts.push(text.clone());
+        }
+        if tracing::dispatcher::has_been_set() {
+            tracing::error!(%text, "vulkan validation");
+        } else {
+            // A test without a subscriber: said where it is seen.
+            eprintln!("vulkan validation: {text}");
+        }
     } else {
-        tracing::warn!("vulkan validation: {text}");
+        tracing::warn!(%text, "vulkan validation");
     }
     vk::FALSE
 }
@@ -139,6 +156,11 @@ pub struct Adapter {
     pub caps: Caps,
     /// The memory of the device's own heaps, in bytes.
     pub dedicated_memory: u64,
+    /// The adapter's LUID (`deviceLUID`), where the driver gives one: what
+    /// DXGI names the same adapter by.
+    pub luid: Option<[u8; 8]>,
+    /// Nanoseconds a time stamp tick is (`timestampPeriod`).
+    pub timestamp_period: f32,
 }
 
 impl Instance {
@@ -213,11 +235,12 @@ impl Instance {
                         | vk::DebugUtilsMessageSeverityFlagsEXT::WARNING,
                 )
                 .message_type(
-                    vk::DebugUtilsMessageTypeFlagsEXT::VALIDATION
+                    vk::DebugUtilsMessageTypeFlagsEXT::GENERAL
+                        | vk::DebugUtilsMessageTypeFlagsEXT::VALIDATION
                         | vk::DebugUtilsMessageTypeFlagsEXT::PERFORMANCE,
                 )
-                .pfn_user_callback(Some(on_message));
-            // SAFETY: a live instance made with the extension.
+                .pfn_user_callback(Some(report));
+            // SAFETY: a live instance with the extension enabled.
             unsafe { utils.create_debug_utils_messenger(&info, None) }
                 .ok()
                 .map(|m| (utils, m))
@@ -274,11 +297,13 @@ impl Instance {
 
         let mut v11p = vk::PhysicalDeviceVulkan11Properties::default();
         let mut v12p = vk::PhysicalDeviceVulkan12Properties::default();
+        let mut v13p = vk::PhysicalDeviceVulkan13Properties::default();
         let mut gplp = vk::PhysicalDeviceGraphicsPipelineLibraryPropertiesEXT::default();
         let mut hostp = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
         let mut props = vk::PhysicalDeviceProperties2::default()
             .push_next(&mut v11p)
             .push_next(&mut v12p)
+            .push_next(&mut v13p)
             .push_next(&mut gplp)
             .push_next(&mut hostp);
         // SAFETY: a chain of live structures; a driver skips those it
@@ -422,6 +447,8 @@ impl Instance {
             sparse_residency_image_2d: t(f.sparse_residency_image2_d),
             sparse_residency_image_3d: t(f.sparse_residency_image3_d),
             sparse_residency_aliased: t(f.sparse_residency_aliased),
+            min_subgroup_size: v13p.min_subgroup_size,
+            max_subgroup_size: v13p.max_subgroup_size,
             fragment_shading_rate: on(
                 ash::khr::fragment_shading_rate::NAME,
                 vrs.pipeline_fragment_shading_rate,
@@ -472,6 +499,8 @@ impl Instance {
             driver_info: text(v12p.driver_info_as_c_str()),
             caps,
             dedicated_memory,
+            luid: (v11p.device_luid_valid == vk::TRUE).then_some(v11p.device_luid),
+            timestamp_period: core.limits.timestamp_period,
         })
     }
 }
@@ -483,8 +512,13 @@ impl Drop for Instance {
             unsafe { utils.destroy_debug_utils_messenger(m, None) };
         }
         // SAFETY: devices made from the instance hold it ([`crate::Device`]),
-        // so none is left when this runs.
-        unsafe { self.raw.destroy_instance(None) };
+        // so none is left when this runs; the messenger goes first.
+        unsafe {
+            if let Some((utils, messenger)) = self.messenger.take() {
+                utils.destroy_debug_utils_messenger(messenger, None);
+            }
+            self.raw.destroy_instance(None)
+        };
     }
 }
 
@@ -550,6 +584,8 @@ mod tests {
             driver_info: String::new(),
             caps: if usable { full } else { Caps::default() },
             dedicated_memory: memory,
+            luid: None,
+            timestamp_period: 1.0,
         }
     }
 

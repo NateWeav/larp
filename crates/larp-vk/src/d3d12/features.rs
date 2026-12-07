@@ -1,0 +1,403 @@
+//! `ID3D12Device::CheckFeatureSupport`, from what the device offers.
+//!
+//! Each answer says what this host does with the card's Vulkan driver:
+//! a feature is claimed where the device was made with what it needs
+//! ([`Caps`]) and this host's design carries it, and denied where a fact
+//! it needs is not read ([`Facts`] names what is), so nothing is claimed
+//! on a guess. Some answers depend on parts of the host still to come
+//! (pipelines, textures); those say what the device offers, as the part
+//! will use it. Where D3D12 would need a Vulkan extension the device is
+//! not made with, the answer is no: ray tracing (`OPTIONS5`) needs
+//! ray-tracing pipelines, which are not asked for.
+
+use windows::Win32::Foundation::E_INVALIDARG;
+use windows::Win32::Graphics::Direct3D::*;
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+use windows::Win32::Graphics::Dxgi::DXGI_ERROR_UNSUPPORTED;
+use windows_core::{BOOL, HRESULT};
+
+use crate::Caps;
+
+/// `D3D12_FEATURE_D3D12_OPTIONS22`, which the `windows` crate does not
+/// have: `ShaderExecutionReorderingActuallyReorders`,
+/// `CreateByteOffsetViewsSupported`, `Max1DDispatchSize`,
+/// `Max1DDispatchMeshSize`. Answered with nothing supported, which keeps
+/// `larp-gpu` from calling `ID3D12Device15`, an interface not made here.
+pub const OPTIONS22: D3D12_FEATURE = D3D12_FEATURE(65);
+
+/// The shader model the host's translated shaders are: 6.6, whose
+/// heap-indexed resources ([`larp_bind`]'s heaps) and 64-bit integers the
+/// device has (both are among [`Caps::missing`]'s requirements).
+pub const SHADER_MODEL: D3D_SHADER_MODEL = D3D_SHADER_MODEL_6_6;
+
+/// What the answers are made from.
+pub struct Facts {
+    pub caps: Caps,
+    /// One memory for the CPU and the card.
+    pub uma: bool,
+    /// ...and the card's caches see the CPU's (a cached memory type the
+    /// card holds as its own).
+    pub cache_coherent_uma: bool,
+    /// `GPU_UPLOAD` heaps for buffers ([`crate::d3d12::memory::Types::gpu_upload`]).
+    pub gpu_upload: bool,
+    /// Reserved buffers ([`crate::d3d12::core::Core::sparse`]).
+    pub reserved: bool,
+}
+
+/// What a format supports, `None` for one the device has no format for.
+pub type Formats<'a> =
+    &'a dyn Fn(DXGI_FORMAT) -> Option<(D3D12_FORMAT_SUPPORT1, D3D12_FORMAT_SUPPORT2)>;
+
+/// Answers `feature` into `data` of `size` bytes. `E_INVALIDARG` for a
+/// size other than the feature's structure's, or a feature not answered
+/// (as D3D12 answers one it does not know); `DXGI_ERROR_UNSUPPORTED`
+/// where D3D12 says so (no feature level asked for is reached).
+pub fn answer(
+    feature: D3D12_FEATURE,
+    data: *mut core::ffi::c_void,
+    size: u32,
+    facts: &Facts,
+    formats: Formats<'_>,
+) -> Result<(), HRESULT> {
+    let c = &facts.caps;
+    let b = |v: bool| BOOL::from(v);
+    match feature {
+        D3D12_FEATURE_D3D12_OPTIONS => {
+            fill(data, size, |o: &mut D3D12_FEATURE_DATA_D3D12_OPTIONS| {
+                *o = D3D12_FEATURE_DATA_D3D12_OPTIONS {
+                    // Every descriptor heap slot is reachable by index
+                    // (descriptor indexing, required).
+                    ResourceBindingTier: D3D12_RESOURCE_BINDING_TIER_3,
+                    // Reserved buffers (64 KiB pages bound sparsely) and 2D
+                    // textures resident in part: the least of tier 1. Tier 2
+                    // needs what is not read (reads of unbound tiles as zero).
+                    TiledResourcesTier: if facts.reserved && c.sparse_residency_image_2d {
+                        D3D12_TILED_RESOURCES_TIER_1
+                    } else {
+                        D3D12_TILED_RESOURCES_TIER_NOT_SUPPORTED
+                    },
+                    // A heap's memory type is chosen by its kind alone, so
+                    // buffers and textures share heaps.
+                    ResourceHeapTier: D3D12_RESOURCE_HEAP_TIER_2,
+                    MaxGPUVirtualAddressBitsPerResource: 40,
+                    ..Default::default()
+                };
+                Ok(())
+            })
+        }
+        D3D12_FEATURE_ARCHITECTURE => {
+            fill(data, size, |o: &mut D3D12_FEATURE_DATA_ARCHITECTURE| {
+                if o.NodeIndex != 0 {
+                    return Err(E_INVALIDARG);
+                }
+                o.TileBasedRenderer = b(false);
+                o.UMA = b(facts.uma);
+                o.CacheCoherentUMA = b(facts.cache_coherent_uma);
+                Ok(())
+            })
+        }
+        D3D12_FEATURE_ARCHITECTURE1 => {
+            fill(data, size, |o: &mut D3D12_FEATURE_DATA_ARCHITECTURE1| {
+                if o.NodeIndex != 0 {
+                    return Err(E_INVALIDARG);
+                }
+                o.TileBasedRenderer = b(false);
+                o.UMA = b(facts.uma);
+                o.CacheCoherentUMA = b(facts.cache_coherent_uma);
+                o.IsolatedMMU = b(true);
+                Ok(())
+            })
+        }
+        D3D12_FEATURE_FEATURE_LEVELS => {
+            fill(data, size, |o: &mut D3D12_FEATURE_DATA_FEATURE_LEVELS| {
+                if o.NumFeatureLevels == 0 || o.pFeatureLevelsRequested.is_null() {
+                    return Err(E_INVALIDARG);
+                }
+                // SAFETY: the caller passes as many levels as it says.
+                let asked = unsafe {
+                    std::slice::from_raw_parts(
+                        o.pFeatureLevelsRequested,
+                        o.NumFeatureLevels as usize,
+                    )
+                };
+                // 12_0: 12_1 adds rasterizer-ordered views, not read here.
+                let top = asked
+                    .iter()
+                    .filter(|l| l.0 <= D3D_FEATURE_LEVEL_12_0.0)
+                    .max_by_key(|l| l.0)
+                    .ok_or(DXGI_ERROR_UNSUPPORTED)?;
+                o.MaxSupportedFeatureLevel = *top;
+                Ok(())
+            })
+        }
+        D3D12_FEATURE_GPU_VIRTUAL_ADDRESS_SUPPORT => fill(
+            data,
+            size,
+            |o: &mut D3D12_FEATURE_DATA_GPU_VIRTUAL_ADDRESS_SUPPORT| {
+                o.MaxGPUVirtualAddressBitsPerResource = 40;
+                o.MaxGPUVirtualAddressBitsPerProcess = 40;
+                Ok(())
+            },
+        ),
+        D3D12_FEATURE_SHADER_MODEL => {
+            fill(data, size, |o: &mut D3D12_FEATURE_DATA_SHADER_MODEL| {
+                o.HighestShaderModel = D3D_SHADER_MODEL(o.HighestShaderModel.0.min(SHADER_MODEL.0));
+                Ok(())
+            })
+        }
+        D3D12_FEATURE_FORMAT_SUPPORT => {
+            fill(data, size, |o: &mut D3D12_FEATURE_DATA_FORMAT_SUPPORT| {
+                let (one, two) = formats(o.Format).unwrap_or_default();
+                o.Support1 = one;
+                o.Support2 = two;
+                Ok(())
+            })
+        }
+        D3D12_FEATURE_FORMAT_INFO => fill(data, size, |o: &mut D3D12_FEATURE_DATA_FORMAT_INFO| {
+            o.PlaneCount = crate::d3d12::format::plane_count(o.Format).ok_or(E_INVALIDARG)?;
+            Ok(())
+        }),
+        D3D12_FEATURE_D3D12_OPTIONS1 => {
+            fill(data, size, |o: &mut D3D12_FEATURE_DATA_D3D12_OPTIONS1| {
+                *o = D3D12_FEATURE_DATA_D3D12_OPTIONS1 {
+                    WaveOps: b(true),
+                    WaveLaneCountMin: c.min_subgroup_size,
+                    WaveLaneCountMax: c.max_subgroup_size,
+                    // Vulkan does not say how many lanes the card has: the
+                    // most of one wave is the least it can have.
+                    TotalLaneCount: c.max_subgroup_size,
+                    ExpandedComputeResourceStates: b(true),
+                    Int64ShaderOps: b(c.shader_int64),
+                };
+                Ok(())
+            })
+        }
+        D3D12_FEATURE_D3D12_OPTIONS2 => {
+            fill(data, size, |o: &mut D3D12_FEATURE_DATA_D3D12_OPTIONS2| {
+                o.DepthBoundsTestSupported = b(c.depth_bounds);
+                o.ProgrammableSamplePositionsTier =
+                    D3D12_PROGRAMMABLE_SAMPLE_POSITIONS_TIER_NOT_SUPPORTED;
+                Ok(())
+            })
+        }
+        D3D12_FEATURE_D3D12_OPTIONS4 => {
+            fill(data, size, |o: &mut D3D12_FEATURE_DATA_D3D12_OPTIONS4| {
+                *o = D3D12_FEATURE_DATA_D3D12_OPTIONS4::default();
+                Ok(())
+            })
+        }
+        D3D12_FEATURE_D3D12_OPTIONS5 => {
+            fill(data, size, |o: &mut D3D12_FEATURE_DATA_D3D12_OPTIONS5| {
+                *o = D3D12_FEATURE_DATA_D3D12_OPTIONS5 {
+                    RaytracingTier: D3D12_RAYTRACING_TIER_NOT_SUPPORTED,
+                    ..Default::default()
+                };
+                Ok(())
+            })
+        }
+        D3D12_FEATURE_D3D12_OPTIONS7 => {
+            fill(data, size, |o: &mut D3D12_FEATURE_DATA_D3D12_OPTIONS7| {
+                // Tier 1 has amplification shaders too.
+                o.MeshShaderTier = if c.mesh_shader && c.task_shader {
+                    D3D12_MESH_SHADER_TIER_1
+                } else {
+                    D3D12_MESH_SHADER_TIER_NOT_SUPPORTED
+                };
+                o.SamplerFeedbackTier = D3D12_SAMPLER_FEEDBACK_TIER_NOT_SUPPORTED;
+                Ok(())
+            })
+        }
+        D3D12_FEATURE_D3D12_OPTIONS8 => {
+            fill(data, size, |o: &mut D3D12_FEATURE_DATA_D3D12_OPTIONS8| {
+                // Vulkan has no rule that a block-compressed image's top level
+                // be whole blocks (`VkImageCreateInfo`), as vkd3d-proton
+                // answers too.
+                o.UnalignedBlockTexturesSupported = b(true);
+                Ok(())
+            })
+        }
+        D3D12_FEATURE_D3D12_OPTIONS12 => {
+            fill(data, size, |o: &mut D3D12_FEATURE_DATA_D3D12_OPTIONS12| {
+                o.MSPrimitivesPipelineStatisticIncludesCulledPrimitives = D3D12_TRI_STATE_UNKNOWN;
+                // Barriers of stages and accesses are `synchronization2`'s
+                // (required); a view may be of any format of the same texel
+                // size (Vulkan's compatibility classes are by size).
+                o.EnhancedBarriersSupported = b(c.synchronization2);
+                o.RelaxedFormatCastingSupported = b(true);
+                Ok(())
+            })
+        }
+        D3D12_FEATURE_D3D12_OPTIONS16 => {
+            fill(data, size, |o: &mut D3D12_FEATURE_DATA_D3D12_OPTIONS16| {
+                o.DynamicDepthBiasSupported = b(false);
+                o.GPUUploadHeapSupported = b(facts.gpu_upload);
+                Ok(())
+            })
+        }
+        OPTIONS22 => fill(data, size, |o: &mut [u32; 4]| {
+            *o = [0; 4];
+            Ok(())
+        }),
+        _ => {
+            static SAID: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
+            let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+            if !said.contains(&feature.0) {
+                said.push(feature.0);
+                tracing::warn!(
+                    feature = feature.0,
+                    "d3d12 on vulkan: CheckFeatureSupport of a feature not answered yet"
+                );
+            }
+            Err(E_INVALIDARG)
+        }
+    }
+}
+
+/// Runs `f` on `data` as a `T`, `E_INVALIDARG` where `data` is null or
+/// `size` is not `T`'s.
+fn fill<T>(
+    data: *mut core::ffi::c_void,
+    size: u32,
+    f: impl FnOnce(&mut T) -> Result<(), HRESULT>,
+) -> Result<(), HRESULT> {
+    if data.is_null() || size as usize != size_of::<T>() || !data.cast::<T>().is_aligned() {
+        return Err(E_INVALIDARG);
+    }
+    // SAFETY: the caller's structure for this feature, of its size.
+    f(unsafe { &mut *data.cast::<T>() })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn facts() -> Facts {
+        Facts {
+            caps: Caps {
+                synchronization2: true,
+                depth_bounds: true,
+                shader_int64: true,
+                mesh_shader: true,
+                task_shader: true,
+                min_subgroup_size: 32,
+                max_subgroup_size: 64,
+                ..Caps::default()
+            },
+            uma: false,
+            cache_coherent_uma: false,
+            gpu_upload: true,
+            reserved: true,
+        }
+    }
+
+    fn ask<T: Default>(feature: D3D12_FEATURE, mut t: T) -> Result<T, HRESULT> {
+        answer(
+            feature,
+            (&raw mut t).cast(),
+            size_of::<T>() as u32,
+            &facts(),
+            &|_| None,
+        )
+        .map(|()| t)
+    }
+
+    #[test]
+    fn the_features_the_layer_needs_are_answered_from_the_caps() {
+        let o12 = ask(
+            D3D12_FEATURE_D3D12_OPTIONS12,
+            D3D12_FEATURE_DATA_D3D12_OPTIONS12::default(),
+        )
+        .unwrap();
+        assert!(o12.EnhancedBarriersSupported.as_bool());
+        let o1 = ask(
+            D3D12_FEATURE_D3D12_OPTIONS1,
+            D3D12_FEATURE_DATA_D3D12_OPTIONS1::default(),
+        )
+        .unwrap();
+        assert_eq!((o1.WaveLaneCountMin, o1.WaveLaneCountMax), (32, 64));
+        let o7 = ask(
+            D3D12_FEATURE_D3D12_OPTIONS7,
+            D3D12_FEATURE_DATA_D3D12_OPTIONS7::default(),
+        )
+        .unwrap();
+        assert_eq!(o7.MeshShaderTier, D3D12_MESH_SHADER_TIER_1);
+        let o16 = ask(
+            D3D12_FEATURE_D3D12_OPTIONS16,
+            D3D12_FEATURE_DATA_D3D12_OPTIONS16::default(),
+        )
+        .unwrap();
+        assert!(o16.GPUUploadHeapSupported.as_bool());
+        let o22 = ask(OPTIONS22, [7u32; 4]).unwrap();
+        assert_eq!(o22, [0; 4]);
+    }
+
+    #[test]
+    fn a_shader_model_above_the_hosts_is_brought_down_to_it() {
+        let high = D3D12_FEATURE_DATA_SHADER_MODEL {
+            HighestShaderModel: D3D_SHADER_MODEL_6_8,
+        };
+        assert_eq!(
+            ask(D3D12_FEATURE_SHADER_MODEL, high)
+                .unwrap()
+                .HighestShaderModel,
+            SHADER_MODEL
+        );
+        let low = D3D12_FEATURE_DATA_SHADER_MODEL {
+            HighestShaderModel: D3D_SHADER_MODEL_6_0,
+        };
+        assert_eq!(
+            ask(D3D12_FEATURE_SHADER_MODEL, low)
+                .unwrap()
+                .HighestShaderModel,
+            D3D_SHADER_MODEL_6_0
+        );
+    }
+
+    #[test]
+    fn a_wrong_size_or_an_unknown_feature_is_refused() {
+        let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+        let r = answer(
+            D3D12_FEATURE_D3D12_OPTIONS,
+            (&raw mut o).cast(),
+            4,
+            &facts(),
+            &|_| None,
+        );
+        assert_eq!(r, Err(E_INVALIDARG));
+        let r = answer(
+            D3D12_FEATURE(9999),
+            (&raw mut o).cast(),
+            4,
+            &facts(),
+            &|_| None,
+        );
+        assert_eq!(r, Err(E_INVALIDARG));
+    }
+
+    #[test]
+    fn the_highest_feature_level_asked_for_that_is_reached_is_answered() {
+        let levels = [
+            D3D_FEATURE_LEVEL_11_0,
+            D3D_FEATURE_LEVEL_12_0,
+            D3D_FEATURE_LEVEL_12_2,
+        ];
+        let asked = D3D12_FEATURE_DATA_FEATURE_LEVELS {
+            NumFeatureLevels: 3,
+            pFeatureLevelsRequested: levels.as_ptr(),
+            ..Default::default()
+        };
+        let got = ask(D3D12_FEATURE_FEATURE_LEVELS, asked).unwrap();
+        assert_eq!(got.MaxSupportedFeatureLevel, D3D_FEATURE_LEVEL_12_0);
+        let only = [D3D_FEATURE_LEVEL_12_2];
+        let asked = D3D12_FEATURE_DATA_FEATURE_LEVELS {
+            NumFeatureLevels: 1,
+            pFeatureLevelsRequested: only.as_ptr(),
+            ..Default::default()
+        };
+        assert_eq!(
+            ask(D3D12_FEATURE_FEATURE_LEVELS, asked).unwrap_err(),
+            DXGI_ERROR_UNSUPPORTED
+        );
+    }
+}

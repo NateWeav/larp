@@ -1,0 +1,385 @@
+//! `ID3D12CommandQueue` on a Vulkan queue.
+//!
+//! Each D3D12 queue submits to one slot ([`crate::d3d12::core::Slot`]):
+//! `DIRECT` and `COMPUTE` queues to the slots of the graphics family in
+//! turn, `COPY` queues to the family that only copies where there is one.
+//! Where two D3D12 queues share a slot (more queues than the family has),
+//! each keeps its order and is also behind what the other submitted
+//! before; a wait on one for a signal the other submits only later would
+//! then never end. `larp-gpu` makes three queues and the device three
+//! slots where the card has them (`crate::device::queue_plan`).
+
+use ash::vk;
+use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG};
+use windows::Win32::Graphics::Direct3D12::*;
+use windows_core::{ComObject, Interface, Ref, implement};
+
+use crate::d3d12::device::Device;
+use crate::d3d12::fence::Fence;
+use crate::d3d12::list::List;
+use crate::d3d12::memory::Heap;
+use crate::d3d12::object::{Base, device_child, stub};
+use crate::d3d12::resource::{Resource, TILE, To, tile_binds};
+
+/// `ID3D12CommandQueue`.
+#[implement(ID3D12CommandQueue)]
+pub struct Queue {
+    pub base: Base,
+    pub device: ComObject<Device>,
+    pub desc: D3D12_COMMAND_QUEUE_DESC,
+    pub slot: usize,
+}
+
+impl Queue {
+    pub fn new(
+        device: &ComObject<Device>,
+        desc: &D3D12_COMMAND_QUEUE_DESC,
+    ) -> windows_core::Result<Self> {
+        let slot = device.slot_for(desc.Type)?;
+        Ok(Self {
+            base: Base::default(),
+            device: device.clone(),
+            desc: D3D12_COMMAND_QUEUE_DESC {
+                NodeMask: if desc.NodeMask == 0 { 1 } else { desc.NodeMask },
+                ..*desc
+            },
+            slot,
+        })
+    }
+
+    /// The lists, closed and of this queue's family, in one submission.
+    /// A list that is open, of another type or not ours drops the whole
+    /// call, said at error level (D3D12 removes the device for it).
+    fn execute_command_lists(&self, count: u32, lists: *const Option<ID3D12CommandList>) {
+        if count == 0 || lists.is_null() {
+            return;
+        }
+        // SAFETY: the caller passes `count` lists.
+        let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
+        let core = &self.device.core;
+        let family = core.slots[self.slot].family;
+        let mut commands = Vec::with_capacity(lists.len());
+        for list in lists {
+            let ok = list
+                .as_ref()
+                .and_then(|l| l.cast_object_ref::<List>().ok())
+                .filter(|l| l.kind == self.desc.Type)
+                .and_then(|l| l.submission());
+            match ok {
+                Some((command, f)) if f == family => commands.push(command),
+                _ => {
+                    tracing::error!(
+                        queue = ?self.desc.Type,
+                        "d3d12 on vulkan: ExecuteCommandLists with a list that is open, of another type or not this \
+                         device's: nothing submitted"
+                    );
+                    return;
+                }
+            }
+        }
+        if let Err(e) = core.submit(self.slot, &[], &commands, &[]) {
+            tracing::error!(error = ?e, "d3d12 on vulkan: a submission failed");
+        }
+    }
+
+    /// The fence `fence` is, where it is one of this device's.
+    fn fence(fence: &Ref<ID3D12Fence>) -> windows_core::Result<ComObject<Fence>> {
+        fence
+            .ok()?
+            .cast_object::<Fence>()
+            .map_err(|_| E_INVALIDARG.into())
+    }
+
+    /// `Signal`: the fence is set to `value` once the work submitted
+    /// before has run. A value at or below one already issued adds
+    /// nothing ([`crate::d3d12::fence`]).
+    fn signal(&self, fence: Ref<ID3D12Fence>, value: u64) -> windows_core::Result<()> {
+        let fence = Self::fence(&fence)?;
+        let timeline = &fence.timeline;
+        if timeline
+            .issued
+            .fetch_max(value, std::sync::atomic::Ordering::AcqRel)
+            >= value
+        {
+            return Ok(());
+        }
+        let core = &self.device.core;
+        core.submit(self.slot, &[], &[], &[(timeline.raw, value)])?;
+        Ok(())
+    }
+
+    /// `Wait`: work submitted after waits for the fence to reach `value`,
+    /// whether that signal is submitted yet or not (a timeline wait may
+    /// come before its signal).
+    fn wait(&self, fence: Ref<ID3D12Fence>, value: u64) -> windows_core::Result<()> {
+        let fence = Self::fence(&fence)?;
+        if fence.get_completed_value() >= value {
+            return Ok(());
+        }
+        let core = &self.device.core;
+        core.submit(self.slot, &[(fence.timeline.raw, value)], &[], &[])?;
+        Ok(())
+    }
+
+    /// Ticks a second of the queue's time stamps: Vulkan's period is in
+    /// nanoseconds a tick (`timestampPeriod`). `E_FAIL` for a queue whose
+    /// family writes no time stamps.
+    fn get_timestamp_frequency(&self) -> windows_core::Result<u64> {
+        let core = &self.device.core;
+        let queue = &core.vk.queues()[core.slots[self.slot].queue];
+        let period = core.vk.adapter.timestamp_period;
+        if queue.timestamp_bits == 0 || period <= 0.0 {
+            return Err(E_FAIL.into());
+        }
+        Ok((1e9 / f64::from(period)).round() as u64)
+    }
+
+    fn get_desc(&self) -> D3D12_COMMAND_QUEUE_DESC {
+        self.desc
+    }
+
+    /// `UpdateTileMappings` of a reserved buffer, by sparse binding on
+    /// this queue (ordered with its other work, [`Core::bind_sparse`]).
+    /// Said at error level and dropped where the arguments are wrong or
+    /// the queue's family does not bind sparsely.
+    #[allow(clippy::too_many_arguments)]
+    fn update_tile_mappings(
+        &self,
+        resource: Ref<ID3D12Resource>,
+        num_regions: u32,
+        starts: *const D3D12_TILED_RESOURCE_COORDINATE,
+        sizes: *const D3D12_TILE_REGION_SIZE,
+        heap: Ref<ID3D12Heap>,
+        num_ranges: u32,
+        flags: *const D3D12_TILE_RANGE_FLAGS,
+        offsets: *const u32,
+        counts: *const u32,
+        _mapping: D3D12_TILE_MAPPING_FLAGS,
+    ) {
+        if let Err(why) = self.map_tiles(
+            resource,
+            num_regions,
+            starts,
+            sizes,
+            heap,
+            num_ranges,
+            flags,
+            offsets,
+            counts,
+        ) {
+            tracing::error!(why, "d3d12 on vulkan: UpdateTileMappings dropped");
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn map_tiles(
+        &self,
+        resource: Ref<ID3D12Resource>,
+        num_regions: u32,
+        starts: *const D3D12_TILED_RESOURCE_COORDINATE,
+        sizes: *const D3D12_TILE_REGION_SIZE,
+        heap: Ref<ID3D12Heap>,
+        num_ranges: u32,
+        flags: *const D3D12_TILE_RANGE_FLAGS,
+        offsets: *const u32,
+        counts: *const u32,
+    ) -> Result<(), &'static str> {
+        let core = &self.device.core;
+        let slot = &core.slots[self.slot];
+        if !slot.flags.contains(vk::QueueFlags::SPARSE_BINDING) {
+            return Err("the queue's family does not bind sparsely");
+        }
+        let resource = resource
+            .as_ref()
+            .and_then(|r| r.cast_object_ref::<Resource>().ok())
+            .filter(|r| r.is_reserved())
+            .ok_or("not a reserved buffer of this device")?;
+        let heap = match heap.as_ref() {
+            Some(h) => Some(
+                h.cast_object::<Heap>()
+                    .map_err(|_| "not a heap of this device")?,
+            ),
+            None => None,
+        };
+        let total = resource.desc.Width.div_ceil(TILE);
+        // The defaults D3D12 gives null arrays (Microsoft's notes on the
+        // method): one region with no start is at 0; no sizes is the
+        // whole resource for one region with no start, else a tile each;
+        // no flags are all heap tiles; no counts are all the regions'
+        // tiles for one range, else a tile each.
+        let n = num_regions as usize;
+        let mut regions = Vec::with_capacity(n.max(1));
+        for i in 0..n {
+            // SAFETY: each array is null or holds `num_regions` entries.
+            let start = if starts.is_null() {
+                0
+            } else {
+                u64::from(unsafe { (*starts.add(i)).X })
+            };
+            let size = if !sizes.is_null() {
+                // SAFETY: as above.
+                let s = unsafe { &*sizes.add(i) };
+                if s.UseBox.as_bool() && (s.Height > 1 || s.Depth > 1) {
+                    return Err("a box region on a buffer");
+                }
+                u64::from(s.NumTiles)
+            } else if starts.is_null() && n == 1 {
+                total.saturating_sub(start)
+            } else {
+                1
+            };
+            if start + size > total {
+                return Err("a region past the buffer's end");
+            }
+            regions.push((start, size));
+        }
+        let tiles: u64 = regions.iter().map(|r| r.1).sum();
+        let m = num_ranges as usize;
+        let mut ranges = Vec::with_capacity(m);
+        for i in 0..m {
+            // SAFETY: each array is null or holds `num_ranges` entries.
+            let flag = if flags.is_null() {
+                D3D12_TILE_RANGE_FLAG_NONE
+            } else {
+                unsafe { *flags.add(i) }
+            };
+            // SAFETY: as above.
+            let offset = if offsets.is_null() {
+                0
+            } else {
+                u64::from(unsafe { *offsets.add(i) })
+            };
+            let count = if !counts.is_null() {
+                // SAFETY: as above.
+                u64::from(unsafe { *counts.add(i) })
+            } else if m == 1 {
+                tiles
+            } else {
+                1
+            };
+            ranges.push((flag, offset, count));
+        }
+        let binds = tile_binds(&regions, &ranges)
+            .ok_or("the regions' and ranges' tiles differ in number")?;
+        if binds.iter().any(|b| matches!(b.2, To::Heap(_))) {
+            let heap = heap.as_ref().ok_or("tiles to a heap with no heap")?;
+            let sparse_bits = core.sparse.unwrap_or(0);
+            if sparse_bits & (1 << heap.memory_type()) == 0 {
+                return Err("the heap's memory is of a type a sparse buffer does not take");
+            }
+            if binds
+                .iter()
+                .any(|b| matches!(b.2, To::Heap(h) if (h + b.1) * TILE > heap.desc.SizeInBytes))
+            {
+                return Err("a range past the heap's end");
+            }
+            resource.holds(heap);
+        }
+        let memory_binds: Vec<vk::SparseMemoryBind> = binds
+            .iter()
+            .map(|&(tile, count, to)| {
+                let bind = vk::SparseMemoryBind::default()
+                    .resource_offset(tile * TILE)
+                    .size(count * TILE);
+                match (to, heap.as_ref()) {
+                    (To::Heap(h), Some(heap)) => bind.memory(heap.raw).memory_offset(h * TILE),
+                    _ => bind,
+                }
+            })
+            .collect();
+        if memory_binds.is_empty() {
+            return Ok(());
+        }
+        let buffer_binds = [vk::SparseBufferMemoryBindInfo::default()
+            .buffer(resource.buffer)
+            .binds(&memory_binds)];
+        core.bind_sparse(self.slot, &buffer_binds)
+            .map_err(|_| "vkQueueBindSparse failed")
+    }
+}
+
+impl Drop for Queue {
+    fn drop(&mut self) {
+        let private = self.base.take();
+        self.device.core.retire(move |_| drop(private));
+    }
+}
+
+device_child!(Queue_Impl);
+
+impl ID3D12Pageable_Impl for Queue_Impl {}
+
+impl ID3D12CommandQueue_Impl for Queue_Impl {
+    fn UpdateTileMappings(
+        &self,
+        presource: Ref<ID3D12Resource>,
+        numresourceregions: u32,
+        presourceregionstartcoordinates: *const D3D12_TILED_RESOURCE_COORDINATE,
+        presourceregionsizes: *const D3D12_TILE_REGION_SIZE,
+        pheap: Ref<ID3D12Heap>,
+        numranges: u32,
+        prangeflags: *const D3D12_TILE_RANGE_FLAGS,
+        pheaprangestartoffsets: *const u32,
+        prangetilecounts: *const u32,
+        flags: D3D12_TILE_MAPPING_FLAGS,
+    ) {
+        self.update_tile_mappings(
+            presource,
+            numresourceregions,
+            presourceregionstartcoordinates,
+            presourceregionsizes,
+            pheap,
+            numranges,
+            prangeflags,
+            pheaprangestartoffsets,
+            prangetilecounts,
+            flags,
+        )
+    }
+    fn CopyTileMappings(
+        &self,
+        _pdstresource: Ref<ID3D12Resource>,
+        _pdstregionstartcoordinate: *const D3D12_TILED_RESOURCE_COORDINATE,
+        _psrcresource: Ref<ID3D12Resource>,
+        _psrcregionstartcoordinate: *const D3D12_TILED_RESOURCE_COORDINATE,
+        _pregionsize: *const D3D12_TILE_REGION_SIZE,
+        _flags: D3D12_TILE_MAPPING_FLAGS,
+    ) {
+        stub!("ID3D12CommandQueue::CopyTileMappings")
+    }
+    fn ExecuteCommandLists(
+        &self,
+        numcommandlists: u32,
+        ppcommandlists: *const Option<ID3D12CommandList>,
+    ) {
+        self.execute_command_lists(numcommandlists, ppcommandlists)
+    }
+    fn SetMarker(&self, _metadata: u32, _pdata: *const core::ffi::c_void, _size: u32) {
+        stub!("ID3D12CommandQueue::SetMarker")
+    }
+    fn BeginEvent(&self, _metadata: u32, _pdata: *const core::ffi::c_void, _size: u32) {
+        stub!("ID3D12CommandQueue::BeginEvent")
+    }
+    fn EndEvent(&self) {
+        stub!("ID3D12CommandQueue::EndEvent")
+    }
+    fn Signal(&self, pfence: Ref<ID3D12Fence>, value: u64) -> windows_core::Result<()> {
+        self.signal(pfence, value)
+    }
+    fn Wait(&self, pfence: Ref<ID3D12Fence>, value: u64) -> windows_core::Result<()> {
+        self.wait(pfence, value)
+    }
+    fn GetTimestampFrequency(&self) -> windows_core::Result<u64> {
+        self.get_timestamp_frequency()
+    }
+    fn GetClockCalibration(
+        &self,
+        _pgputimestamp: *mut u64,
+        _pcputimestamp: *mut u64,
+    ) -> windows_core::Result<()> {
+        stub!("ID3D12CommandQueue::GetClockCalibration")
+    }
+    fn GetDesc(&self) -> D3D12_COMMAND_QUEUE_DESC {
+        self.get_desc()
+    }
+}

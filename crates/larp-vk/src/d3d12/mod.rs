@@ -1,1 +1,97 @@
 //! The D3D12 objects the layer calls, on Vulkan.
+//!
+//! `larp-gpu` holds an `ID3D12Device` and calls it; here that device is a
+//! COM object of this crate's, made by [`create_device`], and every object
+//! it makes is one too. They are real COM objects with D3D12's tables of
+//! methods (the `windows` crate's `#[implement]`), so code that calls
+//! through a raw slot of a table, or C++ that takes an `ID3D12Device*`
+//! (the bundled allocator), finds what it expects.
+//!
+//! **The objects.** One struct per D3D12 object, each answering
+//! `QueryInterface` for every version of its interface up to the newest
+//! the `windows` crate has (`#[implement(ID3D12Device14)]` answers
+//! `ID3D12Device` to `ID3D12Device14`, `ID3D12Object` and `IUnknown`):
+//!
+//! | struct | interfaces |
+//! |---|---|
+//! | [`device::Device`] | `ID3D12Device` .. `ID3D12Device14` |
+//! | [`queue::Queue`] | `ID3D12CommandQueue` |
+//! | [`fence::Fence`] | `ID3D12Fence`, `ID3D12Fence1` |
+//! | [`list::Allocator`] | `ID3D12CommandAllocator` |
+//! | [`list::List`] | `ID3D12CommandList`, `ID3D12GraphicsCommandList` .. `10` |
+//! | [`memory::Heap`] | `ID3D12Heap`, `ID3D12Heap1` |
+//! | [`resource::Resource`] | `ID3D12Resource` .. `ID3D12Resource2` |
+//!
+//! Every one has `ID3D12Object` from [`object::Base`] (name, private
+//! data) and, but the device, `ID3D12DeviceChild` from
+//! [`object::device_child`]: it holds the device (a `ComObject`), as a
+//! D3D12 object holds its device, and through it the [`core::Core`] all
+//! objects of a device share. A method's body is a call to a method of
+//! the object's struct with D3D12's arguments; one not written yet is
+//! [`object::stub`]: it says so once, by name, and answers `E_NOTIMPL`
+//! (or nothing, or zero), so a missing method shows and never crashes.
+//! Vulkan's errors become D3D12's by [`object::hresult`].
+//!
+//! **Lifetimes.** D3D12 lets go of an object when its last reference
+//! goes, even while work submitted uses it; the Vulkan objects it owns are
+//! destroyed once every queue has run all that was submitted before
+//! that ([`core`], the deferred-destruction rule), and its private data is
+//! released right after them. An object no work can be using goes inside
+//! its final `Release`, as on D3D12.
+//!
+//! **Adding to it.** A method: replace its `stub!` with a call to a
+//! method of the struct. An object: a struct with `base: Base` and
+//! `device: ComObject<Device>`, `#[implement]` of its newest interface,
+//! `device_child!` for the two base interfaces, the rest of its methods
+//! as stubs, and a `Drop` that hands what it owns of Vulkan to
+//! `Core::retire` with its private data (`Base::take`) behind it.
+
+pub mod core;
+pub mod device;
+pub mod features;
+pub mod fence;
+mod format;
+pub mod list;
+pub mod memory;
+pub mod object;
+pub mod queue;
+pub mod resource;
+
+use std::sync::Arc;
+
+use anyhow::{Context, Result};
+use windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12Device14};
+use windows_core::Interface;
+
+use crate::Instance;
+
+/// How [`create_device`] makes the device.
+#[derive(Clone, Debug, Default)]
+pub struct Options {
+    /// The Khronos validation layer, its reports to `tracing`
+    /// ([`crate::instance::validation_errors`] counts its errors). An
+    /// error where the layer is not installed.
+    pub validation: bool,
+    /// The adapter whose LUID this is (as DXGI names adapters), else the
+    /// one [`Instance::default_adapter`] picks.
+    pub luid: Option<[u8; 8]>,
+}
+
+/// A D3D12 device on Vulkan: the instance, the adapter, the Vulkan device
+/// and its queues, as an `ID3D12Device` that answers for every version
+/// `larp-gpu` asks for.
+pub fn create_device(options: &Options) -> Result<ID3D12Device> {
+    let instance = Arc::new(Instance::new(options.validation)?);
+    let adapter = match options.luid {
+        Some(luid) => instance
+            .adapters()?
+            .into_iter()
+            .find(|a| a.luid == Some(luid) && a.caps.missing().is_empty())
+            .context("no Vulkan adapter the host runs on has that LUID")?,
+        None => instance.default_adapter()?,
+    };
+    let vk = crate::Device::new(instance, adapter)?;
+    let core = core::Core::new(vk)?;
+    let device: ID3D12Device14 = device::Device::new(core).into();
+    Ok(device.cast()?)
+}
