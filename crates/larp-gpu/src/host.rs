@@ -12960,6 +12960,28 @@ pub(crate) fn off_on_vulkan(what: &'static str) -> Option<String> {
     Some("off on the Vulkan host".to_owned())
 }
 
+/// On the Vulkan host, its pipeline engine's counts in the log
+/// (`larp_vk::pipeline::Engine::log_counts`: libraries compiled, loaded and
+/// reused, links, optimised links): at most once a minute, or now with
+/// `now`. Nothing on D3D12.
+pub(crate) fn vulkan_pipeline_counts(now: bool) {
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if !on_vulkan() {
+        return;
+    }
+    let Some(host) = host_if_initialized() else { return };
+    let at = now_ms();
+    let last = LAST.load(Ordering::Relaxed);
+    if !now && last != 0 && at < last + 60_000 {
+        return;
+    }
+    LAST.store(at.max(1), Ordering::Relaxed);
+    let Ok(device) = host.device.cast::<ID3D12Device14>() else { return };
+    if let Ok(device) = device.cast_object_ref::<larp_vk::d3d12::device::Device>() {
+        device.core.engine.log_counts();
+    }
+}
+
 #[cfg(test)]
 mod host_api_tests {
     use super::{HostApi, host_api_from};
@@ -13708,6 +13730,7 @@ impl Meter {
             );
             if let Some(groups) = host_if_initialized().and_then(|h| h.video_memory_groups()) {
                 tracing::info!("{}", card_memory_line(groups));
+                vulkan_pipeline_counts(false);
             }
             crate::reflex::line();
             crate::cardzones::report();

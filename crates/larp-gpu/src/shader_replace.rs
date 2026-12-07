@@ -238,7 +238,7 @@ pub fn open() -> Result<(), String> {
                 let files = folder().and_then(|dir| read(&dir).map(compact)).unwrap_or_default();
                 tracing::warn!(
                     files = files.len(),
-                    "shader replacements: none applied on the Vulkan host (they are DXIL), those programs run as                      translated"
+                    "shader replacements: none applied on the Vulkan host (they are DXIL), those programs run as translated"
                 );
                 return Ok(files);
             }
