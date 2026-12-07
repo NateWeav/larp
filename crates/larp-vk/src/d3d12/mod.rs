@@ -75,6 +75,12 @@ pub struct Options {
     /// The adapter whose LUID this is (as DXGI names adapters), else the
     /// one [`Instance::default_adapter`] picks.
     pub luid: Option<[u8; 8]>,
+    /// The folder compiled pipelines are kept in, each adapter's under
+    /// its own scope ([`crate::Identity::scope`]); `None`: kept in this
+    /// process only.
+    pub pipelines_dir: Option<std::path::PathBuf>,
+    /// A run under a capture tool: its pipelines are kept apart.
+    pub capture: bool,
 }
 
 /// A D3D12 device on Vulkan: the instance, the adapter, the Vulkan device
@@ -91,7 +97,7 @@ pub fn create_device(options: &Options) -> Result<ID3D12Device> {
         None => instance.default_adapter()?,
     };
     let vk = crate::Device::new(instance, adapter)?;
-    let core = core::Core::new(vk)?;
+    let core = core::Core::new(vk, options)?;
     let device: ID3D12Device14 = device::Device::new(core).into();
     Ok(device.cast()?)
 }

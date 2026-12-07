@@ -73,7 +73,7 @@ fn vulkan() -> Option<ID3D12Device> {
     });
     let options = larp_vk::d3d12::Options {
         validation,
-        luid: None,
+        ..Default::default()
     };
     match larp_vk::d3d12::create_device(&options) {
         Ok(device) => Some(device),

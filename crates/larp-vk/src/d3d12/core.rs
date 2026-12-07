@@ -148,6 +148,10 @@ struct Zeroing {
 /// and every object holds the device).
 pub struct Core {
     pub vk: Arc<crate::Device>,
+    /// Pipelines, their layouts and the layouts of the descriptor heaps:
+    /// one engine for the device, so every pipeline state object shares
+    /// the libraries already compiled.
+    pub engine: crate::pipeline::Engine,
     pub slots: Vec<Slot>,
     /// The slots of the graphics family, in order, and the slot of a
     /// family that only copies, if there is one.
@@ -186,7 +190,16 @@ fn timeline(vk: &crate::Device, initial: u64) -> std::result::Result<vk::Semapho
 }
 
 impl Core {
-    pub fn new(vk: Arc<crate::Device>) -> Result<Arc<Self>> {
+    pub fn new(vk: Arc<crate::Device>, options: &super::Options) -> Result<Arc<Self>> {
+        let engine = crate::pipeline::Engine::new(
+            vk.clone(),
+            crate::pipeline::EngineOptions {
+                pipelines_dir: options.pipelines_dir.clone(),
+                capture: options.capture,
+                ..Default::default()
+            },
+        )
+        .context("the pipeline engine")?;
         let mut slots = Vec::new();
         let mut graphics = Vec::new();
         let mut copies = None;
@@ -236,6 +249,7 @@ impl Core {
         };
         let mut core = Self {
             vk,
+            engine,
             slots,
             graphics,
             copies,
