@@ -236,6 +236,11 @@ pub struct Caps {
     pub acceleration_structure_update_after_bind: bool,
     pub variable_descriptor_count: bool,
     pub non_uniform_indexing_all: bool,
+    /// The heaps indexed by a value the code computes without the
+    /// `NonUniform` mark (the same index for every lane of a draw): the
+    /// four kinds core Vulkan has, and the two kinds of texel buffer.
+    pub array_dynamic_indexing: bool,
+    pub texel_array_dynamic_indexing: bool,
     pub descriptor_buffer: bool,
     pub mutable_descriptor_type: bool,
     /// `VK_EXT_descriptor_buffer`'s binding counts: the heaps bind two
@@ -261,6 +266,10 @@ pub struct Caps {
     pub storage_image_write_without_format: bool,
     pub storage_image_multisample: bool,
     pub image_gather_extended: bool,
+    /// A sample's level clamped from below (`shaderResourceMinLod`).
+    pub resource_min_lod: bool,
+    /// Stores and atomics from the stages before the rasteriser.
+    pub vertex_stores_and_atomics: bool,
     pub clip_distance: bool,
     pub cull_distance: bool,
     /// 64-bit atomics on buffers and group-shared memory (core 1.2's

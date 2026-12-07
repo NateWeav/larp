@@ -628,6 +628,12 @@ impl Instance {
                 && t(v12.shader_storage_texel_buffer_array_non_uniform_indexing)
                 && t(v12.shader_storage_image_array_non_uniform_indexing)
                 && t(v12.shader_uniform_buffer_array_non_uniform_indexing),
+            array_dynamic_indexing: t(f.shader_uniform_buffer_array_dynamic_indexing)
+                && t(f.shader_sampled_image_array_dynamic_indexing)
+                && t(f.shader_storage_buffer_array_dynamic_indexing)
+                && t(f.shader_storage_image_array_dynamic_indexing),
+            texel_array_dynamic_indexing: t(v12.shader_uniform_texel_buffer_array_dynamic_indexing)
+                && t(v12.shader_storage_texel_buffer_array_dynamic_indexing),
             descriptor_buffer: on(ash::ext::descriptor_buffer::NAME, dbuf.descriptor_buffer),
             mutable_descriptor_type: on(
                 ash::ext::mutable_descriptor_type::NAME,
@@ -648,6 +654,8 @@ impl Instance {
             storage_image_write_without_format: t(f.shader_storage_image_write_without_format),
             storage_image_multisample: t(f.shader_storage_image_multisample),
             image_gather_extended: t(f.shader_image_gather_extended),
+            resource_min_lod: t(f.shader_resource_min_lod),
+            vertex_stores_and_atomics: t(f.vertex_pipeline_stores_and_atomics),
             clip_distance: t(f.shader_clip_distance),
             cull_distance: t(f.shader_cull_distance),
             buffer_int64_atomics: t(v12.shader_buffer_int64_atomics),
