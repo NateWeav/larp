@@ -66,9 +66,29 @@ pub fn answer(
         D3D12_FEATURE_D3D12_OPTIONS => {
             fill(data, size, |o: &mut D3D12_FEATURE_DATA_D3D12_OPTIONS| {
                 *o = D3D12_FEATURE_DATA_D3D12_OPTIONS {
+                    DoublePrecisionFloatShaderOps: b(c.shader_float64),
+                    OutputMergerLogicOp: b(c.logic_op),
+                    MinPrecisionSupport: if c.shader_float16 && c.shader_int16 {
+                        D3D12_SHADER_MIN_PRECISION_SUPPORT_16_BIT
+                    } else {
+                        D3D12_SHADER_MIN_PRECISION_SUPPORT_NONE
+                    },
                     // Every descriptor heap slot is reachable by index
                     // (descriptor indexing, required).
                     ResourceBindingTier: D3D12_RESOURCE_BINDING_TIER_3,
+                    PSSpecifiedStencilRefSupported: b(c.shader_stencil_export),
+                    // Typed loads of every format a view may have: reads
+                    // of storage images without a format in the shader.
+                    TypedUAVLoadAdditionalFormats: b(
+                        c.storage_image_extended_formats && c.storage_image_read_without_format
+                    ),
+                    ROVsSupported: b(c.rovs()),
+                    ConservativeRasterizationTier: D3D12_CONSERVATIVE_RASTERIZATION_TIER(
+                        i32::from(c.conservative_tier),
+                    ),
+                    VPAndRTArrayIndexFromAnyShaderFeedingRasterizerSupportedWithoutGSEmulation: b(
+                        c.shader_output_layer && c.shader_output_viewport_index,
+                    ),
                     // Reserved buffers (64 KiB pages bound sparsely) and 2D
                     // textures resident in part: the least of tier 1. Tier 2
                     // needs what is not read (reads of unbound tiles as zero).
@@ -121,10 +141,16 @@ pub fn answer(
                         o.NumFeatureLevels as usize,
                     )
                 };
-                // 12_0: 12_1 adds rasterizer-ordered views, not read here.
+                // 12_1 adds rasterizer-ordered views and conservative
+                // rasterisation; 12_2 needs sampler feedback, not made here.
+                let most = if c.rovs() && c.conservative_tier >= 1 {
+                    D3D_FEATURE_LEVEL_12_1
+                } else {
+                    D3D_FEATURE_LEVEL_12_0
+                };
                 let top = asked
                     .iter()
-                    .filter(|l| l.0 <= D3D_FEATURE_LEVEL_12_0.0)
+                    .filter(|l| l.0 <= most.0)
                     .max_by_key(|l| l.0)
                     .ok_or(DXGI_ERROR_UNSUPPORTED)?;
                 o.MaxSupportedFeatureLevel = *top;
@@ -161,7 +187,8 @@ pub fn answer(
         D3D12_FEATURE_D3D12_OPTIONS1 => {
             fill(data, size, |o: &mut D3D12_FEATURE_DATA_D3D12_OPTIONS1| {
                 *o = D3D12_FEATURE_DATA_D3D12_OPTIONS1 {
-                    WaveOps: b(true),
+                    // The wave intrinsics in compute and pixel shaders.
+                    WaveOps: b(c.wave_ops()),
                     WaveLaneCountMin: c.min_subgroup_size,
                     WaveLaneCountMax: c.max_subgroup_size,
                     // Vulkan does not say how many lanes the card has: the
@@ -181,9 +208,35 @@ pub fn answer(
                 Ok(())
             })
         }
+        D3D12_FEATURE_D3D12_OPTIONS3 => {
+            fill(data, size, |o: &mut D3D12_FEATURE_DATA_D3D12_OPTIONS3| {
+                *o = D3D12_FEATURE_DATA_D3D12_OPTIONS3 {
+                    // Vulkan resets and copies queries only on queues of
+                    // graphics or compute (VUID-vkCmdResetQueryPool-
+                    // commandBuffer-cmdpool, VUID-vkCmdCopyQueryPoolResults-
+                    // commandBuffer-cmdpool): no time stamps on copy queues.
+                    CopyQueueTimestampQueriesSupported: b(false),
+                    CastingFullyTypedFormatSupported: b(true),
+                    // A buffer update, or a marker, on every kind of list
+                    // (`crate::d3d12::query`).
+                    WriteBufferImmediateSupportFlags: D3D12_COMMAND_LIST_SUPPORT_FLAGS(
+                        D3D12_COMMAND_LIST_SUPPORT_FLAG_DIRECT.0
+                            | D3D12_COMMAND_LIST_SUPPORT_FLAG_COMPUTE.0
+                            | D3D12_COMMAND_LIST_SUPPORT_FLAG_COPY.0,
+                    ),
+                    // Pipelines are made with a view mask of 0.
+                    ViewInstancingTier: D3D12_VIEW_INSTANCING_TIER_NOT_SUPPORTED,
+                    BarycentricsSupported: b(c.fragment_shader_barycentric),
+                };
+                Ok(())
+            })
+        }
         D3D12_FEATURE_D3D12_OPTIONS4 => {
             fill(data, size, |o: &mut D3D12_FEATURE_DATA_D3D12_OPTIONS4| {
-                *o = D3D12_FEATURE_DATA_D3D12_OPTIONS4::default();
+                *o = D3D12_FEATURE_DATA_D3D12_OPTIONS4 {
+                    Native16BitShaderOpsSupported: b(c.shader_float16 && c.shader_int16),
+                    ..Default::default()
+                };
                 Ok(())
             })
         }
@@ -198,8 +251,8 @@ pub fn answer(
         }
         D3D12_FEATURE_D3D12_OPTIONS7 => {
             fill(data, size, |o: &mut D3D12_FEATURE_DATA_D3D12_OPTIONS7| {
-                // Tier 1 has amplification shaders too.
-                o.MeshShaderTier = if c.mesh_shader && c.task_shader {
+                // Tier 1 has amplification shaders too, and D3D12's limits.
+                o.MeshShaderTier = if c.mesh_shader && c.task_shader && c.mesh_tier1_limits() {
                     D3D12_MESH_SHADER_TIER_1
                 } else {
                     D3D12_MESH_SHADER_TIER_NOT_SUPPORTED
@@ -214,6 +267,25 @@ pub fn answer(
                 // be whole blocks (`VkImageCreateInfo`), as vkd3d-proton
                 // answers too.
                 o.UnalignedBlockTexturesSupported = b(true);
+                Ok(())
+            })
+        }
+        D3D12_FEATURE_D3D12_OPTIONS9 => {
+            fill(data, size, |o: &mut D3D12_FEATURE_DATA_D3D12_OPTIONS9| {
+                *o = D3D12_FEATURE_DATA_D3D12_OPTIONS9 {
+                    AtomicInt64OnTypedResourceSupported: b(c.image_int64_atomics),
+                    AtomicInt64OnGroupSharedSupported: b(c.shared_int64_atomics),
+                    WaveMMATier: D3D12_WAVE_MMA_TIER_NOT_SUPPORTED,
+                    ..Default::default()
+                };
+                Ok(())
+            })
+        }
+        D3D12_FEATURE_D3D12_OPTIONS11 => {
+            fill(data, size, |o: &mut D3D12_FEATURE_DATA_D3D12_OPTIONS11| {
+                // Buffers and textures of the heap alike.
+                o.AtomicInt64OnDescriptorHeapResourceSupported =
+                    b(c.buffer_int64_atomics && c.image_int64_atomics);
                 Ok(())
             })
         }
@@ -280,6 +352,14 @@ mod tests {
                 shader_int64: true,
                 mesh_shader: true,
                 task_shader: true,
+                max_mesh_output_vertices: 256,
+                max_mesh_output_primitives: 256,
+                max_mesh_work_group_invocations: 128,
+                max_task_work_group_invocations: 128,
+                max_task_payload_size: 16 << 10,
+                max_mesh_shared_memory_size: 28 << 10,
+                subgroup_operations: 0xff,
+                subgroup_stages: 0x7f,
                 min_subgroup_size: 32,
                 max_subgroup_size: 64,
                 ..Caps::default()
@@ -291,15 +371,96 @@ mod tests {
         }
     }
 
-    fn ask<T: Default>(feature: D3D12_FEATURE, mut t: T) -> Result<T, HRESULT> {
+    fn ask<T: Default>(feature: D3D12_FEATURE, t: T) -> Result<T, HRESULT> {
+        ask_of(&facts(), feature, t)
+    }
+
+    fn ask_of<T: Default>(facts: &Facts, feature: D3D12_FEATURE, mut t: T) -> Result<T, HRESULT> {
         answer(
             feature,
             (&raw mut t).cast(),
             size_of::<T>() as u32,
-            &facts(),
+            facts,
             &|_| None,
         )
         .map(|()| t)
+    }
+
+    #[test]
+    fn a_device_without_the_optional_features_says_no_to_each() {
+        let bare = Facts {
+            caps: Caps::default(),
+            ..facts()
+        };
+        let o = ask_of(
+            &bare,
+            D3D12_FEATURE_D3D12_OPTIONS,
+            D3D12_FEATURE_DATA_D3D12_OPTIONS::default(),
+        )
+        .unwrap();
+        assert!(!o.ROVsSupported.as_bool());
+        assert!(!o.OutputMergerLogicOp.as_bool());
+        assert!(!o.PSSpecifiedStencilRefSupported.as_bool());
+        assert_eq!(
+            o.ConservativeRasterizationTier,
+            D3D12_CONSERVATIVE_RASTERIZATION_TIER_NOT_SUPPORTED
+        );
+        let o1 = ask_of(
+            &bare,
+            D3D12_FEATURE_D3D12_OPTIONS1,
+            D3D12_FEATURE_DATA_D3D12_OPTIONS1::default(),
+        )
+        .unwrap();
+        assert!(!o1.WaveOps.as_bool());
+        let o3 = ask_of(
+            &bare,
+            D3D12_FEATURE_D3D12_OPTIONS3,
+            D3D12_FEATURE_DATA_D3D12_OPTIONS3::default(),
+        )
+        .unwrap();
+        assert!(!o3.BarycentricsSupported.as_bool());
+        assert!(!o3.CopyQueueTimestampQueriesSupported.as_bool());
+        let o9 = ask_of(
+            &bare,
+            D3D12_FEATURE_D3D12_OPTIONS9,
+            D3D12_FEATURE_DATA_D3D12_OPTIONS9::default(),
+        )
+        .unwrap();
+        assert!(!o9.AtomicInt64OnTypedResourceSupported.as_bool());
+        let o7 = ask_of(
+            &bare,
+            D3D12_FEATURE_D3D12_OPTIONS7,
+            D3D12_FEATURE_DATA_D3D12_OPTIONS7::default(),
+        )
+        .unwrap();
+        assert_eq!(o7.MeshShaderTier, D3D12_MESH_SHADER_TIER_NOT_SUPPORTED);
+    }
+
+    #[test]
+    fn feature_level_12_1_needs_rasterizer_ordered_views_and_conservative_rasterisation() {
+        let levels = [D3D_FEATURE_LEVEL_12_0, D3D_FEATURE_LEVEL_12_1];
+        let asked = || D3D12_FEATURE_DATA_FEATURE_LEVELS {
+            NumFeatureLevels: 2,
+            pFeatureLevelsRequested: levels.as_ptr(),
+            ..Default::default()
+        };
+        let top = |caps: Caps| {
+            let f = Facts { caps, ..facts() };
+            ask_of(&f, D3D12_FEATURE_FEATURE_LEVELS, asked())
+                .unwrap()
+                .MaxSupportedFeatureLevel
+        };
+        assert_eq!(top(Caps::default()), D3D_FEATURE_LEVEL_12_0);
+        let rov = Caps {
+            fragment_shader_interlock: true,
+            ..Caps::default()
+        };
+        assert_eq!(top(rov), D3D_FEATURE_LEVEL_12_0);
+        let both = Caps {
+            conservative_tier: 1,
+            ..rov
+        };
+        assert_eq!(top(both), D3D_FEATURE_LEVEL_12_1);
     }
 
     #[test]

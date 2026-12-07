@@ -39,6 +39,9 @@ enum Private {
 #[derive(Default)]
 pub struct Base {
     private: Mutex<Vec<(GUID, Private)>>,
+    /// The Vulkan objects that are this object (as `VkObjectType` and
+    /// handle), which its name is given to ([`Base::show_as`]).
+    vulkan: Mutex<Vec<(vk::ObjectType, u64)>>,
 }
 
 /// What [`Base::take`] gives: the private data, released on drop.
@@ -70,6 +73,27 @@ impl Base {
             }
             _ => None,
         })
+    }
+
+    /// Notes that `handle` (of `kind`) is this object on Vulkan: its name
+    /// goes to it, now and at each `SetName`
+    /// ([`crate::Device::set_name`]).
+    pub fn show_as(&self, device: &crate::Device, kind: vk::ObjectType, handle: u64) {
+        self.vulkan
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((kind, handle));
+        if let Some(name) = self.name() {
+            device.set_name(kind, handle, &name);
+        }
+    }
+
+    /// Gives the object's name to the Vulkan objects it is.
+    pub fn name_vulkan(&self, device: &crate::Device) {
+        let name = self.name().unwrap_or_default();
+        for &(kind, handle) in self.vulkan.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            device.set_name(kind, handle, &name);
+        }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Vec<(GUID, Private)>> {
@@ -230,7 +254,9 @@ macro_rules! device_child {
                 self.base.set_private_data_interface(guid, data)
             }
             fn SetName(&self, name: &windows_core::PCWSTR) -> windows_core::Result<()> {
-                self.base.set_name(name)
+                self.base.set_name(name)?;
+                self.base.name_vulkan(&self.device.core.vk);
+                Ok(())
             }
         }
         impl windows::Win32::Graphics::Direct3D12::ID3D12DeviceChild_Impl for $outer {
