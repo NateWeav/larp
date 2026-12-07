@@ -18,7 +18,9 @@ larp-formats.workspace = true
 larp-pipeline.workspace = true
 larp-shader.workspace = true
 # The Vulkan host (`LARP_HOST=vulkan`): its D3D12 objects stand in for the
-# system's.
+# system's, and its vendor seam (`larp_vk::vendor`) carries AMD's FidelityFX
+# and Anti-Lag 2 on it (`crate::ffx`, `crate::fsr`, `crate::fsrfg`,
+# `crate::reflex`).
 larp-vk.workspace = true
 larp-bind.workspace = true
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_WinTrust", "Win32_Security_Cryptography", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Performance", "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading"] }

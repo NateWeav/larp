@@ -12943,9 +12943,10 @@ pub(crate) fn on_vulkan() -> bool {
 }
 
 /// For a vendor feature that is handed a real D3D12 device (DLSS, DLSS
-/// frame generation, Streamline, Reflex, NVAPI, Aftermath, the MFG
-/// unlocker) or has no Vulkan path here yet (AMD FidelityFX): `Some(why)` on
-/// the Vulkan host, where it is off, said once by name; `None` on D3D12.
+/// frame generation, Streamline, NVAPI, Aftermath, the MFG unlocker):
+/// `Some(why)` on the Vulkan host, where it is off, said once by name;
+/// `None` on D3D12. AMD's FidelityFX and Anti-Lag 2 (behind the Reflex
+/// setting) have Vulkan paths of their own.
 /// Chosen by the host, never by the card's vendor.
 pub(crate) fn off_on_vulkan(what: &'static str) -> Option<String> {
     if !on_vulkan() {

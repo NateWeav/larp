@@ -21,10 +21,31 @@
 //! `amd_fidelityfx_dx12.orig.dll`) it is DittoSR alone. Its menu and its
 //! keys are left off in that ini (`menu_key=0`: no hook of the swap chain or
 //! the queues; `reload_key=0`, `toggle_key=0`: F9 and F10 are the layer's).
+//!
+//! **On the Vulkan host** (`larp-vk`, [`crate::host::on_vulkan`]) the same
+//! API is AMD's Vulkan runtime: `amd_fidelityfx_loader_vk.dll` and the
+//! effect libraries beside it (`amd_fidelityfx_upscaler_vk.dll`,
+//! `amd_fidelityfx_framegeneration_vk.dll`), looked for in the same folder
+//! (`LARP_FSR_PATH`, else `fsr\` beside `larp.exe`). The descriptions are
+//! the same structures; what differs is what names the device, the command
+//! list and the resources (`vk/ffx_api_vk.h` of the SDK 2.4.0): the
+//! backend is [`BackendVk`], a `VkDeviceContext` inline; the version query
+//! takes a pointer to that context; a command list is the `VkCommandBuffer`
+//! of the layer's list, lent out by `larp_vk::vendor::interop`; a resource
+//! is its `VkImage` with a description of what the image was made with
+//! ([`vk_resource`]). The message callback is the same function on both.
+//! DittoSR has no Vulkan build: it is not offered on that host.
+//!
+//! Which runtime a device takes is asked of the device itself ([`Backend::of`]:
+//! `larp_vk::vendor::vulkan_device` answers for the Vulkan host's devices
+//! alone), which agrees with [`crate::host::on_vulkan`] for the host's device.
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
 
+use larp_vk::ash::vk;
+use larp_vk::vendor::{amd, interop};
+use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_STATES, ID3D12Device, ID3D12GraphicsCommandList, ID3D12Resource};
 use windows::core::Interface;
 
 /// `ffxReturnCode_t` values (`FfxApiReturnCodes`).
@@ -38,6 +59,10 @@ pub const PARAMETER: u32 = 6;
 pub const QUERY_GET_VERSIONS: u64 = 4;
 pub const QUERY_GET_PROVIDER_VERSION: u64 = 6;
 pub const CREATE_BACKEND_DX12: u64 = 0x0000_0002;
+/// `FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK`: `FFX_API_BACKEND_ID_VK`
+/// (`0x0100_0000`) and sub-id 3 (`vk/ffx_api_vk.h`). Not the deprecated
+/// `0x3` of FSR 3.1.4's Vulkan backend, whose layout is the same.
+pub const CREATE_BACKEND_VK: u64 = 0x0100_0003;
 pub const CREATE_UPSCALE: u64 = 0x0001_0000;
 pub const DISPATCH_UPSCALE: u64 = 0x0001_0001;
 pub const QUERY_UPSCALE_JITTER_PHASE_COUNT: u64 = 0x0001_0004;
@@ -187,6 +212,216 @@ pub fn resource(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource, 
     }
 }
 
+/// `ffxApiGetSurfaceFormatVK` (`vk/ffx_api_vk.h`): a Vulkan format as the
+/// runtime names it, 0 (unknown) for the ones it has none for. Vulkan has
+/// no typeless formats: an image of a D3D12 typeless format is made in a
+/// typed member of its family (`larp_vk::convert::format::image`), which is
+/// what is named.
+pub fn vk_surface_format(format: vk::Format) -> u32 {
+    use vk::Format as F;
+    match format {
+        F::R32G32B32A32_UINT => 2,
+        F::R32G32B32A32_SFLOAT => 3,
+        F::R16G16B16A16_SFLOAT => 4,
+        F::R32G32B32_SFLOAT => 5,
+        F::R32G32_SFLOAT => 6,
+        F::R8_UINT | F::S8_UINT => 7,
+        F::R32_UINT | F::D24_UNORM_S8_UINT | F::X8_D24_UNORM_PACK32 => 8,
+        F::R8G8B8A8_UNORM => 10,
+        F::R8G8B8A8_SNORM => 11,
+        F::R8G8B8A8_SRGB => 12,
+        F::B8G8R8A8_UNORM => 14,
+        F::B8G8R8A8_SRGB => 15,
+        F::B10G11R11_UFLOAT_PACK32 => 16,
+        F::A2B10G10R10_UNORM_PACK32 => 17,
+        F::R16G16_SFLOAT => 18,
+        F::R16G16_UINT => 19,
+        F::R16G16_SINT => 20,
+        F::R16_SFLOAT => 21,
+        F::R16_UINT => 22,
+        F::R16_UNORM | F::D16_UNORM | F::D16_UNORM_S8_UINT => 23,
+        F::R16_SNORM => 24,
+        F::R8_UNORM => 25,
+        F::R8G8_UNORM => 26,
+        F::R8G8_UINT => 27,
+        F::R32_SFLOAT | F::D32_SFLOAT | F::D32_SFLOAT_S8_UINT => 28,
+        F::E5B9G9R9_UFLOAT_PACK32 => 29,
+        F::R8_SNORM => 39,
+        _ => 0,
+    }
+}
+
+/// `FfxApiResourceUsage` bits a description says.
+const USAGE_UAV: u32 = 1 << 1;
+const USAGE_DEPTH_TARGET: u32 = 1 << 2;
+const USAGE_STENCIL_TARGET: u32 = 1 << 5;
+
+/// A description of an image of the Vulkan host from what it was made
+/// with, as `ffxApiGetImageResourceDescriptionVK` (`vk/ffx_api_vk.h`) makes
+/// one from a `VkImageCreateInfo`, but for the format: the image's own
+/// where the runtime names it, else the first of its views' formats it
+/// names (`None`: none). That helper's guess that a mutable image is sRGB
+/// is not made: the formats are known. The usage says UAV where the image
+/// has storage usage: the runtime makes its views of an image without a
+/// `VkImageViewUsageCreateInfo` (but for sRGB), so a view has the image's
+/// usage, and for a UAV it makes storage views too (`RegisterResourceVK`,
+/// `backend/vk/ffx_vk.cpp`). Depth and stencil usage make it view the
+/// depth aspect in the image's depth format
+/// (`getVkFormatFromSurfaceFormatAndUsage`).
+pub fn vk_description(facts: &interop::ImageFacts) -> Option<ResourceDescription> {
+    use vk::Format as F;
+    let format = std::iter::once(facts.format)
+        .chain(facts.view_formats.iter().copied())
+        .map(vk_surface_format)
+        .find(|&f| f != 0)?;
+    let mut usage = 0;
+    if matches!(
+        facts.format,
+        F::D16_UNORM | F::X8_D24_UNORM_PACK32 | F::D32_SFLOAT | F::D16_UNORM_S8_UINT | F::D24_UNORM_S8_UINT | F::D32_SFLOAT_S8_UINT
+    ) {
+        usage |= USAGE_DEPTH_TARGET;
+    }
+    if matches!(facts.format, F::S8_UINT | F::D16_UNORM_S8_UINT | F::D24_UNORM_S8_UINT | F::D32_SFLOAT_S8_UINT) {
+        usage |= USAGE_STENCIL_TARGET;
+    }
+    if facts.usage.contains(vk::ImageUsageFlags::STORAGE) {
+        usage |= USAGE_UAV;
+    }
+    // `FfxApiResourceType`: 1D 1, 2D 2, cube 3, 3D 4; a 2D image's depth is
+    // its layers, a 3D one's its depth.
+    let (kind, depth) = match facts.ty {
+        vk::ImageType::TYPE_1D => (1, facts.layers),
+        vk::ImageType::TYPE_3D => (4, facts.extent.depth),
+        _ if facts.flags.contains(vk::ImageCreateFlags::CUBE_COMPATIBLE) => (3, facts.layers),
+        _ => (2, facts.layers),
+    };
+    Some(ResourceDescription {
+        kind,
+        format,
+        width: facts.extent.width,
+        height: facts.extent.height,
+        depth,
+        mip_count: facts.mips,
+        flags: 0,
+        usage,
+    })
+}
+
+/// A texture of the Vulkan host as a description names it, for a call
+/// recorded into `list` where the list now stands: its `VkImage`,
+/// described by [`vk_description`], and the state it is in.
+///
+/// The runtime's Vulkan backend takes the state it is told as the image's
+/// layout, records its own barriers from that layout to what it needs and
+/// back to it when done (`getVKImageLayoutFromResourceState`,
+/// `UnregisterResourcesVK` in `backend/vk/ffx_vk.cpp`). So the state told is
+/// the one whose layout the image is in at this point of the list
+/// (`interop::ffx_state_now`): `COMMON` for the `GENERAL` layout the host
+/// keeps colour textures that shaders read in, never a read state whose
+/// layout it is not in. Where its layout has no such state (a depth image in
+/// a read-only depth layout) or its subresources are in different layouts,
+/// it is first moved into the layout of `need`, the state the runtime uses
+/// it in, and the list told ([`Moved`] moves it back afterwards). `now` is
+/// the D3D12 state the title has it in at this point: the layout of a
+/// subresource the list has not touched.
+pub fn vk_resource(
+    list: &ID3D12GraphicsCommandList,
+    texture: &ID3D12Resource,
+    now: D3D12_RESOURCE_STATES,
+    need: u32,
+) -> Result<(Resource, bool), String> {
+    let facts = interop::image(texture).map_err(|e| format!("{e:#}"))?;
+    let description = vk_description(&facts)
+        .ok_or_else(|| format!("FidelityFX names no format of the image's (Vulkan format {})", facts.format.as_raw()))?;
+    let (state, moved) = match interop::ffx_state_now(list, texture, now) {
+        Ok(state) => (state, false),
+        Err(_) => {
+            interop::ready_for_ffx(list, texture, now, need).map_err(|e| format!("{e:#}"))?;
+            (need, true)
+        }
+    };
+    let resource = Resource { resource: vk::Handle::as_raw(facts.image) as *mut c_void, description, state };
+    Ok((resource, moved))
+}
+
+/// The textures [`vk_resource`] moved for a call of the runtime on the
+/// Vulkan host: moved back to the D3D12 state the title has them in once
+/// the runtime's commands are recorded, the list told.
+#[derive(Default)]
+pub struct Moved<'a> {
+    textures: Vec<(&'a ID3D12Resource, D3D12_RESOURCE_STATES)>,
+}
+
+impl<'a> Moved<'a> {
+    /// [`vk_resource`], remembering a texture it moved.
+    pub fn resource(
+        &mut self,
+        list: &ID3D12GraphicsCommandList,
+        texture: &'a ID3D12Resource,
+        now: D3D12_RESOURCE_STATES,
+        need: u32,
+    ) -> Result<Resource, String> {
+        let (resource, moved) = vk_resource(list, texture, now, need)?;
+        if moved {
+            self.textures.push((texture, now));
+        }
+        Ok(resource)
+    }
+
+    /// Moves them back, recorded into `list` after the runtime's commands.
+    pub fn back(self, list: &ID3D12GraphicsCommandList) {
+        for (texture, now) in self.textures {
+            if let Err(e) = interop::back_to_state(list, texture, now) {
+                tracing::warn!("FidelityFX (Vulkan): a texture was not moved back to its state's layout: {e:#}");
+            }
+        }
+    }
+}
+
+/// Records calls of the runtime into the `VkCommandBuffer` of the open
+/// `list` (`interop::begin_commands`, `end_commands`): `f` is given the
+/// command buffer as the descriptions name a command list. The list's
+/// earlier work is ordered before the runtime's commands and theirs before
+/// its later work, and its bindings are set again before its next draw or
+/// dispatch.
+pub fn on_vk_list<T>(list: &ID3D12GraphicsCommandList, f: impl FnOnce(*mut c_void) -> T) -> Result<T, String> {
+    let command = interop::begin_commands(list).map_err(|e| format!("{e:#}"))?;
+    let out = f(vk::Handle::as_raw(command) as *mut c_void);
+    interop::end_commands(list).map_err(|e| format!("{e:#}"))?;
+    Ok(out)
+}
+
+/// Runs one of the runtime's calls. In this crate's tests, the errors the
+/// Vulkan validation layer reports during it are counted apart
+/// ([`testing::sdk_errors`]): they are of the SDK's own commands and
+/// objects, to be reported, not the layer's.
+pub(crate) fn sdk<T>(f: impl FnOnce() -> T) -> T {
+    #[cfg(test)]
+    let before = larp_vk::instance::validation_errors();
+    let out = f();
+    #[cfg(test)]
+    testing::SDK_ERRORS.fetch_add(
+        larp_vk::instance::validation_errors() - before,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    out
+}
+
+#[cfg(test)]
+pub(crate) mod tests;
+
+#[cfg(test)]
+pub(crate) mod testing {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    pub(crate) static SDK_ERRORS: AtomicU64 = AtomicU64::new(0);
+
+    /// The Vulkan validation errors raised inside the runtime's calls so far.
+    pub(crate) fn sdk_errors() -> u64 {
+        SDK_ERRORS.load(Relaxed)
+    }
+}
+
 /// `ffxApiHeader`: every description starts with one.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -208,6 +443,52 @@ impl Header {
 pub struct BackendDx12 {
     pub header: Header,
     pub device: *mut c_void,
+}
+
+/// `ffxCreateBackendVKDesc` (`vk/ffx_api_vk.h`): chained to an effect's
+/// creation, the Vulkan device it runs on, its `VkDeviceContext` inline.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct BackendVk {
+    pub header: Header,
+    pub device: amd::FfxDeviceContext,
+}
+
+const _: () = assert!(std::mem::size_of::<BackendVk>() == 40);
+
+/// The backend an effect is made on: the device, as the runtime of its
+/// host takes it.
+#[derive(Clone, Copy)]
+pub enum Backend {
+    Dx12(BackendDx12),
+    Vk(BackendVk),
+}
+
+impl Backend {
+    /// `device`'s backend: the Vulkan one where it is a device of the
+    /// Vulkan host, else D3D12's. The handles are the device's: the caller
+    /// keeps it alive as long as any context made on them.
+    pub fn of(device: &ID3D12Device) -> Backend {
+        match larp_vk::vendor::vulkan_device(device) {
+            Some(vulkan) => Backend::Vk(BackendVk {
+                header: Header::new(CREATE_BACKEND_VK),
+                device: amd::ffx_device_context(&vulkan),
+            }),
+            None => Backend::Dx12(BackendDx12 { header: Header::new(CREATE_BACKEND_DX12), device: device.as_raw() }),
+        }
+    }
+
+    /// The description's header, to chain it.
+    pub fn header(&mut self) -> &mut Header {
+        match self {
+            Backend::Dx12(b) => &mut b.header,
+            Backend::Vk(b) => &mut b.header,
+        }
+    }
+
+    pub fn is_vulkan(&self) -> bool {
+        matches!(self, Backend::Vk(_))
+    }
 }
 
 /// `ffxQueryDescGetVersions`.
@@ -275,10 +556,10 @@ pub fn api(library: Library) -> Option<&'static Api> {
     API[library.index()].get()
 }
 
-/// A [`BackendDx12`] for the host device; `None` before the device is made.
-pub fn backend() -> Option<BackendDx12> {
+/// The [`Backend`] of the host device; `None` before the device is made.
+pub fn backend() -> Option<Backend> {
     let host = crate::host::host()?;
-    Some(BackendDx12 { header: Header::new(CREATE_BACKEND_DX12), device: host.device.as_raw() })
+    Some(Backend::of(&host.device))
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -298,11 +579,26 @@ fn export(module: usize, name: &std::ffi::CStr) -> Result<usize, String> {
 /// newest first as the runtime lists them: (id, name).
 pub fn versions(library: Library, create_desc_type: u64) -> Vec<(u64, String)> {
     let (Some(api), Some(host)) = (api(library), crate::host::host()) else { return Vec::new() };
+    versions_on(api, &host.device, create_desc_type)
+}
+
+/// [`versions`] of runtime `api` on `device`. The query names the device
+/// as its backend does: the `ID3D12Device`, or on the Vulkan host a pointer
+/// to its `VkDeviceContext` (`ffxQueryDescGetVersions::device`, `ffx_api.h`).
+pub fn versions_on(api: &Api, device: &ID3D12Device, create_desc_type: u64) -> Vec<(u64, String)> {
+    let mut vulkan = match Backend::of(device) {
+        Backend::Vk(b) => Some(b.device),
+        Backend::Dx12(_) => None,
+    };
+    let named = match &mut vulkan {
+        Some(context) => (context as *mut amd::FfxDeviceContext).cast::<c_void>(),
+        None => device.as_raw(),
+    };
     let mut count = 0u64;
     let mut q = GetVersions {
         header: Header::new(QUERY_GET_VERSIONS),
         create_desc_type,
-        device: host.device.as_raw(),
+        device: named,
         count: &mut count,
         ids: std::ptr::null_mut(),
         names: std::ptr::null_mut(),
@@ -336,7 +632,11 @@ pub fn versions(library: Library, create_desc_type: u64) -> Vec<(u64, String)> {
 
 /// The version a made context runs, as the runtime names it.
 pub fn provider(library: Library, context: &mut Context) -> Option<String> {
-    let api = api(library)?;
+    provider_of(api(library)?, context)
+}
+
+/// [`provider`] of runtime `api`.
+pub fn provider_of(api: &Api, context: &mut Context) -> Option<String> {
     let mut q = ProviderVersion { header: Header::new(QUERY_GET_PROVIDER_VERSION), id: 0, name: std::ptr::null() };
     // SAFETY: a context the runtime made; it writes the name's pointer.
     if unsafe { (api.query)(context, &mut q.header) } != OK || q.name.is_null() {
@@ -352,10 +652,6 @@ pub fn provider(library: Library, context: &mut Context) -> Option<String> {
 /// this device; Err: why it is not there. Calling again returns the first
 /// answer.
 pub fn prepare(library: Library) -> Result<String, String> {
-    // Its D3D12 backend takes a D3D12 device; the Vulkan path is to come.
-    if let Some(why) = crate::host::off_on_vulkan("FidelityFX (FSR, FSR frame generation, DittoSR)") {
-        return Err(why);
-    }
     static ANSWER: [OnceLock<Result<String, String>>; 2] = [const { OnceLock::new() }; 2];
     ANSWER[library.index()].get_or_init(|| load(library)).clone()
 }
@@ -365,6 +661,51 @@ fn beside_exe(dir_name: &str) -> Result<String, String> {
     let exe = std::env::current_exe().map_err(|e| format!("the executable's folder is not known ({e})"))?;
     let beside = exe.parent().map(|d| d.join(dir_name)).ok_or("the executable has no folder")?;
     Ok(beside.display().to_string())
+}
+
+/// AMD's loader on each host: the D3D12 one, and the Vulkan one.
+pub const LOADER_DX12: &str = "amd_fidelityfx_loader_dx12.dll";
+pub const LOADER_VK: &str = "amd_fidelityfx_loader_vk.dll";
+
+/// AMD's Vulkan loader in `folder` (named by `LARP_FSR_PATH` where
+/// `named`, else the `fsr\` folder beside the executable), or why it is not
+/// there: a folder with the D3D12 runtime alone is said to be that.
+fn vk_loader_in(folder: &str, named: bool) -> Result<String, String> {
+    let folder = folder.trim_end_matches(['\\', '/']);
+    let dll = format!(r"{folder}\{LOADER_VK}");
+    if std::path::Path::new(&dll).is_file() {
+        return Ok(dll);
+    }
+    if std::path::Path::new(&format!(r"{folder}\{LOADER_DX12}")).is_file() {
+        return Err(format!(
+            "{folder} has {LOADER_DX12} but no {LOADER_VK}: the Vulkan host needs the SDK's Vulkan runtime \
+             ({LOADER_VK}, amd_fidelityfx_upscaler_vk.dll, amd_fidelityfx_framegeneration_vk.dll)"
+        ));
+    }
+    if named {
+        Err(format!("no {dll}"))
+    } else {
+        Err(format!("LARP_FSR_PATH unset (and no {LOADER_VK} in an fsr\\ folder beside the executable)"))
+    }
+}
+
+/// The DLL to load for `library` on the Vulkan host, or why there is none:
+/// AMD's Vulkan loader from the folder the D3D12 one is looked for in;
+/// DittoSR, which has no Vulkan build, not at all. A folder that has the
+/// D3D12 loader alone is said to be that, by name.
+fn library_path_vk(library: Library) -> Result<String, String> {
+    let named = |var: &str| std::env::var(var).ok().filter(|p| !p.trim().is_empty());
+    match library {
+        Library::Amd => {
+            let set = named("LARP_FSR_PATH");
+            let folder = match &set {
+                Some(folder) => folder.clone(),
+                None => beside_exe("fsr")?,
+            };
+            vk_loader_in(&folder, set.is_some())
+        }
+        Library::Ditto => Err("DittoSR has no Vulkan build: not offered on the Vulkan host".to_owned()),
+    }
 }
 
 /// The DLL to load for `library`, or why there is none to look for.
@@ -393,13 +734,36 @@ fn library_path(library: Library) -> Result<String, String> {
 }
 
 fn load(library: Library) -> Result<String, String> {
-    use windows_sys::Win32::System::LibraryLoader::{LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
-    crate::host::host().ok_or("no host D3D12 device")?;
-    let path = library_path(library)?;
+    let host = crate::host::host().ok_or("no host D3D12 device")?;
+    let vulkan = Backend::of(&host.device).is_vulkan();
+    let path = if vulkan { library_path_vk(library)? } else { library_path(library)? };
     if !std::path::Path::new(&path).is_file() {
         return Err(format!("no {path}"));
     }
-    let w = wide(&path);
+    let api = open(&path)?;
+    let _ = API[library.index()].set(api);
+    let names = |kind| {
+        let v: Vec<String> = versions(library, kind).into_iter().map(|(_, name)| name).collect();
+        if v.is_empty() { "none".to_owned() } else { v.join(", ") }
+    };
+    let upscaler = names(CREATE_UPSCALE);
+    match library {
+        Library::Amd => {
+            let framegeneration = names(CREATE_FRAMEGENERATION);
+            let host = if vulkan { " (Vulkan)" } else { "" };
+            Ok(format!("FidelityFX loader {path}{host}; upscaler versions {upscaler}; frame generation versions {framegeneration}"))
+        }
+        // (DittoSR lists no frame generation versions: its own context is
+        // made where its ini has `frame_gen=1`.)
+        Library::Ditto => Ok(format!("DittoSR {path}; upscaler versions {upscaler}")),
+    }
+}
+
+/// Loads the FidelityFX runtime at `path` (a loader DLL) and finds its five
+/// calls. Loaded for good: the process keeps the module.
+pub fn open(path: &str) -> Result<Api, String> {
+    use windows_sys::Win32::System::LibraryLoader::{LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
+    let w = wide(path);
     // SAFETY: a terminated path. The altered search finds the effect
     // libraries the loader loads from its own folder.
     let module = unsafe { LoadLibraryExW(w.as_ptr(), std::ptr::null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH) };
@@ -424,19 +788,5 @@ fn load(library: Library) -> Result<String, String> {
             dispatch: std::mem::transmute::<usize, Dispatch>(dispatch),
         }
     };
-    let _ = API[library.index()].set(api);
-    let names = |kind| {
-        let v: Vec<String> = versions(library, kind).into_iter().map(|(_, name)| name).collect();
-        if v.is_empty() { "none".to_owned() } else { v.join(", ") }
-    };
-    let upscaler = names(CREATE_UPSCALE);
-    match library {
-        Library::Amd => {
-            let framegeneration = names(CREATE_FRAMEGENERATION);
-            Ok(format!("FidelityFX loader {path}; upscaler versions {upscaler}; frame generation versions {framegeneration}"))
-        }
-        // (DittoSR lists no frame generation versions: its own context is
-        // made where its ini has `frame_gen=1`.)
-        Library::Ditto => Ok(format!("DittoSR {path}; upscaler versions {upscaler}")),
-    }
+    Ok(api)
 }

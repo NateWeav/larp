@@ -601,6 +601,11 @@ impl Instance {
                 t(consp.fully_covered_fragment_shader_input_variable),
             ),
             multiview: t(v11.multiview),
+            vulkan_memory_model: t(v12.vulkan_memory_model),
+            vulkan_memory_model_device_scope: t(v12.vulkan_memory_model_device_scope),
+            variable_pointers_storage_buffer: t(v11.variable_pointers_storage_buffer),
+            variable_pointers: t(v11.variable_pointers),
+            storage_buffer_16bit_access: t(v11.storage_buffer16_bit_access),
             maintenance5: on(ash::khr::maintenance5::NAME, m5.maintenance5),
             maintenance6: on(ash::khr::maintenance6::NAME, m6.maintenance6),
 

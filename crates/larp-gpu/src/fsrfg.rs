@@ -33,12 +33,42 @@
 //! not FSR 4's second one: the first's fields are the start of the second's,
 //! so the same description is passed with the first's type, and the camera's
 //! axes after them are not read.
+//!
+//! **On the Vulkan host** the context is made on the Vulkan backend
+//! ([`ffx::Backend`]) by AMD's Vulkan runtime, and the three calls are the
+//! same descriptions with the `VkCommandBuffer` of [`crate::dlssfg`]'s list
+//! lent out for the preparation and the generation ([`ffx::on_vk_list`]),
+//! and each texture named by its `VkImage` in the state its layout in that
+//! list is ([`ffx::vk_resource`]). The configuration's swap chain is, as
+//! `ffx_framegeneration.h` has it on Vulkan, a `VkSwapchainKHR` (the one
+//! behind the layer's swap chain, `larp_vk::vendor::interop::presentation`,
+//! or null before its first present): with
+//! `NO_SWAPCHAIN_CONTEXT_NOTIFY` the context does not touch it. The card
+//! must load storage images of `R16G16B16A16_UNORM`
+//! ([`larp_vk::vendor::amd::frame_generation_format`]): checked before the
+//! context is made.
+//!
+//! AMD's Vulkan frame generation swap chain
+//! (`ffxCreateContextDescFrameGenerationSwapChainVK`) is not made, as on
+//! D3D12: [`crate::dlssfg`] shows and paces the pictures itself. It would
+//! take the swap chain's `VkSwapchainKHR`, its create info and four queues
+//! (game, asynchronous compute, present, image acquire), and replace
+//! `vkAcquireNextImageKHR` and `vkQueuePresentKHR` with its own
+//! (`ffxQueryDescSwapchainReplacementFunctionsVK`; the seam is
+//! `larp_vk::vendor::interop::set_present_functions`): what it would add is
+//! its driver-assisted pacing of the generated and real pictures on its own
+//! present queue, at the cost of handing it the presentation that
+//! [`crate::dlssfg`] now owns.
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-use windows::Win32::Graphics::Direct3D12::{ID3D12GraphicsCommandList, ID3D12Resource};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, ID3D12GraphicsCommandList,
+    ID3D12Resource,
+};
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R16G16B16A16_FLOAT};
+use windows::Win32::Graphics::Dxgi::IDXGISwapChain;
 use windows::core::Interface;
 
 use crate::ffx::{self, Header, OK, Resource};
@@ -183,9 +213,12 @@ fn hdr(picture: DXGI_FORMAT) -> bool {
 
 /// A frame generation context of the runtime's.
 pub(crate) struct Context {
-    /// The runtime that made it.
+    /// The runtime that made it, and its calls.
     library: ffx::Library,
+    api: &'static ffx::Api,
     handle: ffx::Context,
+    /// Made on the Vulkan backend.
+    vulkan: bool,
     /// The number of the next frame given to it.
     next: AtomicU64,
     /// The version the runtime runs for it, as it names it.
@@ -201,13 +234,13 @@ unsafe impl Sync for Context {}
 
 impl Drop for Context {
     fn drop(&mut self) {
-        let Some(api) = ffx::api(self.library) else { return };
+        let api = self.api;
         // Every list of ours that named the context has run (as for NGX's
         // feature, `crate::dlssfg`). The SDK's shutdown configures the
         // context off first to flush its replacement swap chain's work,
         // which there is none of here.
         // SAFETY: a context the runtime made.
-        let result = unsafe { (api.destroy)(&mut self.handle, std::ptr::null()) };
+        let result = ffx::sdk(|| unsafe { (api.destroy)(&mut self.handle, std::ptr::null()) });
         if result != OK {
             tracing::warn!(result, generator = self.library.name(), "frame generation: the context could not be destroyed");
         }
@@ -264,9 +297,35 @@ impl Context {
         flags: u32,
     ) -> Result<Context, String> {
         let api = ffx::api(library).ok_or("no FidelityFX runtime")?;
-        let mut backend = ffx::backend().ok_or("no host device")?;
+        let backend = ffx::backend().ok_or("no host device")?;
+        let device = crate::host::host().and_then(|host| larp_vk::vendor::vulkan_device(&host.device));
+        Self::make_on(api, library, backend, device.as_deref(), size, format, render, flags)
+    }
+
+    /// [`Context::make`] by runtime `api` on `backend`. On the Vulkan
+    /// backend (whose device `vulkan` is) the card's support of the format
+    /// the runtime's passes store to and load from is checked first.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn make_on(
+        api: &'static ffx::Api,
+        library: ffx::Library,
+        mut backend: ffx::Backend,
+        vulkan_device: Option<&larp_vk::Device>,
+        size: [u32; 2],
+        format: DXGI_FORMAT,
+        render: [u32; 2],
+        flags: u32,
+    ) -> Result<Context, String> {
+        let vulkan = backend.is_vulkan();
+        if vulkan && vulkan_device.is_some_and(|d| !larp_vk::vendor::amd::frame_generation_format(d)) {
+            return Err(
+                "the card's Vulkan driver cannot load storage images of R16G16B16A16_UNORM, which FSR frame generation \
+                 requires (frame-interpolation-swap-chain.md, Limitations)"
+                    .to_owned(),
+            );
+        }
         let mut version =
-            CreateVersion { header: Header { kind: ffx::CREATE_FRAMEGENERATION_VERSION, next: &mut backend.header }, version: HEADERS_VERSION };
+            CreateVersion { header: Header { kind: ffx::CREATE_FRAMEGENERATION_VERSION, next: backend.header() }, version: HEADERS_VERSION };
         let mut desc = CreateDesc {
             header: Header { kind: ffx::CREATE_FRAMEGENERATION, next: &mut version.header },
             flags,
@@ -277,12 +336,12 @@ impl Context {
         let mut handle: ffx::Context = std::ptr::null_mut();
         // SAFETY: a chain of descriptions that live until the call returns;
         // no allocation callbacks.
-        let result = unsafe { (api.create)(&mut handle, &mut desc.header, std::ptr::null()) };
+        let result = ffx::sdk(|| unsafe { (api.create)(&mut handle, &mut desc.header, std::ptr::null()) });
         if result != OK || handle.is_null() {
             return Err(format!("the context could not be made (FidelityFX {result})"));
         }
         // (DittoSR's own context answers no version query.)
-        let provider = ffx::provider(library, &mut handle).unwrap_or_else(|| match library {
+        let provider = ffx::provider_of(api, &mut handle).unwrap_or_else(|| match library {
             ffx::Library::Amd => "?".to_owned(),
             ffx::Library::Ditto => "DittoSR".to_owned(),
         });
@@ -290,13 +349,16 @@ impl Context {
         let mut query = MemoryQuery { header: Header::new(ffx::QUERY_FRAMEGENERATION_GPU_MEMORY_USAGE), usage: &mut usage };
         // SAFETY: a context the runtime made; it writes the usage.
         let memory = if unsafe { (api.query)(&mut handle, &mut query.header) } == OK { usage.total } else { 0 };
-        Ok(Context { library, handle, next: AtomicU64::new(0), provider, memory })
+        Ok(Context { library, api, handle, vulkan, next: AtomicU64::new(0), provider, memory })
     }
 
     /// Records the generation of the frame before `f`'s picture on `list`;
     /// Err: the call that failed and its code.
     pub(crate) fn generate(&self, list: &ID3D12GraphicsCommandList, f: &Frame) -> Result<(), String> {
-        let api = ffx::api(self.library).ok_or("no FidelityFX runtime")?;
+        if self.vulkan {
+            return self.generate_vk(list, f);
+        }
+        let api = self.api;
         let frame = self.next.fetch_add(1, Relaxed);
         let rect = [0, 0, f.size[0] as i32, f.size[1] as i32];
         let mut handle = self.handle;
@@ -377,4 +439,133 @@ impl Context {
         }
         Ok(())
     }
+
+    /// [`Context::generate`] on the Vulkan host: the same three
+    /// descriptions, with `list`'s command buffer lent out for the two that
+    /// record and each texture named by its image in the state its layout
+    /// in `list` is (the states [`Frame`] says are the D3D12 states the
+    /// textures are in). Textures moved for it are moved back after.
+    fn generate_vk(&self, list: &ID3D12GraphicsCommandList, f: &Frame) -> Result<(), String> {
+        let api = self.api;
+        let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        let mut moved = ffx::Moved::default();
+        let named = (|| {
+            Ok::<_, String>((
+                moved.resource(list, f.depth, read, ffx::STATE_COMPUTE_READ)?,
+                moved.resource(list, f.vectors, read, ffx::STATE_COMPUTE_READ)?,
+                moved.resource(list, f.picture, read, ffx::STATE_COMPUTE_READ)?,
+                moved.resource(list, f.output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, ffx::STATE_UNORDERED_ACCESS)?,
+                match f.hudless {
+                    Some(t) => moved.resource(list, t, read, ffx::STATE_COMPUTE_READ)?,
+                    None => Resource::NONE,
+                },
+            ))
+        })();
+        let (depth, vectors, picture, output, hudless) = match named {
+            Ok(named) => named,
+            Err(why) => {
+                moved.back(list);
+                return Err(format!("a texture could not be named on Vulkan: {why}"));
+            }
+        };
+        let frame = self.next.fetch_add(1, Relaxed);
+        let rect = [0, 0, f.size[0] as i32, f.size[1] as i32];
+        let mut handle = self.handle;
+        let configure = Configure {
+            header: Header::new(ffx::CONFIGURE_FRAMEGENERATION),
+            swap_chain: vk_swap_chain(f.swap_chain),
+            present_callback: std::ptr::null(),
+            present_callback_context: std::ptr::null_mut(),
+            generation_callback: std::ptr::null(),
+            generation_callback_context: std::ptr::null_mut(),
+            enabled: true,
+            allow_async: false,
+            hudless,
+            flags: NO_SWAP_CHAIN,
+            only_generated: false,
+            rect,
+            frame,
+        };
+        // SAFETY: a context the runtime made and a description that lives
+        // until the call returns.
+        let result = ffx::sdk(|| unsafe { (api.configure)(&mut handle, &configure.header) });
+        if result != OK {
+            moved.back(list);
+            return Err(format!("configuring returned FidelityFX {result}"));
+        }
+        let hdr = hdr(f.format);
+        let recorded = ffx::on_vk_list(list, |command| {
+            let prepare = Prepare {
+                header: Header::new(ffx::DISPATCH_FRAMEGENERATION_PREPARE_V2),
+                frame,
+                flags: NO_SWAP_CHAIN,
+                list: command,
+                render: f.render,
+                jitter: f.jitter,
+                vectors_scale: f.vectors_scale.map(|v| if v == 0.0 { 1.0 } else { v }),
+                frame_ms: f.frame_ms,
+                reset: f.reset,
+                near: f.planes[0],
+                far: f.planes[1],
+                fov: f.fov,
+                meters: 0.0,
+                depth,
+                vectors,
+                position: f.position,
+                up: f.up,
+                right: f.right,
+                forward: f.forward,
+            };
+            // SAFETY: as above; the open list's command buffer and live
+            // images in the states they are told.
+            let result = ffx::sdk(|| unsafe { (api.dispatch)(&mut handle, &prepare.header) });
+            if result != OK {
+                return Err(format!("the preparation returned FidelityFX {result}"));
+            }
+            let mut outputs = [Resource::NONE; 4];
+            outputs[0] = output;
+            let generate = Generate {
+                header: Header::new(ffx::DISPATCH_FRAMEGENERATION),
+                list: command,
+                picture,
+                outputs,
+                count: 1,
+                reset: f.reset,
+                transfer: if hdr { TRANSFER_SCRGB } else { TRANSFER_SRGB },
+                luminance: if hdr { [0.0, 80.0] } else { [0.0, 0.0] },
+                rect,
+                frame,
+            };
+            // SAFETY: as above.
+            let result = ffx::sdk(|| unsafe { (api.dispatch)(&mut handle, &generate.header) });
+            if result != OK {
+                return Err(format!("the generation returned FidelityFX {result}"));
+            }
+            Ok(())
+        });
+        moved.back(list);
+        recorded?
+    }
 }
+
+/// The configuration's swap chain on Vulkan: the `VkSwapchainKHR` behind
+/// the layer's swap chain `swap_chain` (an `IDXGISwapChain` of the Vulkan
+/// host), as `ffxConfigureDescFrameGeneration::swapChain` takes one there;
+/// null where there is none (yet). With `NO_SWAPCHAIN_CONTEXT_NOTIFY` the
+/// context leaves it alone.
+fn vk_swap_chain(swap_chain: *mut c_void) -> *mut c_void {
+    if swap_chain.is_null() {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: the layer's swap chain, alive for the call.
+    let Some(swap_chain) = (unsafe { IDXGISwapChain::from_raw_borrowed(&swap_chain) }) else {
+        return std::ptr::null_mut();
+    };
+    match larp_vk::vendor::interop::presentation(swap_chain) {
+        Ok(p) => larp_vk::ash::vk::Handle::as_raw(p.swapchain) as *mut c_void,
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+#[cfg(test)]
+mod on_hosts;

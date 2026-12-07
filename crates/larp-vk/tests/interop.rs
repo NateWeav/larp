@@ -371,6 +371,20 @@ fn a_foreign_compute_pass_in_a_lists_command_buffer_runs_between_the_lists_own_w
             interop::ready_for_ffx(&l, &tex, D3D12_RESOURCE_STATE_COMMON, ffx::RENDER_TARGET)
                 .is_err()
         );
+        // Moved into a read layout for FidelityFX, then back to the layout
+        // of the state the title has it in.
+        let moved =
+            interop::ready_for_ffx(&l, &tex, D3D12_RESOURCE_STATE_COMMON, ffx::COMPUTE_READ)
+                .expect("moved");
+        assert!(moved == vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        assert_eq!(
+            interop::ffx_state_now(&l, &tex, D3D12_RESOURCE_STATE_COMMON).expect("ours"),
+            ffx::COMPUTE_READ
+        );
+        interop::back_to_state(&l, &tex, D3D12_RESOURCE_STATE_COMMON).expect("moved back");
+        assert!(
+            interop::layout_in_list(&l, &tex, 0).expect("ours") == Some(vk::ImageLayout::GENERAL)
+        );
         let command = interop::begin_commands(&l).expect("the list's command buffer");
         foreign.record(command, 1000);
         interop::end_commands(&l).expect("handed back");

@@ -95,6 +95,9 @@ fn amds_requirements_are_granted_where_offered_and_nowhere_else() {
         let ffx = amd::ffx_device_context(&device);
         assert_eq!(ffx.device, device.raw().handle());
         assert_eq!(ffx.physical_device, device.adapter.physical);
+        // What frame generation needs of the card, said.
+        let fg = amd::frame_generation_format(&device);
+        eprintln!("{name}: loads R16G16B16A16_UNORM storage images: {fg}");
         // Anti-Lag where it was granted: a few frames of it.
         match amd::AntiLag::new(&device, amd::AntiLagMode::On) {
             Some(mut anti_lag) => {
