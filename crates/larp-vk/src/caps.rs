@@ -227,6 +227,10 @@ pub struct Caps {
     /// sized ones) and `maintenance6`.
     pub maintenance5: bool,
     pub maintenance6: bool,
+    /// `VK_FORMAT_A8_UNORM_KHR` (`maintenance5`) sampled, stored, drawn
+    /// and blended to, and copied: DXGI's `A8_UNORM` exactly
+    /// ([`crate::convert::format::use_alpha8`]).
+    pub alpha8: bool,
     /// `VK_EXT_dynamic_rendering_unused_attachments`: a pipeline draws in
     /// a rendering scope whose attachments are not exactly its own (a view
     /// where it has no format, none where it has one), as D3D12 draws with

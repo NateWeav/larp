@@ -883,6 +883,54 @@ fn a_blend_factor_independent_blending_on_two_targets_and_a_write_mask_match() {
 }
 
 #[test]
+fn an_alpha_only_target_takes_the_alpha_of_clears_and_draws() {
+    // A mask drawn into an `A8_UNORM` target, as an interface draws the
+    // region its scrolled text shows through: the target keeps alpha,
+    // not red.
+    const SIZE: (u32, u32) = (4, 4);
+    let (vs, ps) = (colored_vs(), colored_ps());
+    let results = run(|host, device| {
+        let rs = ia_root(device);
+        let pso = Pso {
+            vs: Some(&vs),
+            ps: Some(&ps),
+            input: colored_input(),
+            targets: vec![DXGI_FORMAT_A8_UNORM],
+            ..Default::default()
+        }
+        .make(device, host, &rs)
+        .expect("a pipeline");
+        let t = render_target(device, DXGI_FORMAT_A8_UNORM, SIZE, 1);
+        let views = rtvs(device, &[&t]);
+        // The left half.
+        let (_vb, view) = vertices(
+            device,
+            &quad(-1.0, 1.0, 0.0, -1.0, 0.5, [0.25, 0.5, 0.75, 0.6]),
+        );
+        // SAFETY: live objects.
+        let back = drawn(device, |list| unsafe {
+            clear(list, &views, [0.9, 0.9, 0.9, 0.25]);
+            list.SetGraphicsRootSignature(&rs);
+            list.SetPipelineState(&pso);
+            whole(list, SIZE);
+            ia(list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, &view);
+            list.OMSetRenderTargets(1, Some(views.handles.as_ptr()), false, None);
+            list.DrawInstanced(6, 1, 0, 0);
+            read_target(device, list, &t)
+        });
+        back.pixels()
+    });
+    let Some(texels) = same("an alpha-only target", &results) else {
+        return;
+    };
+    assert_eq!(texels.len(), 16, "one byte a texel");
+    // 0.6 and 0.25 of 255.
+    for row in texels.chunks(4) {
+        assert_eq!(row, [153, 153, 64, 64]);
+    }
+}
+
+#[test]
 fn alpha_to_coverage_on_a_multisampled_target_resolves_alike() {
     const SIZE: (u32, u32) = (16, 4);
     let (vs, ps) = (colored_vs(), colored_ps());

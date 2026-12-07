@@ -627,6 +627,21 @@ impl Instance {
             variable_pointers: t(v11.variable_pointers),
             storage_buffer_16bit_access: t(v11.storage_buffer16_bit_access),
             maintenance5: on(ash::khr::maintenance5::NAME, m5.maintenance5),
+            alpha8: on(ash::khr::maintenance5::NAME, m5.maintenance5) && {
+                let want = vk::FormatFeatureFlags::SAMPLED_IMAGE
+                    | vk::FormatFeatureFlags::STORAGE_IMAGE
+                    | vk::FormatFeatureFlags::COLOR_ATTACHMENT
+                    | vk::FormatFeatureFlags::COLOR_ATTACHMENT_BLEND
+                    | vk::FormatFeatureFlags::TRANSFER_SRC
+                    | vk::FormatFeatureFlags::TRANSFER_DST;
+                // SAFETY: `physical` came from this instance; a format the
+                // device's maintenance5 names.
+                let p = unsafe {
+                    instance
+                        .get_physical_device_format_properties(physical, vk::Format::A8_UNORM_KHR)
+                };
+                p.optimal_tiling_features.contains(want)
+            },
             maintenance6: on(ash::khr::maintenance6::NAME, m6.maintenance6),
             dynamic_rendering_unused_attachments: on(
                 ash::ext::dynamic_rendering_unused_attachments::NAME,

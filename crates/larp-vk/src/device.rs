@@ -446,6 +446,7 @@ impl Device {
         let fault = c
             .device_fault
             .then(|| ash::ext::device_fault::Device::new(ash_instance, &raw));
+        crate::convert::format::use_alpha8(c.alpha8);
         let buffer_marker = c
             .buffer_marker
             .then(|| ash::amd::buffer_marker::Device::new(ash_instance, &raw));

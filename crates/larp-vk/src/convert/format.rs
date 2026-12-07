@@ -150,10 +150,39 @@ const STENCIL: vk::ImageAspectFlags = vk::ImageAspectFlags::STENCIL;
 /// What `format` is on Vulkan. Total: a number that is no format is
 /// refused.
 pub fn info(format: DXGI_FORMAT) -> Info {
-    row(format.0 as u32)
+    row(format.0 as u32, alpha8())
 }
 
-fn row(f: u32) -> Info {
+/// Whether DXGI's `A8_UNORM` is Vulkan's `A8_UNORM_KHR` in this process:
+/// 0 not decided yet, 1 it is, 2 it is red read as alpha.
+static ALPHA8: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Says whether the devices of this process have `VK_FORMAT_A8_UNORM_KHR`
+/// for every use D3D12 puts `A8_UNORM` to ([`crate::Caps::alpha8`]); the
+/// first device made decides, as every format answer of the process must
+/// agree with the images and pipelines made by it. Without it `A8_UNORM`
+/// is `R8_UNORM` read through a swizzle, which reads as D3D12 reads but
+/// takes a render target's red output where D3D12 takes its alpha (the
+/// mask a title draws into such a target comes out as its red channel,
+/// usually zero).
+pub fn use_alpha8(exact: bool) {
+    use std::sync::atomic::Ordering;
+    let want = if exact { 1 } else { 2 };
+    match ALPHA8.compare_exchange(0, want, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => {}
+        Err(now) if now != want => tracing::warn!(
+            exact,
+            "vulkan: A8_UNORM: a device that differs from the first one made; it keeps the first's choice"
+        ),
+        Err(_) => {}
+    }
+}
+
+fn alpha8() -> bool {
+    ALPHA8.load(std::sync::atomic::Ordering::Acquire) == 1
+}
+
+fn row(f: u32, alpha8: bool) -> Info {
     use Sample::{Float, Sint, Typeless, Uint};
     use vk::Format as F;
     let colour = |vk, bytes, sample| Info {
@@ -255,7 +284,9 @@ fn row(f: u32) -> Info {
         63 => colour(F::R8_SNORM, 1, Float),
         64 => colour(F::R8_SINT, 1, Sint),
         // `VK_FORMAT_A8_UNORM_KHR` (`VK_KHR_maintenance5`) is exact but
-        // optional; red read as alpha is the same texels everywhere.
+        // optional ([`use_alpha8`]); red read as alpha reads the same
+        // texels, but is written from a shader's red output.
+        65 if alpha8 => colour(F::A8_UNORM_KHR, 1, Float),
         65 => swizzled(
             F::R8_UNORM,
             1,
@@ -848,8 +879,17 @@ mod tests {
     }
 
     #[test]
+    fn alpha_only_texels_are_vulkans_alpha_format_where_the_device_has_it() {
+        let a8 = row(65, true);
+        assert_eq!(a8.support, Support::Exact);
+        same!(a8.vk, vk::Format::A8_UNORM_KHR);
+        same!(a8.swizzle, IDENTITY);
+        assert_eq!(a8.block_bytes, 1);
+    }
+
+    #[test]
     fn swizzled_formats_read_as_d3d12_reads_them() {
-        let a8 = info(d(65));
+        let a8 = row(65, false);
         assert_eq!(a8.support, Support::Swizzled);
         same!(a8.vk, vk::Format::R8_UNORM);
         same!(a8.swizzle[3], vk::ComponentSwizzle::R);
