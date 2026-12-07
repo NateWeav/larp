@@ -49,18 +49,22 @@
 //! ([`record_entry`]); else it is from all work to all work, as every move
 //! the layout tracker records ([`crate::d3d12::layout::Tracker::wrote`]).
 //!
-//! **Attachments.** Vulkan wants the scope's attachments to be exactly the
-//! pipeline's (its colour count; a view in each slot where it has a
-//! format, of that format, and none where it has none; depth and stencil
-//! likewise: VUID-vkCmdDraw-colorAttachmentCount-06179, -06180, -06181,
-//! -06182, -dynamicRenderingUnusedAttachments-08910..08917, the device not
-//! having that feature), and the sample counts the pipeline's
-//! (VUID-vkCmdDraw-multisampledRenderToSingleSampled-07285). A target
-//! bound where the pipeline has no format is left out (D3D12 writes
-//! nothing there either). A pipeline that draws to a slot where no target
-//! is bound, or one of another format or sample count, which D3D12's debug
-//! layer rejects, is not drawn: the draw is dropped, said at error level
-//! and answered by `Close`, as every refused call on a list is. The
+//! **Attachments.** Without `VK_EXT_dynamic_rendering_unused_attachments`
+//! Vulkan wants the scope's attachments to be exactly the pipeline's (its
+//! colour count; a view in each slot where it has a format, of that
+//! format, and none where it has none; depth and stencil likewise:
+//! VUID-vkCmdDraw-colorAttachmentCount-06179,
+//! -dynamicRenderingUnusedAttachments-08910..08917), and with it a slot
+//! may hold no view where the pipeline has a format; either way the
+//! sample counts are the pipeline's
+//! (VUID-vkCmdDraw-multisampledRenderToSingleSampled-07285). D3D12 draws
+//! with a pipeline that declares fewer targets than are bound, or none
+//! where one is bound, and drops writes to a declared slot with nothing
+//! bound; that is what is drawn here ([`key_of`] for each case). What
+//! Vulkan cannot draw, and what D3D12 leaves undefined (a target of
+//! another format or sample count than the pipeline's), is skipped, said
+//! once per pipeline state at warning level; it is no error of the list
+//! (`Close` succeeds, as on D3D12 without its debug layer). The
 //! layouts come from the tracker ([`crate::d3d12::layout`]): a target in
 //! an attachment layout (D3D12's `RENDER_TARGET`, `DEPTH_WRITE`,
 //! `DEPTH_READ`) is drawn in it; one in another is moved for the scope
@@ -119,6 +123,9 @@ pub struct Functions {
     pub viewports: u32,
     /// `nullDescriptor`: null vertex buffers are bound as null.
     pub null_descriptor: bool,
+    /// `dynamicRenderingUnusedAttachments`: a scope's attachments need not
+    /// be exactly the pipeline's ([`key_of`]).
+    pub unused_attachments: bool,
     /// The pass `ExecuteIndirect` gates indirect dispatches with
     /// ([`crate::d3d12::indirect`]), made the first time one is counted.
     pub(crate) gate:
@@ -149,6 +156,7 @@ impl Functions {
                 1
             },
             null_descriptor: caps.null_descriptor,
+            unused_attachments: caps.dynamic_rendering_unused_attachments,
             gate: std::sync::OnceLock::new(),
             core: core.clone(),
         }
@@ -507,9 +515,34 @@ fn record_entry(
     };
 }
 
-/// What a pipeline of `desc` draws to among `targets`: its key, or why
-/// it cannot draw to them.
-fn key_of(targets: &Targets, desc: &GraphicsDesc) -> Result<Key> {
+/// What a draw with a pipeline does with the targets bound.
+enum Fit {
+    /// Drawn in a scope of this key.
+    Draw(Key),
+    /// Not drawn, for this reason (said once per pipeline, not an error
+    /// of the list: D3D12 draws or leaves the result undefined).
+    Skip(String),
+}
+
+/// What a pipeline of `desc` draws to among `targets` ([`Fit`]); `unused`:
+/// the device has `dynamicRenderingUnusedAttachments`.
+///
+/// A slot the pipeline has no format for is left out of the scope, a
+/// target bound there or not: D3D12 writes nothing to it, and Vulkan wants
+/// no view where the pipeline has none
+/// (VUID-vkCmdDraw-dynamicRenderingUnusedAttachments-08912). A slot the
+/// pipeline has a format for with no target bound is attached as no view
+/// where `unused` allows it (-08911: D3D12 drops those writes); a target of
+/// another format there (which D3D12 leaves undefined) is left out the
+/// same way, the other targets drawn. Without `unused` either is a draw
+/// Vulkan cannot make: skipped. Another sample count than the pipeline's
+/// (VUID-vkCmdDraw-multisampledRenderToSingleSampled-07285, not relaxed by
+/// `unused`) and a depth-stencil target of another format than the
+/// pipeline's (-08915, -08918: only `UNDEFINED` may differ) are skipped
+/// too; a depth-stencil format with no target bound is drawn without
+/// depth where `unused` allows it (the depth test passes with no depth
+/// attachment), else skipped.
+fn key_of(targets: &Targets, desc: &GraphicsDesc, unused: bool) -> Result<Fit> {
     let samples = desc.multisample.samples;
     let wanted = &desc.targets.colors;
     ensure!(wanted.len() <= COLORS, "{} colour targets", wanted.len());
@@ -518,26 +551,35 @@ fn key_of(targets: &Targets, desc: &GraphicsDesc) -> Result<Key> {
         if format == vk::Format::UNDEFINED {
             continue;
         }
-        let t = targets
-            .colors
-            .get(i)
-            .and_then(Option::as_ref)
-            .with_context(|| {
-                format!(
+        match targets.colors.get(i).and_then(Option::as_ref) {
+            None if unused => continue,
+            None => {
+                return Ok(Fit::Skip(format!(
                     "the pipeline draws to render target {i} as format {}, and none is set there",
                     format.as_raw()
-                )
-            })?;
-        ensure!(
-            t.format == format && t.samples == samples,
-            "the pipeline draws to render target {i} as format {} with {} samples, and the target \
-             there is of format {} with {}",
-            format.as_raw(),
-            samples.as_raw(),
-            t.format.as_raw(),
-            t.samples.as_raw()
-        );
-        colors |= 1 << i;
+                )));
+            }
+            Some(t) if t.samples != samples => {
+                return Ok(Fit::Skip(format!(
+                    "the pipeline draws to render target {i} with {} samples, and the target \
+                     there has {}",
+                    samples.as_raw(),
+                    t.samples.as_raw()
+                )));
+            }
+            Some(t) if t.format != format => {
+                if unused {
+                    continue;
+                }
+                return Ok(Fit::Skip(format!(
+                    "the pipeline draws to render target {i} as format {}, and the target there \
+                     is of format {}",
+                    format.as_raw(),
+                    t.format.as_raw()
+                )));
+            }
+            Some(_) => colors |= 1 << i,
+        }
     }
     let ds = &desc.targets;
     let (mut depth, mut stencil) = (false, false);
@@ -547,25 +589,31 @@ fn key_of(targets: &Targets, desc: &GraphicsDesc) -> Result<Key> {
         } else {
             ds.stencil
         };
-        let t = targets.depth.as_ref().with_context(|| {
-            format!(
-                "the pipeline draws to a depth-stencil target as format {}, and none is set",
-                format.as_raw()
-            )
-        })?;
-        ensure!(
-            t.format == format && t.samples == samples,
-            "the pipeline draws to a depth-stencil target as format {} with {} samples, and the \
-             target set is of format {} with {}",
-            format.as_raw(),
-            samples.as_raw(),
-            t.format.as_raw(),
-            t.samples.as_raw()
-        );
-        depth =
-            ds.depth != vk::Format::UNDEFINED && t.aspects.contains(vk::ImageAspectFlags::DEPTH);
-        stencil = ds.stencil != vk::Format::UNDEFINED
-            && t.aspects.contains(vk::ImageAspectFlags::STENCIL);
+        match targets.depth.as_ref() {
+            None if unused => {}
+            None => {
+                return Ok(Fit::Skip(format!(
+                    "the pipeline draws to a depth-stencil target as format {}, and none is set",
+                    format.as_raw()
+                )));
+            }
+            Some(t) if t.format != format || t.samples != samples => {
+                return Ok(Fit::Skip(format!(
+                    "the pipeline draws to a depth-stencil target as format {} with {} samples, \
+                     and the target set is of format {} with {}",
+                    format.as_raw(),
+                    samples.as_raw(),
+                    t.format.as_raw(),
+                    t.samples.as_raw()
+                )));
+            }
+            Some(t) => {
+                depth = ds.depth != vk::Format::UNDEFINED
+                    && t.aspects.contains(vk::ImageAspectFlags::DEPTH);
+                stencil = ds.stencil != vk::Format::UNDEFINED
+                    && t.aspects.contains(vk::ImageAspectFlags::STENCIL);
+            }
+        }
     }
     let d = &desc.depth_stencil;
     let stencil_writes = d.stencil_test
@@ -575,14 +623,14 @@ fn key_of(targets: &Targets, desc: &GraphicsDesc) -> Result<Key> {
                     .iter()
                     .any(|&op| op != vk::StencilOp::KEEP)
         });
-    Ok(Key {
+    Ok(Fit::Draw(Key {
         count: wanted.len() as u8,
         colors,
         depth,
         stencil,
         samples,
         writes: (depth && d.depth_write) || (stencil && stencil_writes),
-    })
+    }))
 }
 
 /// Begins a scope of `key` on `targets`: the moves into attachment
@@ -1148,7 +1196,18 @@ impl Binder {
         let key = match open {
             Some((p, k)) if p == pso_key => k,
             _ => {
-                let k = key_of(&textures.targets, desc)?;
+                let k = match key_of(&textures.targets, desc, functions.unused_attachments)? {
+                    Fit::Draw(k) => k,
+                    Fit::Skip(why) => {
+                        if !pso.skipped.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                            tracing::warn!(
+                                "d3d12 on vulkan: draws with a pipeline state skipped: {why} \
+                                 (said once per pipeline state)"
+                            );
+                        }
+                        return Ok(false);
+                    }
+                };
                 let verdict = scopes.open.as_ref().map(|s| {
                     if !s.key.serves(&k) {
                         Some(End::Pipeline)

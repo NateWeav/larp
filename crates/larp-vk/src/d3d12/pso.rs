@@ -736,6 +736,9 @@ pub struct PipelineState {
     pub strip_cut: D3D12_INDEX_BUFFER_STRIP_CUT_VALUE,
     pub dynamic_strip_cut: bool,
     blob: Vec<u8>,
+    /// A draw with it was skipped for its render targets, and said so
+    /// ([`crate::d3d12::draw`]): once per pipeline state.
+    pub(crate) skipped: std::sync::atomic::AtomicBool,
 }
 
 impl PipelineState {
@@ -861,6 +864,7 @@ impl Device_Impl {
                 & D3D12_PIPELINE_STATE_FLAG_DYNAMIC_INDEX_BUFFER_STRIP_CUT.0
                 != 0,
             blob: blob(&self.core.vk.adapter.identity, &description),
+            skipped: Default::default(),
         }
     }
 

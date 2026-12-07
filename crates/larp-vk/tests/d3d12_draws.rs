@@ -1564,6 +1564,152 @@ fn clears_of_the_targets_drawn_to_between_draws_stay_in_the_scope_and_match() {
     assert_eq!(px(&image, w, 11, 3), [0, 0, 255, 255], "the cleared square");
 }
 
+#[test]
+fn pipelines_whose_targets_differ_from_those_bound_draw_what_d3d12_draws() {
+    use larp_vk::d3d12::draw::{End, list_scope_counts};
+    const SIZE: (u32, u32) = (8, 8);
+    const RGBA: DXGI_FORMAT = DXGI_FORMAT_R8G8B8A8_UNORM;
+    let (vs, one, two) = (colored_vs(), colored_ps(), two_targets_ps());
+    let results = run(|host, device| {
+        let rs = ia_root(device);
+        let base = Pso {
+            vs: Some(&vs),
+            ps: Some(&two),
+            input: colored_input(),
+            ..Default::default()
+        };
+        let make = |p: Pso| p.make(device, host, &rs).expect("a pipeline");
+        // One target declared, two bound: the second is not written.
+        let fewer = make(Pso {
+            ps: Some(&one),
+            targets: vec![RGBA],
+            ..base.clone()
+        });
+        // The first slot without a format, two bound: only the second.
+        // (D3D12 wants the slot's write mask 0 with a target bound there.)
+        let mut masked = no_blend();
+        masked.IndependentBlendEnable = true.into();
+        masked.RenderTarget[1] = masked.RenderTarget[0];
+        masked.RenderTarget[0].RenderTargetWriteMask = 0;
+        let unknown = make(Pso {
+            targets: vec![DXGI_FORMAT_UNKNOWN, RGBA],
+            blend: masked,
+            ..base.clone()
+        });
+        // Two declared, only the first bound: its writes alone land.
+        let unbound = make(Pso {
+            targets: vec![RGBA, RGBA],
+            ..base.clone()
+        });
+        let t: Vec<ID3D12Resource> = (0..4)
+            .map(|_| render_target(device, RGBA, SIZE, 1))
+            .collect();
+        let views = rtvs(device, &[&t[0], &t[1], &t[2], &t[3]]);
+        let mut geometry = quad(-1.0, 1.0, 0.0, -1.0, 0.5, RED);
+        geometry.extend(quad(0.0, 1.0, 1.0, -1.0, 0.5, GREEN));
+        geometry.extend(quad(-1.0, 1.0, 1.0, 0.0, 0.5, BLUE));
+        let (_vb, vb) = vertices(device, &geometry);
+        let (_alloc, list) = list(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+        // SAFETY: live objects.
+        let reads = unsafe {
+            clear(&list, &views, CLEAR);
+            list.SetGraphicsRootSignature(&rs);
+            whole(&list, SIZE);
+            ia(&list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, &vb);
+            list.OMSetRenderTargets(2, Some(&views.handles[0]), true, None);
+            list.SetPipelineState(&fewer);
+            list.DrawInstanced(6, 1, 0, 0);
+            list.SetPipelineState(&unknown);
+            list.DrawInstanced(6, 1, 6, 0);
+            list.OMSetRenderTargets(1, Some(&views.handles[2]), true, None);
+            list.SetPipelineState(&unbound);
+            list.DrawInstanced(6, 1, 12, 0);
+            t.iter()
+                .map(|t| read_target(device, &list, t))
+                .collect::<Vec<_>>()
+        };
+        // SAFETY: a list of the queue's type.
+        let closed = unsafe { list.Close() };
+        assert!(closed.is_ok(), "{host:?}: Close answered {closed:?}");
+        let q = queue(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+        let f = fence(device, 0);
+        // SAFETY: a closed list of the queue's type.
+        unsafe {
+            q.ExecuteCommandLists(&[Some(list.cast().expect("a command list"))]);
+            q.Signal(&f, 1).expect("signalled");
+        }
+        wait(&f, 1);
+        if host == Host::Vulkan {
+            let n = list_scope_counts(&list).expect("a list of ours");
+            // The two pipelines on the first targets declare other slots:
+            // a scope each.
+            assert!(n.ended_by(End::Pipeline) >= 1, "{n:?}");
+        }
+        reads.iter().map(ReadBack::pixels).collect::<Vec<_>>()
+    });
+    let Some(images) = same("pipelines and targets that differ", &results) else {
+        return;
+    };
+    let w = SIZE.0;
+    // Target 0: red from the first pipeline, nothing of the second.
+    assert_eq!(px(&images[0], w, 0, 7), [255, 0, 0, 255]);
+    assert_eq!(px(&images[0], w, 7, 7), [0, 0, 0, 0]);
+    // Target 1: green's second output (blue and red swapped) alone.
+    assert_eq!(px(&images[1], w, 7, 7), [0, 255, 0, 255]);
+    assert_eq!(px(&images[1], w, 0, 7), [0, 0, 0, 0]);
+    // Target 2: blue in the top half; target 3, never bound, untouched.
+    assert_eq!(px(&images[2], w, 0, 0), [0, 0, 255, 255]);
+    assert_eq!(px(&images[3], w, 0, 0), [0, 0, 0, 0]);
+}
+
+#[test]
+fn a_draw_vulkan_cannot_make_for_its_targets_is_skipped_and_the_list_closes() {
+    use larp_vk::d3d12::draw::list_scope_counts;
+    const SIZE: (u32, u32) = (8, 8);
+    let (vs, ps) = (colored_vs(), colored_ps());
+    // Ours alone: D3D12 leaves a target of another format than the
+    // pipeline's undefined, and its debug layer reports it.
+    on_vulkan_alone(|device| {
+        let host = Host::Vulkan;
+        let rs = ia_root(&device);
+        let pso = Pso {
+            vs: Some(&vs),
+            ps: Some(&ps),
+            input: colored_input(),
+            targets: vec![DXGI_FORMAT_R8G8B8A8_UNORM],
+            dsv: DXGI_FORMAT_D32_FLOAT,
+            ..Default::default()
+        }
+        .make(&device, host, &rs)
+        .expect("a pipeline");
+        let t = render_target(&device, DXGI_FORMAT_R8G8B8A8_UNORM, SIZE, 1);
+        let views = rtvs(&device, &[&t]);
+        let d = depth_buffer(&device, DXGI_FORMAT_D16_UNORM, SIZE);
+        let (_dh, dview) = dsv(&device, &d, D3D12_DSV_FLAG_NONE);
+        let (_vb, vb) = vertices(&device, &quad(-1.0, 1.0, 1.0, -1.0, 0.5, RED));
+        let (_alloc, list) = list(&device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+        // SAFETY: live objects.
+        unsafe {
+            clear(&list, &views, CLEAR);
+            list.SetGraphicsRootSignature(&rs);
+            list.SetPipelineState(&pso);
+            whole(&list, SIZE);
+            ia(&list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, &vb);
+            // A depth target of another format than the pipeline's.
+            list.OMSetRenderTargets(1, Some(&views.handles[0]), false, Some(&dview));
+            list.DrawInstanced(6, 1, 0, 0);
+            list.DrawInstanced(6, 1, 0, 0);
+            // SAFETY: an open list.
+            assert!(
+                list.Close().is_ok(),
+                "a skipped draw is no error of the list"
+            );
+        }
+        let n = list_scope_counts(&list).expect("a list of ours");
+        assert_eq!(n.begun, 0, "nothing drawn: {n:?}");
+    });
+}
+
 /// `dst[i] = src[i]` with a root SRV and a root UAV: a block of two
 /// addresses.
 fn copy_cs() -> Code {
