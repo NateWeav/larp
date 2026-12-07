@@ -119,6 +119,9 @@ fn make_all(engine: &Engine, salt: u32) -> Vec<Pipeline> {
         .iter()
         .map(|d| engine.graphics(d).unwrap())
         .collect();
+    for p in &made {
+        engine.wanted(p);
+    }
     engine.wait_optimised();
     engine.flush();
     made
@@ -229,6 +232,101 @@ fn a_second_engine_on_the_same_scope_compiles_nothing() {
         let got = centre(&gpu, &second, red);
         assert!(near(got, [1.0, 0.0, 0.0, 1.0]), "{mode:?}: {got:?}");
     }
+    gpu.device.wait_idle().unwrap();
+    gpu.assert_valid();
+}
+
+/// A compute shader of this run's own (`salt` apart): a loop the driver
+/// compiles for a while.
+fn compute_shader(salt: u32) -> Arc<Shader> {
+    let src = format!(
+        "@group(5) @binding(0) var<storage, read_write> out: array<u32>;
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
+    var x = id.x + {}u;
+    for (var i = 0u; i < 16u; i++) {{ x = x * 1664525u + 1013904223u; }}
+    out[id.x] = x + u32({:?} * 1e12);
+}}",
+        salt,
+        run_nonce()
+    );
+    Arc::new(Shader::new(
+        Stage::Compute,
+        wgsl(&src),
+        block(Stage::Compute, &[]),
+    ))
+}
+
+#[test]
+fn compute_pipelines_are_shared_made_at_once_on_many_threads_and_loaded_by_the_next_engine() {
+    let Some(gpu) = gpu() else { return };
+    if gpu.device.adapter.identity.scope(false).is_none() {
+        eprintln!("skipped: the adapter's identity is incomplete, nothing is kept on disk");
+        return;
+    }
+    const N: u32 = 16;
+    let scratch = Scratch::new("store-compute");
+    let first = engine(&gpu.device, LinkMode::Whole, &scratch.0, false);
+    // Made on eight threads at once, each description twice.
+    let made: Vec<Pipeline> = std::thread::scope(|t| {
+        let first = &first;
+        let workers: Vec<_> = (0..8u32)
+            .map(|w| {
+                t.spawn(move || {
+                    (0..N)
+                        .filter(|i| i % 4 == w % 4)
+                        .map(|i| {
+                            first
+                                .compute(&ComputeDesc {
+                                    shader: compute_shader(i),
+                                })
+                                .unwrap()
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|w| w.join().unwrap())
+            .collect()
+    });
+    first.flush();
+    let c = first.counts();
+    eprintln!(
+        "first engine: {:?}, shared {}",
+        c.compute, c.shared_computes
+    );
+    assert_eq!(made.len() as u32, 2 * N);
+    assert_eq!(
+        c.compute.n(),
+        u64::from(N),
+        "one VkPipeline per description"
+    );
+    assert_eq!(c.shared_computes, u64::from(N));
+    let handles: std::collections::HashSet<_> = made.iter().map(Pipeline::handle).collect();
+    assert_eq!(handles.len() as u32, N);
+    assert_eq!(c.compute.loaded.n, 0);
+    let compiled = c.compute.compiled.n;
+    drop(made);
+    drop(first);
+
+    // The next engine on the scope takes what was compiled from the store.
+    let second = engine(&gpu.device, LinkMode::Whole, &scratch.0, false);
+    let again: Vec<Pipeline> = (0..N)
+        .map(|i| {
+            second
+                .compute(&ComputeDesc {
+                    shader: compute_shader(i),
+                })
+                .unwrap()
+        })
+        .collect();
+    let c = second.counts();
+    eprintln!("second engine: {:?}", c.compute);
+    assert_eq!(c.compute.compiled.n, 0, "the second engine compiled");
+    assert_eq!(c.compute.loaded.n, compiled, "everything kept is loaded");
+    drop(again);
     gpu.device.wait_idle().unwrap();
     gpu.assert_valid();
 }

@@ -7,42 +7,64 @@
 //! bracket, and `larp-gpu` does not use D3D12's render passes. So a list
 //! opens one lazily, at a draw, on the render targets `OMSetRenderTargets`
 //! set (as the pipeline draws to them, below), and leaves it open for the
-//! draws after it. It is ended:
-//! * by every command that is not a draw, before it records: all of them
-//!   reach the command buffer through [`List::record`] or
-//!   [`List::with_textures`], which end it first (copies, barriers,
-//!   clears, resolves, query resets and resolves, buffer writes, markers,
-//!   compute dispatches, `OMSetRenderTargets`, `ClearState`), and `Close`;
-//!   only the binding state's setters, which record nothing, and draws pass
-//!   through [`List::with_scope`], which leaves it;
-//! * by a draw whose pipeline draws to other attachments than the scope
-//!   has (another set of colour slots, depth or stencil, sample count), or
-//!   writes depth or stencil where the scope has them read-only.
+//! draws after it, until a command Vulkan does not allow inside one
+//! ([`End`] names each cause, [`ScopeCounts`] counts them):
+//! * copies, buffer writes and fills, resolves, dispatches, ray tracing
+//!   work, queries (Vulkan resets a query before each use, outside
+//!   rendering, and a query begun outside ends outside:
+//!   VUID-vkCmdEndQuery-None-07007), foreign commands, `ClearState`,
+//!   `Close`: these reach the command buffer through
+//!   [`List::record_open`], which ends the scope first;
+//! * barriers Vulkan needs: a pipeline barrier inside dynamic rendering
+//!   takes only attachment accesses in framebuffer-space stages, with
+//!   `dynamicRenderingLocalRead` (VUID-vkCmdPipelineBarrier2-None-09553,
+//!   -09554, -09586), and moves no layout (-oldLayout-01181);
+//! * a draw whose pipeline draws to other attachments than the scope has
+//!   (another set of colour slots, depth or stencil, sample count), or
+//!   writes depth or stencil where the scope has them read-only, or
+//!   render targets set since with other views than the scope's.
 //!
-//! A scope loads what is there and stores what it drew (`LOAD`, `STORE`),
-//! so one opened again on the same targets keeps every pixel: interrupting
-//! draws costs no data, only time. Each interruption costs an end and a
-//! begin of rendering (on this desktop hardware a flush of the colour and
-//! depth caches the driver may decide to do) and, at the next scope on
-//! the same targets, a barrier from all work to all work on each
-//! attachment, which Vulkan needs between two scopes writing one
-//! attachment (the second's load reads what the first stored); the
-//! layout tracker records it ([`crate::d3d12::layout::Tracker::wrote`]).
-//! A title that interleaves draws with copies or dispatches pays that per
-//! interruption, as it would for its own barriers on D3D12.
+//! What records nothing in Vulkan, or may be recorded inside a scope,
+//! leaves it open (counted in [`ScopeCounts::kept`]): the binding state's
+//! setters; `OMSetRenderTargets`, compared with the scope's views at the
+//! next draw; markers and events (labels have no render-pass rule); a
+//! barrier Vulkan needs none of (reads to reads keeping every layout, the
+//! begin half of a split barrier: `List::needless_transitions`); a clear
+//! of a view the scope draws to (`vkCmdClearAttachments`, in
+//! rasterization order with the draws). Suspending and resuming a scope
+//! would not help: no action or synchronization command may come between
+//! a suspended scope and its resumption (VUID-vkCmdCopyBuffer2-suspended
+//! and every such command's `-suspended` rule), and those are exactly
+//! what ends one here.
 //!
-//! **Attachments.** Vulkan wants the scope's attachments to be exactly the
-//! pipeline's (its colour count; a view in each slot where it has a
-//! format, of that format, and none where it has none; depth and stencil
-//! likewise: VUID-vkCmdDraw-colorAttachmentCount-06179, -06180, -06181,
-//! -06182, -dynamicRenderingUnusedAttachments-08910..08917, the device not
-//! having that feature), and the sample counts the pipeline's
-//! (VUID-vkCmdDraw-multisampledRenderToSingleSampled-07285). A target
-//! bound where the pipeline has no format is left out (D3D12 writes
-//! nothing there either). A pipeline that draws to a slot where no target
-//! is bound, or one of another format or sample count, which D3D12's debug
-//! layer rejects, is not drawn: the draw is dropped, said at error level
-//! and answered by `Close`, as every refused call on a list is. The
+//! A scope loads what is there and stores what it drew (`LOAD`, `STORE`;
+//! a read-only depth or stencil attachment `NONE`, no write), so one
+//! opened again on the same targets keeps every pixel: interrupting draws
+//! costs no data, only time. Each interruption costs an end and a begin of
+//! rendering and, at the next scope on the same targets, a barrier on each
+//! attachment the first wrote: Vulkan orders nothing between two render
+//! pass instances by itself, and the second's load reads what the first
+//! stored. Where the store is the only write pending on the attachment,
+//! that barrier is narrowed to the attachment's stages and accesses
+//! ([`record_entry`]); else it is from all work to all work, as every move
+//! the layout tracker records ([`crate::d3d12::layout::Tracker::wrote`]).
+//!
+//! **Attachments.** Without `VK_EXT_dynamic_rendering_unused_attachments`
+//! Vulkan wants the scope's attachments to be exactly the pipeline's (its
+//! colour count; a view in each slot where it has a format, of that
+//! format, and none where it has none; depth and stencil likewise:
+//! VUID-vkCmdDraw-colorAttachmentCount-06179,
+//! -dynamicRenderingUnusedAttachments-08910..08917), and with it a slot
+//! may hold no view where the pipeline has a format; either way the
+//! sample counts are the pipeline's
+//! (VUID-vkCmdDraw-multisampledRenderToSingleSampled-07285). D3D12 draws
+//! with a pipeline that declares fewer targets than are bound, or none
+//! where one is bound, and drops writes to a declared slot with nothing
+//! bound; that is what is drawn here ([`key_of`] for each case). What
+//! Vulkan cannot draw, and what D3D12 leaves undefined (a target of
+//! another format or sample count than the pipeline's), is skipped, said
+//! once per pipeline state at warning level; it is no error of the list
+//! (`Close` succeeds, as on D3D12 without its debug layer). The
 //! layouts come from the tracker ([`crate::d3d12::layout`]): a target in
 //! an attachment layout (D3D12's `RENDER_TARGET`, `DEPTH_WRITE`,
 //! `DEPTH_READ`) is drawn in it; one in another is moved for the scope
@@ -67,18 +89,18 @@ use ash::vk;
 use windows::Win32::Foundation::E_INVALIDARG;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R32_UINT};
-use windows_core::ComObject;
+use windows_core::Interface;
 
 use crate::convert::state::{self as cs, TopologyClass};
-use crate::d3d12::bind::{Binder, Draw};
+use crate::d3d12::bind::{Binder, Draw, Held};
 use crate::d3d12::core::Core;
 use crate::d3d12::layout::{self, Move, Use};
 use crate::d3d12::list::{List, Pool};
-use crate::d3d12::pso::PipelineState;
 use crate::d3d12::root::Kind;
 use crate::d3d12::texture::Image;
 use crate::d3d12::texwork::{Targets, Textures};
 use crate::d3d12::view::Target;
+use crate::pipeline::dynamic::{self, States};
 use crate::pipeline::{DrawValues, Geometry, GraphicsDesc, PrimitiveClass, VertexBuffer};
 
 /// Most colour targets D3D12 binds.
@@ -101,6 +123,14 @@ pub struct Functions {
     pub viewports: u32,
     /// `nullDescriptor`: null vertex buffers are bound as null.
     pub null_descriptor: bool,
+    /// `dynamicRenderingUnusedAttachments`: a scope's attachments need not
+    /// be exactly the pipeline's ([`key_of`]).
+    pub unused_attachments: bool,
+    /// `VK_KHR_maintenance5`: index buffers bound with their view's size.
+    pub maintenance5: Option<ash::khr::maintenance5::Device>,
+    /// `depthBiasClamp`: without it a bias is set unclamped
+    /// (VUID-vkCmdSetDepthBias-depthBiasClamp-00790).
+    pub depth_bias_clamp: bool,
     /// The pass `ExecuteIndirect` gates indirect dispatches with
     /// ([`crate::d3d12::indirect`]), made the first time one is counted.
     pub(crate) gate:
@@ -131,6 +161,11 @@ impl Functions {
                 1
             },
             null_descriptor: caps.null_descriptor,
+            unused_attachments: caps.dynamic_rendering_unused_attachments,
+            depth_bias_clamp: caps.depth_bias_clamp,
+            maintenance5: caps
+                .maintenance5
+                .then(|| ash::khr::maintenance5::Device::new(vk.instance().raw(), vk.raw())),
             gate: std::sync::OnceLock::new(),
             core: core.clone(),
         }
@@ -173,39 +208,350 @@ impl Key {
     }
 }
 
-/// A rendering scope open on a list (the list keeps it, [`List::with_scope`]).
+/// A rendering scope open on a list (in its [`Scopes`]).
 pub struct Scope {
     key: Key,
-    /// The pipeline state the key was taken for: a draw with the same one
-    /// needs no check.
-    pso: usize,
-    /// Each attachment's image, its subresources, and the moves back to
-    /// the layouts the tracker has them in after the scope.
-    attached: Vec<(Arc<Image>, Vec<u32>, Vec<Move>)>,
+    /// The pipeline state the key was taken for (its index in the
+    /// recording's [`Held`]): a draw with the same one needs no check.
+    pso: u32,
+    /// Each attachment's image, its subresources, the moves back to the
+    /// layouts the tracker has them in after the scope, and whether the
+    /// scope writes it (a read-only depth or stencil attachment is not
+    /// stored: `VK_ATTACHMENT_STORE_OP_NONE`).
+    attached: Vec<(Arc<Image>, Vec<u32>, Vec<Move>, bool)>,
+    /// The views attached, by colour slot (null where none), and the depth
+    /// view with its read-only flags: render targets set again with the
+    /// same views keep the scope.
+    colors: [vk::ImageView; COLORS],
+    depth: (vk::ImageView, bool, bool),
+    /// `OMSetRenderTargets` was called since the scope began: the next
+    /// draw compares the targets with the views attached.
+    targets_set: bool,
+    /// The render area (from the origin) and the layers rendered.
+    area: vk::Extent2D,
+    layers: u32,
 }
 
-/// Ends `scope` where one is open: the end of rendering, the moves back,
-/// and the writes noted for the commands after it.
+impl Scope {
+    /// Whether `rects` lie in the scope's render area and layers, as a
+    /// clear inside it needs (VUID-vkCmdClearAttachments-pRects-00016,
+    /// -06937).
+    fn holds(&self, rects: &[vk::ClearRect]) -> bool {
+        rects.iter().all(|r| {
+            r.rect.offset.x >= 0
+                && r.rect.offset.y >= 0
+                && r.rect.offset.x as u64 + u64::from(r.rect.extent.width)
+                    <= u64::from(self.area.width)
+                && r.rect.offset.y as u64 + u64::from(r.rect.extent.height)
+                    <= u64::from(self.area.height)
+                && u64::from(r.base_array_layer) + u64::from(r.layer_count)
+                    <= u64::from(self.layers)
+        })
+    }
+
+    /// The colour attachment index of `view` in the scope, where it is
+    /// attached and `rects` lie in the scope: a clear of it may be
+    /// recorded inside.
+    pub(crate) fn color_slot(&self, view: vk::ImageView, rects: &[vk::ClearRect]) -> Option<u32> {
+        let i = (0..self.key.count as usize)
+            .find(|&i| self.key.colors & (1 << i) != 0 && self.colors[i] == view)?;
+        self.holds(rects).then_some(i as u32)
+    }
+
+    /// Whether a clear of `aspects` of the depth view `view` (with its
+    /// read-only flags) may be recorded inside the scope: attached as
+    /// such, writable, every aspect cleared attached, `rects` inside.
+    pub(crate) fn clears_depth(
+        &self,
+        view: (vk::ImageView, bool, bool),
+        aspects: vk::ImageAspectFlags,
+        rects: &[vk::ClearRect],
+    ) -> bool {
+        let key = &self.key;
+        (key.depth || key.stencil)
+            && key.writes
+            && self.depth == view
+            && (!aspects.contains(vk::ImageAspectFlags::DEPTH) || key.depth)
+            && (!aspects.contains(vk::ImageAspectFlags::STENCIL) || key.stencil)
+            && self.holds(rects)
+    }
+
+    /// Whether `targets` have the views the scope has attached, in the
+    /// slots it uses.
+    fn shows(&self, targets: &Targets) -> bool {
+        let key = &self.key;
+        let colors = (0..key.count as usize).all(|i| {
+            key.colors & (1 << i) == 0
+                || targets
+                    .colors
+                    .get(i)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|t| t.view == self.colors[i])
+        });
+        let depth = !(key.depth || key.stencil)
+            || targets
+                .depth
+                .as_ref()
+                .is_some_and(|t| (t.view, t.read_only_depth, t.read_only_stencil) == self.depth);
+        colors && depth
+    }
+}
+
+/// Why a rendering scope ended; for [`ScopeCounts::kept`], what was
+/// recorded inside one that ended it before.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum End {
+    /// A copy, a buffer write or fill.
+    Copy,
+    /// A barrier Vulkan needs (a layout to move, or work to order).
+    Barrier,
+    /// A clear of a view not drawn to in the scope.
+    Clear,
+    Resolve,
+    /// A query begun, ended or resolved (Vulkan resets a query before its
+    /// use, outside rendering; a query begun outside ends outside:
+    /// VUID-vkCmdEndQuery-None-07007).
+    Query,
+    Dispatch,
+    /// Render targets set that differ from the scope's.
+    Targets,
+    /// A draw whose pipeline draws to other attachments than the scope's.
+    Pipeline,
+    RayTracing,
+    /// Commands of someone else (a vendor library, a pass of the host).
+    Foreign,
+    /// `ClearState`.
+    State,
+    Close,
+    /// A debug marker or event: never ends a scope (labels may be
+    /// recorded inside one), counted as kept.
+    Marker,
+}
+
+impl End {
+    pub const ALL: [End; 13] = [
+        End::Copy,
+        End::Barrier,
+        End::Clear,
+        End::Resolve,
+        End::Query,
+        End::Dispatch,
+        End::Targets,
+        End::Pipeline,
+        End::RayTracing,
+        End::Foreign,
+        End::State,
+        End::Close,
+        End::Marker,
+    ];
+}
+
+/// What a list did with rendering scopes ([`crate::d3d12::draw`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ScopeCounts {
+    pub begun: u64,
+    /// Scopes ended, by [`End`] (its index in [`End::ALL`]).
+    pub ended: [u64; End::ALL.len()],
+    /// Calls recorded inside an open scope that would end it if Vulkan
+    /// needed them outside: markers, the render targets set again,
+    /// barriers Vulkan needs none of, clears of an attachment.
+    pub kept: [u64; End::ALL.len()],
+}
+
+impl ScopeCounts {
+    pub fn ended_by(&self, why: End) -> u64 {
+        self.ended[why as usize]
+    }
+
+    pub fn kept_by(&self, why: End) -> u64 {
+        self.kept[why as usize]
+    }
+
+    /// Every scope ended.
+    pub fn ended(&self) -> u64 {
+        self.ended.iter().sum()
+    }
+
+    /// `other` added to these.
+    pub fn add(&mut self, other: &ScopeCounts) {
+        self.begun += other.begun;
+        for i in 0..End::ALL.len() {
+            self.ended[i] += other.ended[i];
+            self.kept[i] += other.kept[i];
+        }
+    }
+
+    /// The counts by cause, those not zero, for a log.
+    pub fn named(counts: &[u64; End::ALL.len()]) -> Vec<(End, u64)> {
+        End::ALL
+            .iter()
+            .zip(counts)
+            .filter(|(_, n)| **n > 0)
+            .map(|(e, n)| (*e, *n))
+            .collect()
+    }
+}
+
+/// A list's rendering scope, the one open if any, and its counts.
+#[derive(Default)]
+pub struct Scopes {
+    pub(crate) open: Option<Scope>,
+    pub counts: ScopeCounts,
+}
+
+impl Scopes {
+    pub fn is_open(&self) -> bool {
+        self.open.is_some()
+    }
+
+    /// `OMSetRenderTargets`: the next draw compares the targets with the
+    /// scope's views ([`Scope::shows`]) and ends it only where they differ
+    /// (setting targets records nothing in Vulkan).
+    pub fn targets_set(&mut self) {
+        if let Some(s) = self.open.as_mut() {
+            s.pso = u32::MAX;
+            s.targets_set = true;
+        }
+    }
+
+    /// A call that would end the scope was recorded inside it.
+    pub fn kept(&mut self, why: End) {
+        if self.open.is_some() {
+            self.counts.kept[why as usize] += 1;
+        }
+    }
+}
+
+/// The scope counts of the recording `list` last closed; `None` for a
+/// list not of this crate.
+pub fn list_scope_counts(list: &ID3D12GraphicsCommandList) -> Option<ScopeCounts> {
+    let list = list.cast_object_ref::<List>().ok()?;
+    Some(list.closed_scope_counts())
+}
+
+/// The scope counts of every list of `device` closed so far; `None` for a
+/// device not of this crate.
+pub fn scope_counts(device: &ID3D12Device) -> Option<ScopeCounts> {
+    let device = device
+        .cast_object_ref::<crate::d3d12::device::Device>()
+        .ok()?;
+    Some(*device.core.scopes.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// Ends the scope open in `scopes`, if any, for `why`: the end of
+/// rendering, the moves back, and the writes noted for the commands after
+/// it.
 pub fn end_scope(
     device: &ash::Device,
     command: vk::CommandBuffer,
     textures: &mut Textures,
-    scope: &mut Option<Scope>,
+    scopes: &mut Scopes,
+    why: End,
 ) {
-    let Some(s) = scope.take() else {
+    let Some(s) = scopes.open.take() else {
         return;
     };
+    scopes.counts.ended[why as usize] += 1;
     // SAFETY: recording, inside the scope this list began.
     unsafe { device.cmd_end_rendering(command) };
-    for (image, units, after) in &s.attached {
+    for (image, units, after, writes) in &s.attached {
         layout::record_moves(device, command, image, after);
-        textures.tracker.wrote(image, units, after);
+        if *writes {
+            textures.tracker.drew(image, units, after);
+        }
     }
 }
 
-/// What a pipeline of `desc` draws to among `targets`: its key, or why
-/// it cannot draw to them.
-fn key_of(targets: &Targets, desc: &GraphicsDesc) -> Result<Key> {
+/// Records the moves a scope needs on an attachment before it begins
+/// ([`layout::Tracker::ensure`]'s): a move of layout from all work to all
+/// work, and a move that keeps the layout (a write of the list pending on
+/// the attachment) the same way, unless every such write is the store of
+/// an earlier scope (`drawn`). That is a scope reopened on its targets
+/// after something ended it, and the barrier between the two need only
+/// cover the attachment's own stages and accesses: the earlier scope's
+/// store op writes in `COLOR_ATTACHMENT_OUTPUT` (depth and stencil in the
+/// late fragment tests) and the later one's load op reads in the same
+/// stage (the early fragment tests) with an attachment read (*Render Pass
+/// Load Operations*, *Render Pass Store Operations*). Vulkan orders
+/// nothing between two render pass instances by itself, so the barrier is
+/// needed; all other work is left to run on.
+fn record_entry(
+    device: &ash::Device,
+    command: vk::CommandBuffer,
+    image: &Image,
+    moves: &[Move],
+    drawn: bool,
+    depth: bool,
+) {
+    if !drawn || moves.iter().all(|m| m.old != m.new) {
+        return layout::record_moves(device, command, image, moves);
+    }
+    let (order, relayout): (Vec<Move>, Vec<Move>) = moves.iter().partition(|m| m.old == m.new);
+    layout::record_moves(device, command, image, &relayout);
+    use vk::{AccessFlags2 as A, PipelineStageFlags2 as S};
+    let (stages, write, read) = if depth {
+        (
+            S::EARLY_FRAGMENT_TESTS | S::LATE_FRAGMENT_TESTS,
+            A::DEPTH_STENCIL_ATTACHMENT_WRITE,
+            A::DEPTH_STENCIL_ATTACHMENT_READ,
+        )
+    } else {
+        (
+            S::COLOR_ATTACHMENT_OUTPUT,
+            A::COLOR_ATTACHMENT_WRITE,
+            A::COLOR_ATTACHMENT_READ,
+        )
+    };
+    let b = layout::barriers(
+        image,
+        &order,
+        layout::Scope {
+            stages,
+            access: write,
+        },
+        layout::Scope {
+            stages,
+            access: read | write,
+        },
+    );
+    // SAFETY: recording outside a rendering scope; the image is live (the
+    // title's promise until the list has run).
+    unsafe {
+        device.cmd_pipeline_barrier2(
+            command,
+            &vk::DependencyInfo::default().image_memory_barriers(&b),
+        )
+    };
+}
+
+/// What a draw with a pipeline does with the targets bound.
+enum Fit {
+    /// Drawn in a scope of this key.
+    Draw(Key),
+    /// Not drawn, for this reason (said once per pipeline, not an error
+    /// of the list: D3D12 draws or leaves the result undefined).
+    Skip(String),
+}
+
+/// What a pipeline of `desc` draws to among `targets` ([`Fit`]); `unused`:
+/// the device has `dynamicRenderingUnusedAttachments`.
+///
+/// A slot the pipeline has no format for is left out of the scope, a
+/// target bound there or not: D3D12 writes nothing to it, and Vulkan wants
+/// no view where the pipeline has none
+/// (VUID-vkCmdDraw-dynamicRenderingUnusedAttachments-08912). A slot the
+/// pipeline has a format for with no target bound is attached as no view
+/// where `unused` allows it (-08911: D3D12 drops those writes); a target of
+/// another format there (which D3D12 leaves undefined) is left out the
+/// same way, the other targets drawn. Without `unused` either is a draw
+/// Vulkan cannot make: skipped. Another sample count than the pipeline's
+/// (VUID-vkCmdDraw-multisampledRenderToSingleSampled-07285, not relaxed by
+/// `unused`) and a depth-stencil target of another format than the
+/// pipeline's (-08915, -08918: only `UNDEFINED` may differ) are skipped
+/// too; a depth-stencil format with no target bound is drawn without
+/// depth where `unused` allows it (the depth test passes with no depth
+/// attachment), else skipped.
+fn key_of(targets: &Targets, desc: &GraphicsDesc, unused: bool) -> Result<Fit> {
     let samples = desc.multisample.samples;
     let wanted = &desc.targets.colors;
     ensure!(wanted.len() <= COLORS, "{} colour targets", wanted.len());
@@ -214,26 +560,35 @@ fn key_of(targets: &Targets, desc: &GraphicsDesc) -> Result<Key> {
         if format == vk::Format::UNDEFINED {
             continue;
         }
-        let t = targets
-            .colors
-            .get(i)
-            .and_then(Option::as_ref)
-            .with_context(|| {
-                format!(
+        match targets.colors.get(i).and_then(Option::as_ref) {
+            None if unused => continue,
+            None => {
+                return Ok(Fit::Skip(format!(
                     "the pipeline draws to render target {i} as format {}, and none is set there",
                     format.as_raw()
-                )
-            })?;
-        ensure!(
-            t.format == format && t.samples == samples,
-            "the pipeline draws to render target {i} as format {} with {} samples, and the target \
-             there is of format {} with {}",
-            format.as_raw(),
-            samples.as_raw(),
-            t.format.as_raw(),
-            t.samples.as_raw()
-        );
-        colors |= 1 << i;
+                )));
+            }
+            Some(t) if t.samples != samples => {
+                return Ok(Fit::Skip(format!(
+                    "the pipeline draws to render target {i} with {} samples, and the target \
+                     there has {}",
+                    samples.as_raw(),
+                    t.samples.as_raw()
+                )));
+            }
+            Some(t) if t.format != format => {
+                if unused {
+                    continue;
+                }
+                return Ok(Fit::Skip(format!(
+                    "the pipeline draws to render target {i} as format {}, and the target there \
+                     is of format {}",
+                    format.as_raw(),
+                    t.format.as_raw()
+                )));
+            }
+            Some(_) => colors |= 1 << i,
+        }
     }
     let ds = &desc.targets;
     let (mut depth, mut stencil) = (false, false);
@@ -243,25 +598,31 @@ fn key_of(targets: &Targets, desc: &GraphicsDesc) -> Result<Key> {
         } else {
             ds.stencil
         };
-        let t = targets.depth.as_ref().with_context(|| {
-            format!(
-                "the pipeline draws to a depth-stencil target as format {}, and none is set",
-                format.as_raw()
-            )
-        })?;
-        ensure!(
-            t.format == format && t.samples == samples,
-            "the pipeline draws to a depth-stencil target as format {} with {} samples, and the \
-             target set is of format {} with {}",
-            format.as_raw(),
-            samples.as_raw(),
-            t.format.as_raw(),
-            t.samples.as_raw()
-        );
-        depth =
-            ds.depth != vk::Format::UNDEFINED && t.aspects.contains(vk::ImageAspectFlags::DEPTH);
-        stencil = ds.stencil != vk::Format::UNDEFINED
-            && t.aspects.contains(vk::ImageAspectFlags::STENCIL);
+        match targets.depth.as_ref() {
+            None if unused => {}
+            None => {
+                return Ok(Fit::Skip(format!(
+                    "the pipeline draws to a depth-stencil target as format {}, and none is set",
+                    format.as_raw()
+                )));
+            }
+            Some(t) if t.format != format || t.samples != samples => {
+                return Ok(Fit::Skip(format!(
+                    "the pipeline draws to a depth-stencil target as format {} with {} samples, \
+                     and the target set is of format {} with {}",
+                    format.as_raw(),
+                    samples.as_raw(),
+                    t.format.as_raw(),
+                    t.samples.as_raw()
+                )));
+            }
+            Some(t) => {
+                depth = ds.depth != vk::Format::UNDEFINED
+                    && t.aspects.contains(vk::ImageAspectFlags::DEPTH);
+                stencil = ds.stencil != vk::Format::UNDEFINED
+                    && t.aspects.contains(vk::ImageAspectFlags::STENCIL);
+            }
+        }
     }
     let d = &desc.depth_stencil;
     let stencil_writes = d.stencil_test
@@ -271,14 +632,14 @@ fn key_of(targets: &Targets, desc: &GraphicsDesc) -> Result<Key> {
                     .iter()
                     .any(|&op| op != vk::StencilOp::KEEP)
         });
-    Ok(Key {
+    Ok(Fit::Draw(Key {
         count: wanted.len() as u8,
         colors,
         depth,
         stencil,
         samples,
         writes: (depth && d.depth_write) || (stencil && stencil_writes),
-    })
+    }))
 }
 
 /// Begins a scope of `key` on `targets`: the moves into attachment
@@ -290,7 +651,7 @@ fn begin_scope(
     command: vk::CommandBuffer,
     textures: &mut Textures,
     key: Key,
-    pso: usize,
+    pso: u32,
     draw: &Draw,
     max_framebuffer: (u32, u32),
 ) -> Option<Scope> {
@@ -307,24 +668,29 @@ fn begin_scope(
         layers = layers.min(t.layers);
     };
     let mut colors = [vk::RenderingAttachmentInfo::default(); COLORS];
+    let mut color_views = [vk::ImageView::null(); COLORS];
+    let mut depth_view = (vk::ImageView::null(), false, false);
     for (i, info) in colors.iter_mut().enumerate().take(key.count as usize) {
         if key.colors & (1 << i) == 0 {
             continue;
         }
         let t = targets.colors[i].as_ref().expect("checked by the key");
+        color_views[i] = t.view;
         fit(t);
         let units = t.units(vk::ImageAspectFlags::COLOR);
+        let drawn = textures.tracker.only_drawn(&t.image, &units);
         let (l, before, after) = textures
             .tracker
             .ensure(&t.image, &units, Use::ColorAttachment);
-        layout::record_moves(device, command, &t.image, &before);
-        *info = attachment(t.view, l);
-        attached.push((t.image.clone(), units, after));
+        record_entry(device, command, &t.image, &before, drawn, false);
+        *info = attachment(t.view, l, true);
+        attached.push((t.image.clone(), units, after, true));
     }
     let mut depth = vk::RenderingAttachmentInfo::default();
     let mut stencil = vk::RenderingAttachmentInfo::default();
     if key.depth || key.stencil {
         let t = targets.depth.as_ref().expect("checked by the key");
+        depth_view = (t.view, t.read_only_depth, t.read_only_stencil);
         fit(t);
         for (on, aspect, info) in [
             (key.depth, vk::ImageAspectFlags::DEPTH, &mut depth),
@@ -334,13 +700,14 @@ fn begin_scope(
                 continue;
             }
             let units = t.units(aspect);
+            let drawn = textures.tracker.only_drawn(&t.image, &units);
             let (l, before, after) =
                 textures
                     .tracker
                     .ensure(&t.image, &units, Use::DepthStencil { write: key.writes });
-            layout::record_moves(device, command, &t.image, &before);
-            *info = attachment(t.view, l);
-            attached.push((t.image.clone(), units, after));
+            record_entry(device, command, &t.image, &before, drawn, true);
+            *info = attachment(t.view, l, key.writes);
+            attached.push((t.image.clone(), units, after, key.writes));
         }
     }
     if attached.is_empty() {
@@ -359,7 +726,7 @@ fn begin_scope(
     }
     if extent.width == 0 || extent.height == 0 {
         // Nothing is drawn; the moves made are undone at once.
-        for (image, units, after) in &attached {
+        for (image, units, after, _) in &attached {
             layout::record_moves(device, command, image, after);
             textures.tracker.wrote(image, units, after);
         }
@@ -382,16 +749,39 @@ fn begin_scope(
     // image (the title's promise until the list has run), in the layout
     // named; the area lies inside every attachment.
     unsafe { device.cmd_begin_rendering(command, &info) };
-    Some(Scope { key, pso, attached })
+    Some(Scope {
+        key,
+        pso,
+        attached,
+        colors: color_views,
+        depth: depth_view,
+        targets_set: false,
+        area: extent,
+        layers,
+    })
 }
 
 /// An attachment that keeps what is there and what is drawn.
-fn attachment(view: vk::ImageView, l: vk::ImageLayout) -> vk::RenderingAttachmentInfo<'static> {
+///
+/// An attachment the scope does not write (a read-only depth or stencil)
+/// is not stored: `VK_ATTACHMENT_STORE_OP_NONE` leaves it unaccessed "as
+/// long as no values are written to the attachment during the render
+/// pass" (Vulkan 1.3), where `STORE` would count as a write to order
+/// against.
+fn attachment(
+    view: vk::ImageView,
+    l: vk::ImageLayout,
+    writes: bool,
+) -> vk::RenderingAttachmentInfo<'static> {
     vk::RenderingAttachmentInfo::default()
         .image_view(view)
         .image_layout(l)
         .load_op(vk::AttachmentLoadOp::LOAD)
-        .store_op(vk::AttachmentStoreOp::STORE)
+        .store_op(if writes {
+            vk::AttachmentStoreOp::STORE
+        } else {
+            vk::AttachmentStoreOp::NONE
+        })
 }
 
 // ---------------------------------------------------------------------
@@ -401,7 +791,9 @@ fn attachment(view: vk::ImageView, l: vk::ImageLayout) -> vk::RenderingAttachmen
 /// (the [`Binder`]'s `gfx`), and what the draws keep to set it fast.
 #[derive(Default)]
 pub struct Bound {
-    pso: Option<ComObject<PipelineState>>,
+    /// The pipeline state bound, by its index in the recording's
+    /// [`Held`].
+    pso: Option<u32>,
     handle: vk::Pipeline,
     /// How the bound pipeline takes vertex strides: `VERTEX_INPUT_EXT`,
     /// `VERTEX_INPUT_BINDING_STRIDE`, or neither (no vertex input).
@@ -413,9 +805,15 @@ pub struct Bound {
     bounds: [f32; 2],
     topology: vk::PrimitiveTopology,
     restart: bool,
+    /// The depth bias the list set (`RSSetDepthBias`) as the command
+    /// buffer has it; `None`: the bound pipeline's own.
+    bias: Option<[f32; 3]>,
     /// The views the pipeline's input slots were bound from, by slot.
     vertex_views: Vec<D3D12_VERTEX_BUFFER_VIEW>,
     index_view: Option<D3D12_INDEX_BUFFER_VIEW>,
+    /// The indices the bound index buffer's view holds (within its
+    /// buffer): an indexed draw is bounded to them.
+    index_limit: u32,
     // What a draw fills before it compares with the above.
     new_viewports: Vec<vk::Viewport>,
     new_scissors: Vec<vk::Rect2D>,
@@ -449,52 +847,109 @@ fn input_of(desc: &GraphicsDesc) -> Option<&crate::pipeline::VertexInput> {
 }
 
 /// The dynamic states whose values (from the pipelines' descriptions)
-/// differ between pipelines of `old` and `new` that declare the same
-/// states, by the part of the description each comes from
-/// ([`crate::pipeline::dynamic`]).
-fn changed_states(old: &GraphicsDesc, new: &GraphicsDesc) -> Vec<vk::DynamicState> {
+/// differ between pipelines of `old` and `new`, as bits: each state
+/// against the very fields [`crate::pipeline::dynamic::record`] sets it
+/// from, so a change of pipeline sets no state it need not (some cost a
+/// driver far more than a draw: the three blend states together about
+/// 400 ns on the desktop AMD driver this was measured on).
+fn changed_states(old: &GraphicsDesc, new: &GraphicsDesc) -> States {
     use vk::DynamicState as S;
-    let mut only = Vec::new();
-    if old.raster != new.raster {
-        only.extend([
-            S::LINE_WIDTH,
-            S::DEPTH_BIAS,
-            S::DEPTH_BIAS_ENABLE,
-            S::CULL_MODE,
-            S::FRONT_FACE,
-            S::DEPTH_CLAMP_ENABLE_EXT,
-            S::CONSERVATIVE_RASTERIZATION_MODE_EXT,
-        ]);
-    }
-    if old.depth_stencil != new.depth_stencil {
-        only.extend([
-            S::DEPTH_TEST_ENABLE,
-            S::DEPTH_WRITE_ENABLE,
-            S::DEPTH_COMPARE_OP,
-            S::DEPTH_BOUNDS_TEST_ENABLE,
-            S::STENCIL_TEST_ENABLE,
-            S::STENCIL_OP,
-            S::STENCIL_COMPARE_MASK,
-            S::STENCIL_WRITE_MASK,
-        ]);
-    }
-    if old.multisample != new.multisample
-        || old.blend.alpha_to_coverage != new.blend.alpha_to_coverage
-    {
-        only.extend([
-            S::RASTERIZATION_SAMPLES_EXT,
-            S::SAMPLE_MASK_EXT,
-            S::ALPHA_TO_COVERAGE_ENABLE_EXT,
-        ]);
-    }
-    if old.blend != new.blend || old.targets.colors.len() != new.targets.colors.len() {
-        only.extend([
-            S::COLOR_BLEND_ENABLE_EXT,
-            S::COLOR_BLEND_EQUATION_EXT,
-            S::COLOR_WRITE_MASK_EXT,
-        ]);
-    }
-    only
+    let mut out = 0;
+    let mut set = |differs: bool, state: S| {
+        if differs {
+            out |= dynamic::state_bit(state);
+        }
+    };
+    let (r, q) = (&old.raster, &new.raster);
+    set(r.line != q.line, S::LINE_WIDTH);
+    set(r.depth_bias != q.depth_bias, S::DEPTH_BIAS);
+    set(
+        r.depth_bias.enabled() != q.depth_bias.enabled(),
+        S::DEPTH_BIAS_ENABLE,
+    );
+    set(r.cull != q.cull, S::CULL_MODE);
+    set(r.front_face != q.front_face, S::FRONT_FACE);
+    set(r.depth_clip != q.depth_clip, S::DEPTH_CLAMP_ENABLE_EXT);
+    set(
+        r.conservative != q.conservative,
+        S::CONSERVATIVE_RASTERIZATION_MODE_EXT,
+    );
+    let (d, e) = (&old.depth_stencil, &new.depth_stencil);
+    set(d.depth_test != e.depth_test, S::DEPTH_TEST_ENABLE);
+    set(d.depth_write != e.depth_write, S::DEPTH_WRITE_ENABLE);
+    set(d.depth_compare != e.depth_compare, S::DEPTH_COMPARE_OP);
+    set(
+        d.depth_bounds_test != e.depth_bounds_test,
+        S::DEPTH_BOUNDS_TEST_ENABLE,
+    );
+    set(d.stencil_test != e.stencil_test, S::STENCIL_TEST_ENABLE);
+    let ops = |f: &crate::pipeline::StencilFace| (f.fail, f.pass, f.depth_fail, f.compare);
+    set(
+        ops(&d.front) != ops(&e.front) || ops(&d.back) != ops(&e.back),
+        S::STENCIL_OP,
+    );
+    set(
+        (d.front.read_mask, d.back.read_mask) != (e.front.read_mask, e.back.read_mask),
+        S::STENCIL_COMPARE_MASK,
+    );
+    set(
+        (d.front.write_mask, d.back.write_mask) != (e.front.write_mask, e.back.write_mask),
+        S::STENCIL_WRITE_MASK,
+    );
+    let (m, n) = (&old.multisample, &new.multisample);
+    set(m.samples != n.samples, S::RASTERIZATION_SAMPLES_EXT);
+    set(
+        (m.samples, m.sample_mask) != (n.samples, n.sample_mask),
+        S::SAMPLE_MASK_EXT,
+    );
+    set(
+        old.blend.alpha_to_coverage != new.blend.alpha_to_coverage,
+        S::ALPHA_TO_COVERAGE_ENABLE_EXT,
+    );
+    // The blend states are set for each colour slot of the pipeline: all
+    // three again where the count differs.
+    let colors = new.targets.colors.len();
+    let count = old.targets.colors.len() != colors;
+    let any =
+        |f: &dyn Fn(crate::pipeline::AttachmentBlend, crate::pipeline::AttachmentBlend) -> bool| {
+            count || (0..colors).any(|i| f(old.blend.attachment(i), new.blend.attachment(i)))
+        };
+    set(any(&|a, b| a.enable != b.enable), S::COLOR_BLEND_ENABLE_EXT);
+    set(
+        any(&|a, b| {
+            (
+                a.src_color,
+                a.dst_color,
+                a.color_op,
+                a.src_alpha,
+                a.dst_alpha,
+                a.alpha_op,
+            ) != (
+                b.src_color,
+                b.dst_color,
+                b.color_op,
+                b.src_alpha,
+                b.dst_alpha,
+                b.alpha_op,
+            )
+        }),
+        S::COLOR_BLEND_EQUATION_EXT,
+    );
+    set(
+        any(&|a, b| a.write_mask != b.write_mask),
+        S::COLOR_WRITE_MASK_EXT,
+    );
+    out
+}
+
+/// How a pipeline of the dynamic states `mask` takes vertex strides.
+fn strides_of(mask: States) -> Option<vk::DynamicState> {
+    [
+        vk::DynamicState::VERTEX_INPUT_EXT,
+        vk::DynamicState::VERTEX_INPUT_BINDING_STRIDE,
+    ]
+    .into_iter()
+    .find(|&s| mask & dynamic::state_bit(s) != 0)
 }
 
 /// Most buffers a list keeps found.
@@ -633,18 +1088,19 @@ impl Bound {
         }
     }
 
-    /// The index buffer of `view`: buffer, offset, type.
+    /// The index buffer of `view`: buffer, offset, the bytes of whole
+    /// indices the view holds within the buffer, type.
     fn index_buffer(
         &mut self,
         vk: &crate::Device,
         view: &D3D12_INDEX_BUFFER_VIEW,
-    ) -> Result<(vk::Buffer, u64, vk::IndexType)> {
+    ) -> Result<(vk::Buffer, u64, u64, vk::IndexType)> {
         let ty = match view.Format {
             DXGI_FORMAT_R16_UINT => vk::IndexType::UINT16,
             DXGI_FORMAT_R32_UINT => vk::IndexType::UINT32,
             f => bail!("an index buffer of format {}", f.0),
         };
-        let (buffer, offset, _) = self.find(vk, view.BufferLocation).with_context(|| {
+        let (buffer, offset, rest) = self.find(vk, view.BufferLocation).with_context(|| {
             format!(
                 "the index buffer at {:#x}: no buffer of this device there",
                 view.BufferLocation
@@ -656,7 +1112,9 @@ impl Bound {
             "an index buffer at {:#x}, not aligned to its indices",
             view.BufferLocation
         );
-        Ok((buffer, offset, ty))
+        let unit = if ty == vk::IndexType::UINT16 { 2 } else { 4 };
+        let size = u64::from(view.SizeInBytes).min(rest) / unit * unit;
+        Ok((buffer, offset, size, ty))
     }
 }
 
@@ -668,6 +1126,26 @@ pub(crate) enum Shape {
     Mesh,
 }
 
+impl Shape {
+    /// The shape's bit in [`Binder::ready`].
+    pub(crate) fn bit(self) -> u8 {
+        match self {
+            Shape::Vertices => 1,
+            Shape::Indexed => 2,
+            Shape::Mesh => 4,
+        }
+    }
+
+    /// The shapes a successful readying for `self` readies: an indexed
+    /// draw's state is a draw's of vertices with an index buffer.
+    fn readies(self) -> u8 {
+        match self {
+            Shape::Indexed => Shape::Indexed.bit() | Shape::Vertices.bit(),
+            s => s.bit(),
+        }
+    }
+}
+
 impl Binder {
     /// A pass of the host's own (the binary occlusion pass) bound a compute
     /// pipeline and pushed constants of its own layout: the list's are
@@ -675,6 +1153,22 @@ impl Binder {
     pub(crate) fn disturbed(&mut self) {
         self.compute.forget_bound();
         self.graphics.forget_pushed();
+        self.ready = 0;
+    }
+
+    /// A draw the command buffer is ready for ([`Binder::ready`]): only
+    /// the optimised link, where it replaced the fast one since, is bound
+    /// (the pipelines declare the same dynamic states). No reference
+    /// count, lookup or allocation.
+    fn draw_again(&mut self, held: &Held, device: &ash::Device, command: vk::CommandBuffer) {
+        let Some(i) = self.pipeline else { return };
+        let handle = held.get(i).pipeline().handle();
+        if handle != self.gfx.handle {
+            // SAFETY: recording inside the scope the pipeline was readied
+            // in.
+            unsafe { device.cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, handle) };
+            self.gfx.handle = handle;
+        }
     }
 
     /// Readies the command buffer for a draw of `shape`, in a rendering
@@ -686,14 +1180,16 @@ impl Binder {
         &mut self,
         core: &Core,
         functions: &Functions,
+        held: &Held,
         command: vk::CommandBuffer,
         pool: &Pool,
         textures: &mut Textures,
-        scope: &mut Option<Scope>,
+        scopes: &mut Scopes,
         shape: Shape,
     ) -> Result<bool> {
         let device = core.vk.raw();
-        let pso = self.pipeline.clone().context("no pipeline state set")?;
+        let pso_key = self.pipeline.context("no pipeline state set")?;
+        let pso = held.get(pso_key);
         let want = if shape == Shape::Mesh {
             Kind::Mesh
         } else {
@@ -712,21 +1208,43 @@ impl Binder {
         let desc = pipeline
             .graphics_desc()
             .context("a graphics pipeline state without a description")?;
-        let pso_key = std::ptr::from_ref::<PipelineState>(&pso) as usize;
 
         // The scope: kept where it serves the pipeline.
-        let open = scope.as_ref().map(|s| (s.pso, s.key));
+        let open = scopes.open.as_ref().map(|s| (s.pso, s.key));
         let key = match open {
             Some((p, k)) if p == pso_key => k,
             _ => {
-                let k = key_of(&textures.targets, desc)?;
-                if let Some((_, open)) = open
-                    && !open.serves(&k)
-                {
-                    end_scope(device, command, textures, scope);
-                }
-                if let Some(s) = scope.as_mut() {
-                    s.pso = pso_key;
+                let k = match key_of(&textures.targets, desc, functions.unused_attachments)? {
+                    Fit::Draw(k) => k,
+                    Fit::Skip(why) => {
+                        if !pso.skipped.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                            tracing::warn!(
+                                "d3d12 on vulkan: draws with a pipeline state skipped: {why} \
+                                 (said once per pipeline state)"
+                            );
+                        }
+                        return Ok(false);
+                    }
+                };
+                let verdict = scopes.open.as_ref().map(|s| {
+                    if !s.key.serves(&k) {
+                        Some(End::Pipeline)
+                    } else if !s.shows(&textures.targets) {
+                        Some(End::Targets)
+                    } else {
+                        None
+                    }
+                });
+                match verdict {
+                    Some(Some(why)) => end_scope(device, command, textures, scopes, why),
+                    Some(None) => {
+                        let s = scopes.open.as_mut().expect("open");
+                        if std::mem::take(&mut s.targets_set) {
+                            scopes.counts.kept[End::Targets as usize] += 1;
+                        }
+                        s.pso = pso_key;
+                    }
+                    None => {}
                 }
                 k
             }
@@ -759,9 +1277,9 @@ impl Binder {
         }
 
         // Root arguments, heaps (allowed inside a scope or out).
-        self.flush(core, command, pool, true)?;
+        self.flush(held, core, command, pool, true)?;
 
-        if scope.is_none() {
+        if scopes.open.is_none() {
             match begin_scope(
                 device,
                 command,
@@ -771,31 +1289,67 @@ impl Binder {
                 &self.draw,
                 functions.max_framebuffer,
             ) {
-                Some(s) => *scope = Some(s),
+                Some(s) => {
+                    scopes.open = Some(s);
+                    scopes.counts.begun += 1;
+                }
                 None => return Ok(false),
             }
         }
 
         // The pipeline and its dynamic states.
         let handle = pipeline.handle();
-        let new_pso = self
-            .gfx
-            .pso
-            .as_ref()
-            .is_none_or(|b| std::ptr::from_ref::<PipelineState>(b) as usize != pso_key);
+        let new_pso = self.gfx.pso != Some(pso_key);
         let dirty = std::mem::take(&mut self.draw_dirty);
         if new_pso || dirty {
             let g = &mut self.gfx;
             let d = &self.draw;
             d.viewports_and_scissors_into(&mut g.new_viewports, &mut g.new_scissors);
             g.vertex_buffers(&core.vk, desc, d)?;
-            // A pipeline declaring other dynamic states than the one bound
-            // (or the first): every state set. Else only what differs.
-            let full = new_pso
-                && g.pso
-                    .as_ref()
-                    .is_none_or(|p| p.pipeline().dynamic_states() != pipeline.dynamic_states());
-            if full {
+            // What a change of pipeline sets. The first pipeline bound (or
+            // the first since the binding state was let go): every state.
+            // Another: the states the new one declares and the old did not
+            // (the old one's static state took their place: "when a
+            // pipeline object is bound, any pipeline object state that is
+            // not specified as dynamic is applied to the command buffer
+            // state", *Pipeline Binding*), and those both declare whose
+            // values (from the descriptions) differ. Then, in either case
+            // but the first, what the list changed.
+            let mask = pipeline.dynamic_mask();
+            let (all, added, changed, input_changed) = match g.pso {
+                None => (true, mask, 0, true),
+                Some(old) if new_pso => {
+                    let old = held.get(old).pipeline();
+                    let old_desc = old
+                        .graphics_desc()
+                        .context("the bound pipeline's description")?;
+                    let both = old.dynamic_mask() & mask;
+                    (
+                        false,
+                        mask & !old.dynamic_mask(),
+                        changed_states(old_desc, desc) & both,
+                        input_of(old_desc) != input_of(desc),
+                    )
+                }
+                Some(_) => (false, 0, 0, false),
+            };
+            if new_pso && (all || handle != g.handle) {
+                // SAFETY: recording inside a rendering scope whose
+                // attachments are the pipeline's (the key).
+                unsafe {
+                    device.cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, handle)
+                };
+            }
+            g.pso = Some(pso_key);
+            g.handle = handle;
+            g.strides = strides_of(mask);
+            let vertex_bits = dynamic::state_bit(vk::DynamicState::VERTEX_INPUT_EXT)
+                | dynamic::state_bit(vk::DynamicState::VERTEX_INPUT_BINDING_STRIDE);
+            let mut vertex_done = false;
+            if added != 0 {
+                // The vertex buffers too where their strides are among the
+                // states set.
+                let buffers = all || added & vertex_bits != 0;
                 let values = DrawValues {
                     viewports: &g.new_viewports,
                     scissors: &g.new_scissors,
@@ -804,78 +1358,32 @@ impl Binder {
                     depth_bounds: d.depth_bounds,
                     topology,
                     primitive_restart: restart,
-                    vertex_buffers: &g.buffers,
+                    vertex_buffers: if buffers { &g.buffers } else { &[] },
                 };
-                // SAFETY: recording inside a rendering scope whose
-                // attachments are the pipeline's (the key).
+                // SAFETY: as above, the pipeline bound.
                 unsafe {
-                    device.cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, handle);
-                    core.engine.record_dynamic(command, pipeline, &values);
-                }
-                let states = pipeline.dynamic_states();
-                g.strides = [
-                    vk::DynamicState::VERTEX_INPUT_EXT,
-                    vk::DynamicState::VERTEX_INPUT_BINDING_STRIDE,
-                ]
-                .into_iter()
-                .find(|s| states.contains(s));
-                g.pso = Some(pso.clone());
-                g.handle = handle;
-            } else {
-                let mut vertex_done = false;
-                let mut input_changed = false;
-                if new_pso {
-                    let old = g
-                        .pso
-                        .as_ref()
-                        .and_then(|p| p.pipeline().graphics_desc())
-                        .context("the bound pipeline's description")?;
-                    if handle != g.handle {
-                        // SAFETY: recording inside the scope.
-                        unsafe {
-                            device.cmd_bind_pipeline(
-                                command,
-                                vk::PipelineBindPoint::GRAPHICS,
-                                handle,
-                            )
-                        };
-                    }
-                    let only = changed_states(old, desc);
-                    input_changed = input_of(old) != input_of(desc);
-                    if !only.is_empty() {
-                        // SAFETY: as above.
-                        unsafe {
-                            core.engine.record_dynamic_only(
-                                command,
-                                pipeline,
-                                &only,
-                                &DrawValues::default(),
-                            )
-                        };
-                    }
-                    if input_changed && g.strides == Some(vk::DynamicState::VERTEX_INPUT_EXT) {
-                        let values = DrawValues {
-                            vertex_buffers: &g.buffers,
-                            ..DrawValues::default()
-                        };
-                        // SAFETY: as above; this binds the buffers too.
-                        unsafe {
-                            core.engine.record_dynamic_only(
-                                command,
-                                pipeline,
-                                &[vk::DynamicState::VERTEX_INPUT_EXT],
-                                &values,
-                            )
-                        };
-                        vertex_done = true;
-                    }
-                    g.pso = Some(pso.clone());
-                    g.handle = handle;
-                }
+                    core.engine
+                        .record_dynamic_mask(command, pipeline, added, &values)
+                };
+                vertex_done = buffers;
+            }
+            if changed != 0 {
+                // SAFETY: as above.
+                unsafe {
+                    core.engine.record_dynamic_mask(
+                        command,
+                        pipeline,
+                        changed,
+                        &DrawValues::default(),
+                    )
+                };
+            }
+            if !all {
                 // What the list set, where it changed, set as
-                // `crate::pipeline::dynamic` sets it (every pipeline of
-                // the engine declares these states; topology and restart
-                // only change for vertex pipelines, which declare them).
+                // `crate::pipeline::dynamic` sets it (a state the bound
+                // pipeline does not declare is kept by the command buffer
+                // for the next one that does; topology and restart only
+                // change for vertex pipelines).
                 let n = g.new_viewports.len().min(functions.viewports as usize);
                 // SAFETY (each): recording inside the scope, the pipeline
                 // bound.
@@ -929,10 +1437,10 @@ impl Binder {
                         };
                         // SAFETY: as above.
                         unsafe {
-                            core.engine.record_dynamic_only(
+                            core.engine.record_dynamic_mask(
                                 command,
                                 pipeline,
-                                &[vk::DynamicState::VERTEX_INPUT_EXT],
+                                dynamic::state_bit(vk::DynamicState::VERTEX_INPUT_EXT),
                                 &values,
                             )
                         };
@@ -944,6 +1452,45 @@ impl Binder {
                         };
                     }
                 }
+            }
+            // The list's depth bias for a pipeline made with
+            // `DYNAMIC_DEPTH_BIAS`, set again after the pipeline's own
+            // where the pipeline changed; the pipeline's again where the
+            // list's is no longer drawn with.
+            let bias = d.depth_bias.filter(|_| pso.dynamic_depth_bias);
+            if bias != g.bias || (bias.is_some() && new_pso) {
+                match bias {
+                    Some([constant, clamp, slope]) => {
+                        let clamp = if functions.depth_bias_clamp {
+                            clamp
+                        } else {
+                            0.0
+                        };
+                        // SAFETY: recording inside the scope, the pipeline
+                        // bound (it declares both states).
+                        unsafe {
+                            device.cmd_set_depth_bias(command, constant, clamp, slope);
+                            device.cmd_set_depth_bias_enable(
+                                command,
+                                constant != 0.0 || slope != 0.0,
+                            );
+                        }
+                    }
+                    None => {
+                        let bits = dynamic::state_bit(vk::DynamicState::DEPTH_BIAS)
+                            | dynamic::state_bit(vk::DynamicState::DEPTH_BIAS_ENABLE);
+                        // SAFETY: as above.
+                        unsafe {
+                            core.engine.record_dynamic_mask(
+                                command,
+                                pipeline,
+                                bits,
+                                &DrawValues::default(),
+                            )
+                        };
+                    }
+                }
+                g.bias = bias;
             }
             std::mem::swap(&mut g.viewports, &mut g.new_viewports);
             std::mem::swap(&mut g.scissors, &mut g.new_scissors);
@@ -964,13 +1511,26 @@ impl Binder {
         if shape == Shape::Indexed {
             let view = self.draw.index_buffer.context("no index buffer set")?;
             if self.gfx.index_view != Some(view) {
-                let (buffer, offset, ty) = self.gfx.index_buffer(&core.vk, &view)?;
+                let (buffer, offset, size, ty) = self.gfx.index_buffer(&core.vk, &view)?;
                 // SAFETY: recording; a live buffer of this device, the
-                // offset aligned to the type.
-                unsafe { device.cmd_bind_index_buffer(command, buffer, offset, ty) };
+                // offset aligned to the type, `size` whole indices inside
+                // the buffer from there (VUID-vkCmdBindIndexBuffer2-size-
+                // 08767, -08768), and not 0 (a view of nothing binds the
+                // rest, which no draw reads: its limit is 0).
+                unsafe {
+                    match &functions.maintenance5 {
+                        Some(m5) if size > 0 => {
+                            m5.cmd_bind_index_buffer2(command, buffer, offset, size, ty)
+                        }
+                        _ => device.cmd_bind_index_buffer(command, buffer, offset, ty),
+                    }
+                };
                 self.gfx.index_view = Some(view);
+                self.gfx.index_limit = (size / if ty == vk::IndexType::UINT16 { 2 } else { 4 })
+                    .min(u64::from(u32::MAX)) as u32;
             }
         }
+        self.ready |= shape.readies();
         Ok(true)
     }
 }
@@ -987,7 +1547,7 @@ impl List {
         &self,
         what: &'static str,
         shape: Shape,
-        f: impl FnOnce(&ash::Device, &Functions, vk::CommandBuffer, &Pool) -> Result<()>,
+        f: impl FnOnce(&ash::Device, &Functions, vk::CommandBuffer, &Pool, u32) -> Result<()>,
     ) {
         if self.kind != D3D12_COMMAND_LIST_TYPE_DIRECT {
             // D3D12 draws on direct lists only; the family of another may
@@ -1000,41 +1560,46 @@ impl List {
         }
         let core = &self.device.core;
         let functions = &self.device.draws;
-        let mut failed = false;
-        self.with_scope(|device, command, pool, textures, scope| {
-            let mut b = self.binder.lock().unwrap_or_else(|e| e.into_inner());
-            if self.queries.take_disturbed() {
-                b.disturbed();
-            }
-            let drawn = b
-                .ready_draw(core, functions, command, pool, textures, scope, shape)
+        self.with_open(|o| {
+            let b = &mut *o.binder;
+            let drawn = if b.ready & shape.bit() != 0 && o.scopes.is_open() {
+                // Nothing set since a draw of this shape readied the
+                // command buffer, in the scope still open.
+                b.draw_again(o.held, o.device, o.command);
+                f(o.device, functions, o.command, o.pool, b.gfx.index_limit)
+            } else {
+                b.ready_draw(
+                    core, functions, o.held, o.command, o.pool, o.textures, o.scopes, shape,
+                )
                 .and_then(|go| {
                     if go {
-                        f(device, functions, command, pool)
+                        f(o.device, functions, o.command, o.pool, b.gfx.index_limit)
                     } else {
                         Ok(())
                     }
-                });
+                })
+            };
             if let Err(e) = drawn {
                 tracing::error!(error = %format!("{e:#}"), "{what}: dropped");
-                failed = true;
+                o.fail(E_INVALIDARG);
             }
         });
-        if failed {
-            self.fail(E_INVALIDARG);
-        }
     }
 
     pub(super) fn draw_instanced(&self, vertices: u32, instances: u32, first: u32, base: u32) {
         if vertices == 0 || instances == 0 {
             return;
         }
-        self.draw_with("DrawInstanced", Shape::Vertices, |device, _, command, _| {
-            // SAFETY: recording in a scope with everything the pipeline
-            // reads bound.
-            unsafe { device.cmd_draw(command, vertices, instances, first, base) };
-            Ok(())
-        });
+        self.draw_with(
+            "DrawInstanced",
+            Shape::Vertices,
+            |device, _, command, _, _| {
+                // SAFETY: recording in a scope with everything the pipeline
+                // reads bound.
+                unsafe { device.cmd_draw(command, vertices, instances, first, base) };
+                Ok(())
+            },
+        );
     }
 
     pub(super) fn draw_indexed_instanced(
@@ -1051,8 +1616,19 @@ impl List {
         self.draw_with(
             "DrawIndexedInstanced",
             Shape::Indexed,
-            |device, _, command, _| {
-                // SAFETY: as above, with the index buffer bound.
+            |device, _, command, _, limit| {
+                // Within the view: Vulkan reads no index past the range
+                // bound (VUID-vkCmdDrawIndexed-robustBufferAccess2-08798,
+                // the device is not made with robust access), where
+                // D3D12 reads index 0 (the out-of-bounds index fetch of
+                // the D3D11.3 functional specification). The primitives past the
+                // view, of index 0 on D3D12, are not drawn.
+                let indices = indices.min(limit.saturating_sub(first));
+                if indices == 0 {
+                    return Ok(());
+                }
+                // SAFETY: as above, with the index buffer bound and the
+                // indices inside its range.
                 unsafe {
                     device.cmd_draw_indexed(
                         command,
@@ -1072,15 +1648,19 @@ impl List {
         if x == 0 || y == 0 || z == 0 {
             return;
         }
-        self.draw_with("DispatchMesh", Shape::Mesh, |_, functions, command, _| {
-            let mesh = functions
-                .mesh
-                .as_ref()
-                .context("a mesh draw on a device without VK_EXT_mesh_shader")?;
-            // SAFETY: as above, with a mesh pipeline bound.
-            unsafe { mesh.cmd_draw_mesh_tasks(command, x, y, z) };
-            Ok(())
-        });
+        self.draw_with(
+            "DispatchMesh",
+            Shape::Mesh,
+            |_, functions, command, _, _| {
+                let mesh = functions
+                    .mesh
+                    .as_ref()
+                    .context("a mesh draw on a device without VK_EXT_mesh_shader")?;
+                // SAFETY: as above, with a mesh pipeline bound.
+                unsafe { mesh.cmd_draw_mesh_tasks(command, x, y, z) };
+                Ok(())
+            },
+        );
     }
 }
 

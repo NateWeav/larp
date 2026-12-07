@@ -123,6 +123,14 @@ pub fn image_view(
     // (checked by the caller), the format of its list.
     let view = unsafe { shared.core.vk.raw().create_image_view(&info, None) }
         .map_err(|e| format!("vkCreateImageView: {e:?}"))?;
+    let name = image.name.lock().unwrap_or_else(|e| e.into_inner());
+    if !name.is_empty() {
+        shared
+            .core
+            .vk
+            .set_name(vk::ObjectType::IMAGE_VIEW, vk::Handle::as_raw(view), &name);
+    }
+    drop(name);
     views.insert(key, view);
     Ok(view)
 }

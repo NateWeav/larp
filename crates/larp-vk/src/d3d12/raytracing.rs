@@ -99,6 +99,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows_core::HRESULT;
 
 use crate::d3d12::core::Core;
+use crate::d3d12::draw::End;
 use crate::d3d12::list::{List, Pool};
 use crate::d3d12::memory::{Kind, Memory};
 use crate::d3d12::query::addresses;
@@ -1040,7 +1041,7 @@ impl List {
             }
         };
         let mut recorded = false;
-        self.record(|_, command, _| {
+        self.record(End::RayTracing, |_, command, _| {
             let info = inputs
                 .info()
                 .src_acceleration_structure(
@@ -1066,7 +1067,7 @@ impl List {
         if !posts.is_empty() {
             // The build's result before its sizes are read (D3D12 writes
             // post-build information as part of the build).
-            self.record(|device, command, _| {
+            self.record(End::RayTracing, |device, command, _| {
                 use vk::{AccessFlags2 as A, PipelineStageFlags2 as S};
                 barrier(
                     device,
@@ -1140,7 +1141,7 @@ impl List {
         };
         let raws: Vec<_> = structures.iter().map(|s| s.raw).collect();
         let mut failed = None;
-        self.record(|device, command, pool: &Pool| {
+        self.record(End::RayTracing, |device, command, pool: &Pool| {
             let taken = pool
                 .rt
                 .lock()
@@ -1244,7 +1245,7 @@ impl List {
             }
         };
         let mut recorded = false;
-        self.record(|_, command, _| {
+        self.record(End::RayTracing, |_, command, _| {
             let info = vk::CopyAccelerationStructureInfoKHR::default()
                 .src(src.raw)
                 .dst(dst.raw)

@@ -260,6 +260,12 @@ fn permutations_share_their_libraries_and_draw_alike_fast_linked_optimised_and_w
         .iter()
         .map(|p| render(&gpu, &fast, p, p.first_handle(), &vb))
         .collect();
+    // Nothing optimised behind before something asks to draw.
+    fast.wait_optimised();
+    assert_eq!(fast.counts().optimised.n(), 0);
+    for p in &pipelines {
+        fast.wanted(p);
+    }
     fast.wait_optimised();
     let c = fast.counts();
     assert_eq!(c.optimised.n(), links.len() as u64);
@@ -826,5 +832,35 @@ fn the_heaps_report_their_strides_and_where_acceleration_structures_lie() {
             }
         }
     }
+    gpu.assert_valid();
+}
+
+#[test]
+fn libraries_go_with_the_last_pipeline_linked_from_them_and_come_back_from_the_store() {
+    let Some(gpu) = gpu() else { return };
+    let Some(engine) = engine(&gpu, LinkMode::FastLink) else {
+        return;
+    };
+    let perms = permutations();
+    let made: Vec<Pipeline> = perms[..4]
+        .iter()
+        .map(|p| engine.graphics(&p.desc).unwrap())
+        .collect();
+    assert!(engine.library_count() > 0);
+    let first = engine.counts();
+    drop(made);
+    assert_eq!(engine.library_count(), 0, "every library let go");
+    // Asked for again: made anew, from the store's copy of what the
+    // driver compiled (nothing compiled twice).
+    let again: Vec<Pipeline> = perms[..4]
+        .iter()
+        .map(|p| engine.graphics(&p.desc).unwrap())
+        .collect();
+    let c = engine.counts();
+    assert_eq!(c.libraries_made(), 2 * first.libraries_made());
+    assert_eq!(c.compiled(), first.compiled(), "{c:#?}");
+    assert!(engine.library_count() > 0);
+    drop(again);
+    gpu.device.wait_idle().unwrap();
     gpu.assert_valid();
 }

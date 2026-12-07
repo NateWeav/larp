@@ -52,6 +52,7 @@ use windows::Win32::Graphics::Direct3D12::{
 use windows::Win32::Graphics::Dxgi::IDXGISwapChain;
 use windows_core::Interface;
 
+use crate::d3d12::draw::End;
 use crate::d3d12::layout::record_moves;
 use crate::d3d12::list::List;
 use crate::d3d12::queue::Queue;
@@ -371,7 +372,7 @@ fn tracked<T>(
     let l = list_of(list)?;
     let (_, image) = texture_of(resource)?;
     let mut out = None;
-    l.with_textures(|device, command, _, textures| {
+    l.with_textures(End::Foreign, |device, command, _, textures| {
         out = Some(f(device, command, &mut textures.tracker, &image));
     });
     out.context("the list is not open")?

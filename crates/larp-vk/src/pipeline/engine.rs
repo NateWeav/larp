@@ -1,10 +1,12 @@
-//! The engine: libraries compiled once, cached and kept, pipelines linked
-//! from them.
+//! The engine: libraries compiled once and kept while a pipeline linked
+//! from them is, pipelines linked from them.
 //!
 //! [`Engine::graphics`] splits a description into its parts
-//! ([`super::split`]), takes each part's library from the engine's cache
-//! or compiles it, and links. Two callers asking for one missing library
-//! at once wait for one compile ([`Slots`]); different libraries compile
+//! ([`super::split`]), takes each part's library where a held pipeline
+//! has it, else loads or compiles it, and links. Two callers asking for one
+//! missing library at once wait for one compile ([`share`]); a library goes
+//! with the last pipeline linked from it, and comes back from the store
+//! ([`super::store`]) if asked for again; different libraries compile
 //! at once on the threads that ask (`larp-gpu` creates pipelines from a
 //! pool of workers).
 //!
@@ -17,9 +19,13 @@
 //!
 //! * `FastLink`: the libraries are linked without link-time optimisation
 //!   on the calling thread, which returns at once with a pipeline that
-//!   draws; a link with optimisation is queued for low-priority workers
-//!   and replaces it when made ([`Pipeline::handle`] gives the best one
-//!   at the moment it is asked). The fast-linked pipeline is kept until
+//!   draws; a link with optimisation is made by low-priority workers once
+//!   something asks to draw with it ([`Engine::wanted`]: a title's
+//!   warm-up makes pipelines it may never draw with, and their optimised
+//!   links were most of its CPU time) and replaces it when made
+//!   ([`Pipeline::handle`] gives the best one at the moment it is asked).
+//!   At most [`QUEUED`] links wait; past that the oldest request is let
+//!   go, to be made when its pipeline is asked for again. The fast-linked pipeline is kept until
 //!   the last [`Pipeline`] sharing it is dropped: a command buffer
 //!   recorded before the swap may still use it, and a D3D12 pipeline
 //!   state is only released by its owner once nothing in flight uses it,
@@ -36,7 +42,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::ffi::CStr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::thread::JoinHandle;
 use std::time::Instant;
@@ -47,7 +53,7 @@ use ash::vk::Handle;
 use larp_bind::Stage;
 
 use super::desc::{ComputeDesc, Geometry, GraphicsDesc, LineMode, Shader, StaticSampler};
-use super::dynamic::{DrawValues, Functions, record};
+use super::dynamic::{DrawValues, Functions, States, record, states_of};
 use super::layout::{DescriptorMode, HeapCapacity, Heaps, PipelineLayout, StaticSet};
 use super::split::{Dynamics, Flavour, Hasher, Key, Part, Parts, dynamic_states, split};
 use super::store::{CacheIdentity, Found, Store, StoreCounts};
@@ -55,6 +61,9 @@ use crate::caps::LinkMode;
 use crate::device::Device;
 
 const MAIN: &CStr = c"main";
+
+/// The most optimised links waiting to be made ([`Engine::wanted`]).
+pub const QUEUED: usize = 1024;
 
 /// How an engine is made. The defaults follow the device.
 #[derive(Clone, Debug, Default)]
@@ -81,6 +90,65 @@ pub struct EngineOptions {
     /// whole pipelines from static state does (measurements); off, those
     /// whose parts are the same share one.
     pub no_link_sharing: bool,
+}
+
+/// Things made once while something holds them, by key: one making for
+/// callers asking at once, a [`Weak`] kept so a thing goes with its last
+/// holder.
+type Sharing<V> = Mutex<HashMap<Key, Arc<OnceLock<Result<Weak<V>, Arc<str>>>>>>;
+
+/// The thing of `key` in `map` while one is held, else made by `make`;
+/// whether it was there. Callers asking for one at once wait for one
+/// making; a failure is handed to them and forgotten.
+fn share<V>(
+    map: &Sharing<V>,
+    key: Key,
+    make: impl FnOnce() -> Result<V>,
+) -> Result<(Arc<V>, bool)> {
+    let mut make = Some(make);
+    loop {
+        let slot = map
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(key)
+            .or_default()
+            .clone();
+        let mut strong = None;
+        let result = slot.get_or_init(|| {
+            let make = make.take().expect("made once");
+            match make() {
+                Ok(v) => {
+                    let v = Arc::new(v);
+                    let weak = Arc::downgrade(&v);
+                    strong = Some(v);
+                    Ok(weak)
+                }
+                Err(e) => Err(format!("{e:#}").into()),
+            }
+        });
+        if let Some(v) = strong {
+            return Ok((v, false));
+        }
+        let found = match result {
+            Ok(weak) => weak.upgrade(),
+            Err(_) => None,
+        };
+        if let Some(v) = found {
+            return Ok((v, true));
+        }
+        // Failed, or every holder let it go: forget the slot.
+        let mut held = map.lock().unwrap_or_else(|e| e.into_inner());
+        if held.get(&key).is_some_and(|s| Arc::ptr_eq(s, &slot)) {
+            held.remove(&key);
+        }
+        drop(held);
+        if let Err(e) = result {
+            return Err(anyhow!("{e}"));
+        }
+        if make.is_none() {
+            bail!("a pipeline made here was let go at once");
+        }
+    }
 }
 
 /// Each made thing at most once, however many ask at once.
@@ -124,10 +192,6 @@ impl<V> Slots<V> {
                 (Err(anyhow!("{e}")), made)
             }
         }
-    }
-
-    fn len(&self) -> usize {
-        self.map.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 }
 
@@ -249,6 +313,8 @@ struct Counters {
     inline_links: Outcomes,
     whole: Outcomes,
     compute: Outcomes,
+    shared_computes: AtomicU64,
+    optimise_dropped: AtomicU64,
     refused: AtomicU64,
 }
 
@@ -267,13 +333,19 @@ pub struct Counts {
     pub shared_links: u64,
     /// Links without optimisation (`FastLink`).
     pub fast_links: Count,
-    /// Optimised links made behind the fast ones (`FastLink`).
+    /// Optimised links made behind the fast ones (`FastLink`), of the
+    /// pipelines something asked to draw with ([`Engine::wanted`]).
     pub optimised: Made,
+    /// Requests for an optimised link let go with [`QUEUED`] waiting.
+    pub optimise_dropped: u64,
     /// Optimised links on the calling thread (`Libraries`).
     pub inline_links: Made,
     /// Whole graphics pipelines (`Whole`).
     pub whole: Made,
     pub compute: Made,
+    /// Compute pipelines handed out that share another's `VkPipeline`
+    /// (the same shader and samplers).
+    pub shared_computes: u64,
     /// Stored entries the driver did not take whole.
     pub refused: u64,
     pub store: StoreCounts,
@@ -328,10 +400,16 @@ struct Shared {
     subgroups: (u32, u32, vk::ShaderStageFlags),
     static_sets: Slots<StaticSet>,
     layouts: Slots<PipelineLayout>,
-    libraries: Slots<Library>,
+    /// Libraries by key while a linked pipeline holds them: a library
+    /// goes with the last link made from it (the store keeps its compiled
+    /// data, so one asked for again is loaded, not compiled).
+    libraries: Sharing<Library>,
     /// Linked (or whole) pipelines by the key of their parts, while a
     /// [`Pipeline`] holds them.
-    links: Mutex<HashMap<Key, Arc<OnceLock<Result<Weak<Linked>, Arc<str>>>>>>,
+    links: Sharing<Linked>,
+    /// Compute pipelines by the key of their shader and samplers, while a
+    /// [`Pipeline`] holds them.
+    computes: Sharing<Owned>,
     store: Store,
     /// The data of an empty pipeline cache: what the driver gives for a
     /// cache it kept nothing in.
@@ -446,8 +524,9 @@ impl Engine {
             subgroups,
             static_sets: Slots::default(),
             layouts: Slots::default(),
-            libraries: Slots::default(),
+            libraries: Mutex::default(),
             links: Mutex::default(),
+            computes: Mutex::default(),
             store,
             empty_cache,
             counts: Counters::default(),
@@ -565,10 +644,6 @@ impl Engine {
         s.counts.pipelines.fetch_add(1, Relaxed);
         if shared {
             s.counts.shared_links.fetch_add(1, Relaxed);
-        } else if s.mode == LinkMode::FastLink {
-            let mut queue = s.queue.lock().unwrap_or_else(|e| e.into_inner());
-            queue.jobs.push_back(Arc::downgrade(&linked));
-            s.work.notify_one();
         }
         Ok(Pipeline {
             inner: Arc::new(Inner {
@@ -576,13 +651,19 @@ impl Engine {
                 kind: Kind::Graphics {
                     linked,
                     desc: Box::new(desc.clone()),
+                    mask: states_of(&states),
                     states,
                 },
             }),
         })
     }
 
-    /// A compute pipeline (`CreateComputePipelineState`).
+    /// A compute pipeline (`CreateComputePipelineState`). Identical
+    /// descriptions (shader and immediate samplers) share one `VkPipeline`
+    /// while one of them is held, as graphics pipelines share a link; its
+    /// compiled data is kept in the store and taken from it by the next
+    /// engine on the scope. Pipelines of different descriptions are made at
+    /// once on the threads that ask, under no shared lock.
     pub fn compute(&self, desc: &ComputeDesc) -> Result<Pipeline> {
         let s = &self.shared;
         let shader = &desc.shader;
@@ -595,17 +676,28 @@ impl Engine {
         let mut h = Hasher::new("compute", s.flavour);
         h.shader(shader);
         h.samplers(&shader.static_samplers);
-        let began = Instant::now();
-        let (raw, origin) =
-            s.cached(h.finish(), |cache| s.create_compute(shader, &layout, cache))?;
-        s.counts.compute.add(origin, began);
+        let key = h.finish();
+        let make = || {
+            let began = Instant::now();
+            let (raw, origin) = s.cached(key, |cache| s.create_compute(shader, &layout, cache))?;
+            s.counts.compute.add(origin, began);
+            Ok(Owned {
+                raw,
+                device: s.device.clone(),
+            })
+        };
+        let (owned, shared) = if s.share_links {
+            share(&s.computes, key, make)?
+        } else {
+            (Arc::new(make()?), false)
+        };
+        if shared {
+            s.counts.shared_computes.fetch_add(1, Relaxed);
+        }
         Ok(Pipeline {
             inner: Arc::new(Inner {
                 layout,
-                kind: Kind::Compute(Owned {
-                    raw,
-                    device: s.device.clone(),
-                }),
+                kind: Kind::Compute(owned),
             }),
         })
     }
@@ -643,7 +735,7 @@ impl Engine {
             return;
         };
         // SAFETY: the caller's word.
-        unsafe { self.record_states(cmd, desc, states, draw) };
+        unsafe { self.record_states(cmd, desc, states, None, draw) };
     }
 
     /// Sets those of the dynamic states `pipeline` declares that are in
@@ -660,16 +752,27 @@ impl Engine {
         only: &[vk::DynamicState],
         draw: &DrawValues<'_>,
     ) {
+        // SAFETY: the caller's word.
+        unsafe { self.record_dynamic_mask(cmd, pipeline, states_of(only), draw) };
+    }
+
+    /// [`Engine::record_dynamic_only`] of the states whose bits are in
+    /// `only` ([`super::dynamic::state_bit`]).
+    ///
+    /// # Safety
+    /// As [`Engine::record_dynamic`].
+    pub unsafe fn record_dynamic_mask(
+        &self,
+        cmd: vk::CommandBuffer,
+        pipeline: &Pipeline,
+        only: States,
+        draw: &DrawValues<'_>,
+    ) {
         let Kind::Graphics { desc, states, .. } = &pipeline.inner.kind else {
             return;
         };
-        let states: Vec<vk::DynamicState> = states
-            .iter()
-            .copied()
-            .filter(|s| only.contains(s))
-            .collect();
         // SAFETY: the caller's word.
-        unsafe { self.record_states(cmd, desc, &states, draw) };
+        unsafe { self.record_states(cmd, desc, states, Some(only), draw) };
     }
 
     /// # Safety
@@ -679,6 +782,7 @@ impl Engine {
         cmd: vk::CommandBuffer,
         desc: &GraphicsDesc,
         states: &[vk::DynamicState],
+        only: Option<States>,
         draw: &DrawValues<'_>,
     ) {
         let s = &self.shared;
@@ -698,7 +802,7 @@ impl Engine {
         };
         // SAFETY: the caller's word; the engine has every function a state
         // it declares needs.
-        unsafe { record(&f, cmd, desc, states, draw) };
+        unsafe { record(&f, cmd, desc, states, only, draw) };
     }
 
     /// Buffer mode: points sets 0..=7 of `layout` at the heaps: every view
@@ -750,6 +854,35 @@ impl Engine {
         Ok(())
     }
 
+    /// Something will draw with `pipeline`: its optimised link is made
+    /// behind (`FastLink`), once. Nothing for another mode, a compute
+    /// pipeline, or one asked for already (a relaxed load then).
+    pub fn wanted(&self, pipeline: &Pipeline) {
+        let s = &self.shared;
+        let Kind::Graphics { linked, .. } = &pipeline.inner.kind else {
+            return;
+        };
+        if s.mode != LinkMode::FastLink
+            || self.workers.is_empty()
+            || linked.queued.load(Relaxed)
+            || linked.queued.swap(true, Relaxed)
+        {
+            return;
+        }
+        let mut queue = s.queue.lock().unwrap_or_else(|e| e.into_inner());
+        if queue.jobs.len() >= QUEUED
+            && let Some(oldest) = queue.jobs.pop_front()
+        {
+            // Asked for again when its pipeline is.
+            if let Some(l) = oldest.upgrade() {
+                l.queued.store(false, Relaxed);
+            }
+            s.counts.optimise_dropped.fetch_add(1, Relaxed);
+        }
+        queue.jobs.push_back(Arc::downgrade(linked));
+        s.work.notify_one();
+    }
+
     /// Waits until every optimised link queued so far is made.
     pub fn wait_optimised(&self) {
         let s = &self.shared;
@@ -785,14 +918,26 @@ impl Engine {
             inline_links: c.inline_links.get(),
             whole: c.whole.get(),
             compute: c.compute.get(),
+            shared_computes: c.shared_computes.load(Relaxed),
+            optimise_dropped: c.optimise_dropped.load(Relaxed),
             refused: c.refused.load(Relaxed),
             store: self.shared.store.counts(),
         }
     }
 
-    /// The libraries in the engine's cache.
+    /// The libraries alive: those a pipeline linked from them holds.
     pub fn library_count(&self) -> usize {
-        self.shared.libraries.len()
+        self.shared
+            .libraries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|slot| {
+                slot.get()
+                    .and_then(|r| r.as_ref().ok())
+                    .is_some_and(|w| w.strong_count() > 0)
+            })
+            .count()
     }
 
     /// Says the counts in the log.
@@ -813,6 +958,8 @@ impl Engine {
             inline_links = c.inline_links.n(),
             whole = c.whole.n(),
             compute = c.compute.n(),
+            compute_ms = format_args!("{:.0}", c.compute.ms()),
+            shared_computes = c.shared_computes,
             refused = c.refused,
             written = c.store.written,
             "vulkan pipelines since the engine was made"
@@ -945,7 +1092,7 @@ impl Shared {
         let i = part.index();
         let began = Instant::now();
         let mut origin = Origin::Compiled;
-        let (library, made) = self.libraries.get(key, || {
+        let (library, reused) = share(&self.libraries, key, || {
             let (raw, o) = self.cached(key, |cache| {
                 self.create_graphics(desc, layout, Some(part), cache)
             })?;
@@ -954,68 +1101,23 @@ impl Shared {
                 raw,
                 device: self.device.clone(),
             })
-        });
-        if !made {
+        })?;
+        if reused {
             self.counts.reused[i].fetch_add(1, Relaxed);
-        } else if library.is_ok() {
+        } else {
             self.counts.libraries[i].add(origin, began);
         }
-        library
+        Ok(library)
     }
 
     /// The linked pipeline of `key` while one is held, else made by
-    /// `make`; whether it was there. Callers asking for one at once wait
-    /// for one making.
+    /// `make`; whether it was there ([`share`]).
     fn linked(
         &self,
         key: Key,
         make: impl FnOnce() -> Result<Linked>,
     ) -> Result<(Arc<Linked>, bool)> {
-        let mut make = Some(make);
-        loop {
-            let slot = self
-                .links
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .entry(key)
-                .or_default()
-                .clone();
-            let mut strong = None;
-            let result = slot.get_or_init(|| {
-                let make = make.take().expect("made once");
-                match make() {
-                    Ok(linked) => {
-                        let linked = Arc::new(linked);
-                        let weak = Arc::downgrade(&linked);
-                        strong = Some(linked);
-                        Ok(weak)
-                    }
-                    Err(e) => Err(format!("{e:#}").into()),
-                }
-            });
-            if let Some(linked) = strong {
-                return Ok((linked, false));
-            }
-            let found = match result {
-                Ok(weak) => weak.upgrade(),
-                Err(_) => None,
-            };
-            if let Some(linked) = found {
-                return Ok((linked, true));
-            }
-            // Failed, or every holder let it go: forget the slot.
-            let mut links = self.links.lock().unwrap_or_else(|e| e.into_inner());
-            if links.get(&key).is_some_and(|s| Arc::ptr_eq(s, &slot)) {
-                links.remove(&key);
-            }
-            drop(links);
-            if let Err(e) = result {
-                return Err(anyhow!("{e}"));
-            }
-            if make.is_none() {
-                bail!("a linked pipeline made here was let go at once");
-            }
-        }
+        share(&self.links, key, make)
     }
 
     /// Makes the linked (or whole) pipeline of `desc`'s parts.
@@ -1058,6 +1160,7 @@ impl Shared {
             current: AtomicU64::new(raw.as_raw()),
             first: raw,
             optimised: Mutex::new(vk::Pipeline::null()),
+            queued: AtomicBool::new(false),
             parts,
             libraries,
             layout,
@@ -1603,6 +1706,8 @@ struct Linked {
     first: vk::Pipeline,
     /// The optimised link once made (`FastLink`).
     optimised: Mutex<vk::Pipeline>,
+    /// Its optimised link was asked for ([`Engine::wanted`]).
+    queued: AtomicBool,
     parts: Parts,
     libraries: Vec<Arc<Library>>,
     layout: Arc<PipelineLayout>,
@@ -1631,8 +1736,10 @@ enum Kind {
         linked: Arc<Linked>,
         desc: Box<GraphicsDesc>,
         states: Vec<vk::DynamicState>,
+        /// `states` as bits.
+        mask: States,
     },
-    Compute(Owned),
+    Compute(Arc<Owned>),
 }
 
 struct Inner {
@@ -1702,6 +1809,14 @@ impl Pipeline {
         match &self.inner.kind {
             Kind::Graphics { states, .. } => states,
             Kind::Compute(_) => &[],
+        }
+    }
+
+    /// [`Pipeline::dynamic_states`] as bits ([`super::dynamic::state_bit`]).
+    pub fn dynamic_mask(&self) -> States {
+        match &self.inner.kind {
+            Kind::Graphics { mask, .. } => *mask,
+            Kind::Compute(_) => 0,
         }
     }
 

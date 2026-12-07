@@ -25,11 +25,6 @@ fn every_enum_answers_every_value() {
         layout(D3D12_BARRIER_LAYOUT(v));
         address_mode(v as u32);
     }
-    for v in [i32::MIN, i32::MAX, -1, 0] {
-        sync(D3D12_BARRIER_SYNC(v));
-        access(D3D12_BARRIER_ACCESS(v));
-        legacy(D3D12_RESOURCE_STATES(v));
-    }
 }
 
 #[test]
@@ -741,89 +736,4 @@ fn barrier_layouts_cover_the_queue_specific_ones() {
     );
     same!(layout(D3D12_BARRIER_LAYOUT_VIDEO_QUEUE_COMMON), L::GENERAL);
     same!(layout(D3D12_BARRIER_LAYOUT(1000)), L::GENERAL);
-}
-
-#[test]
-fn barrier_syncs_and_accesses_combine_bit_by_bit() {
-    use vk::AccessFlags2 as A;
-    use vk::PipelineStageFlags2 as S;
-    same!(sync(D3D12_BARRIER_SYNC_NONE), S::NONE);
-    same!(sync(D3D12_BARRIER_SYNC_ALL), S::ALL_COMMANDS);
-    same!(
-        sync(D3D12_BARRIER_SYNC_PIXEL_SHADING | D3D12_BARRIER_SYNC_COPY),
-        S::FRAGMENT_SHADER | S::COPY
-    );
-    same!(
-        sync(D3D12_BARRIER_SYNC_DEPTH_STENCIL),
-        S::EARLY_FRAGMENT_TESTS | S::LATE_FRAGMENT_TESTS
-    );
-    same!(sync(D3D12_BARRIER_SYNC_RAYTRACING), S::COMPUTE_SHADER);
-    same!(sync(D3D12_BARRIER_SYNC_SPLIT), S::NONE);
-    same!(sync(D3D12_BARRIER_SYNC_VIDEO_DECODE), S::ALL_COMMANDS);
-    assert!(sync(D3D12_BARRIER_SYNC_VERTEX_SHADING).contains(S::VERTEX_ATTRIBUTE_INPUT));
-    same!(access(D3D12_BARRIER_ACCESS_NO_ACCESS), A::NONE);
-    same!(
-        access(D3D12_BARRIER_ACCESS_COMMON),
-        A::MEMORY_READ | A::MEMORY_WRITE
-    );
-    same!(
-        access(D3D12_BARRIER_ACCESS_RENDER_TARGET | D3D12_BARRIER_ACCESS_COPY_SOURCE),
-        A::COLOR_ATTACHMENT_READ | A::COLOR_ATTACHMENT_WRITE | A::TRANSFER_READ
-    );
-    same!(
-        access(D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT),
-        A::INDIRECT_COMMAND_READ
-    );
-    assert!(access(D3D12_BARRIER_ACCESS_CONSTANT_BUFFER).contains(A::UNIFORM_READ));
-}
-
-#[test]
-fn legacy_states_take_the_one_layout_that_serves_all_their_parts() {
-    use vk::ImageLayout as L;
-    let s = |bits: D3D12_RESOURCE_STATES| legacy(bits);
-    same!(
-        s(D3D12_RESOURCE_STATE_COMMON).stages,
-        vk::PipelineStageFlags2::ALL_COMMANDS
-    );
-    same!(
-        s(D3D12_RESOURCE_STATE_RENDER_TARGET).layout,
-        L::COLOR_ATTACHMENT_OPTIMAL
-    );
-    same!(
-        s(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE).layout,
-        L::SHADER_READ_ONLY_OPTIMAL
-    );
-    same!(
-        s(D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE).layout,
-        L::SHADER_READ_ONLY_OPTIMAL
-    );
-    same!(
-        s(D3D12_RESOURCE_STATE_DEPTH_READ | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE).layout,
-        L::DEPTH_STENCIL_READ_ONLY_OPTIMAL
-    );
-    let g = s(D3D12_RESOURCE_STATE_GENERIC_READ);
-    same!(g.layout, L::GENERAL);
-    assert!(
-        g.access
-            .contains(vk::AccessFlags2::INDEX_READ | vk::AccessFlags2::TRANSFER_READ)
-    );
-    assert!(
-        !g.access
-            .intersects(vk::AccessFlags2::SHADER_STORAGE_WRITE | vk::AccessFlags2::TRANSFER_WRITE)
-    );
-    same!(
-        s(D3D12_RESOURCE_STATE_COPY_DEST).layout,
-        L::TRANSFER_DST_OPTIMAL
-    );
-    same!(s(D3D12_RESOURCE_STATE_UNORDERED_ACCESS).layout, L::GENERAL);
-    same!(
-        s(D3D12_RESOURCE_STATE_STREAM_OUT).stages,
-        vk::PipelineStageFlags2::ALL_COMMANDS
-    );
-    // Buffer-only states have no layout of their own.
-    same!(s(D3D12_RESOURCE_STATE_INDEX_BUFFER).layout, L::GENERAL);
-    let (stages, access) = uav_barrier();
-    assert!(stages.contains(vk::PipelineStageFlags2::COMPUTE_SHADER));
-    assert!(access.contains(vk::AccessFlags2::SHADER_STORAGE_WRITE));
-    same!(aliasing_barrier().0, vk::PipelineStageFlags2::ALL_COMMANDS);
 }

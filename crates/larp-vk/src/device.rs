@@ -306,6 +306,8 @@ impl Device {
         let mut robust = vk::PhysicalDeviceRobustness2FeaturesEXT::default().null_descriptor(true);
         let mut m5 = vk::PhysicalDeviceMaintenance5FeaturesKHR::default().maintenance5(true);
         let mut m6 = vk::PhysicalDeviceMaintenance6FeaturesKHR::default().maintenance6(true);
+        let mut unused = vk::PhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT::default()
+            .dynamic_rendering_unused_attachments(true);
         let mut bary = vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR::default()
             .fragment_shader_barycentric(true);
         let mut interlock = vk::PhysicalDeviceFragmentShaderInterlockFeaturesEXT::default()
@@ -377,6 +379,7 @@ impl Device {
             c.null_descriptor => &mut robust,
             c.maintenance5 => &mut m5,
             c.maintenance6 => &mut m6,
+            c.dynamic_rendering_unused_attachments => &mut unused,
             c.fragment_shader_barycentric => &mut bary,
             c.fragment_shader_interlock => &mut interlock,
             c.image_int64_atomics => &mut image64,
@@ -915,6 +918,10 @@ pub fn extensions(c: &Caps) -> Vec<&'static CStr> {
     add(c.maintenance5, &[ash::khr::maintenance5::NAME]);
     add(c.maintenance6, &[ash::khr::maintenance6::NAME]);
     add(
+        c.dynamic_rendering_unused_attachments,
+        &[ash::ext::dynamic_rendering_unused_attachments::NAME],
+    );
+    add(
         c.fragment_shader_barycentric,
         &[ash::khr::fragment_shader_barycentric::NAME],
     );
@@ -1256,6 +1263,7 @@ mod tests {
             null_descriptor: true,
             maintenance5: true,
             maintenance6: true,
+            dynamic_rendering_unused_attachments: true,
             depth_bias_control: true,
             fragment_shader_barycentric: true,
             fragment_shader_interlock: true,
@@ -1272,6 +1280,7 @@ mod tests {
             ash::ext::robustness2::NAME,
             ash::khr::maintenance5::NAME,
             ash::khr::maintenance6::NAME,
+            ash::ext::dynamic_rendering_unused_attachments::NAME,
             ash::ext::depth_bias_control::NAME,
             ash::khr::fragment_shader_barycentric::NAME,
             ash::ext::fragment_shader_interlock::NAME,

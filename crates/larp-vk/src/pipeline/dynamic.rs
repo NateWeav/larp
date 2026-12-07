@@ -80,9 +80,110 @@ pub struct Functions<'a> {
     pub null_descriptor: bool,
 }
 
-/// Sets on `cmd` every state in `states` (a pipeline's, of `desc`), from
-/// `desc` or `draw`; binds the vertex buffers where the pipeline reads
-/// any. After the pipeline is bound and before a draw.
+/// Most colour targets, vertex input slots and vertex elements D3D12 has
+/// (`D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT`,
+/// `D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT`,
+/// `D3D12_IA_VERTEX_INPUT_STRUCTURE_ELEMENT_COUNT`): the arrays [`record`]
+/// fills on the stack. A draw allocates nothing (an allocation takes the
+/// heap's lock, which costs a draw a fence: [`crate::d3d12::exclusive`]).
+const COLORS: usize = 8;
+const SLOTS: usize = 32;
+
+/// The dynamic states [`record`] sets, in the order of their bits in a
+/// [`States`] mask ([`state_bit`]).
+#[cfg(test)]
+const KNOWN: [vk::DynamicState; 31] = {
+    use vk::DynamicState as S;
+    [
+        S::VIEWPORT_WITH_COUNT,
+        S::SCISSOR_WITH_COUNT,
+        S::LINE_WIDTH,
+        S::DEPTH_BIAS,
+        S::DEPTH_BIAS_ENABLE,
+        S::CULL_MODE,
+        S::FRONT_FACE,
+        S::RASTERIZER_DISCARD_ENABLE,
+        S::DEPTH_CLAMP_ENABLE_EXT,
+        S::CONSERVATIVE_RASTERIZATION_MODE_EXT,
+        S::DEPTH_TEST_ENABLE,
+        S::DEPTH_WRITE_ENABLE,
+        S::DEPTH_COMPARE_OP,
+        S::DEPTH_BOUNDS_TEST_ENABLE,
+        S::DEPTH_BOUNDS,
+        S::STENCIL_TEST_ENABLE,
+        S::STENCIL_OP,
+        S::STENCIL_COMPARE_MASK,
+        S::STENCIL_WRITE_MASK,
+        S::STENCIL_REFERENCE,
+        S::BLEND_CONSTANTS,
+        S::RASTERIZATION_SAMPLES_EXT,
+        S::SAMPLE_MASK_EXT,
+        S::ALPHA_TO_COVERAGE_ENABLE_EXT,
+        S::COLOR_BLEND_ENABLE_EXT,
+        S::COLOR_BLEND_EQUATION_EXT,
+        S::COLOR_WRITE_MASK_EXT,
+        S::PRIMITIVE_TOPOLOGY,
+        S::PRIMITIVE_RESTART_ENABLE,
+        S::VERTEX_INPUT_EXT,
+        S::VERTEX_INPUT_BINDING_STRIDE,
+    ]
+};
+
+/// A set of dynamic states as bits: what a pipeline declares, what a
+/// pipeline change sets again. Comparing two pipelines' states is a few
+/// instructions, where their lists would be a quadratic search.
+pub type States = u64;
+
+/// The bit of `state` in a [`States`]; a state [`record`] does not know
+/// shares the last bit (set where any of them is).
+pub fn state_bit(state: vk::DynamicState) -> States {
+    use vk::DynamicState as S;
+    // In [`KNOWN`]'s order (a test checks it).
+    1 << match state {
+        S::VIEWPORT_WITH_COUNT => 0,
+        S::SCISSOR_WITH_COUNT => 1,
+        S::LINE_WIDTH => 2,
+        S::DEPTH_BIAS => 3,
+        S::DEPTH_BIAS_ENABLE => 4,
+        S::CULL_MODE => 5,
+        S::FRONT_FACE => 6,
+        S::RASTERIZER_DISCARD_ENABLE => 7,
+        S::DEPTH_CLAMP_ENABLE_EXT => 8,
+        S::CONSERVATIVE_RASTERIZATION_MODE_EXT => 9,
+        S::DEPTH_TEST_ENABLE => 10,
+        S::DEPTH_WRITE_ENABLE => 11,
+        S::DEPTH_COMPARE_OP => 12,
+        S::DEPTH_BOUNDS_TEST_ENABLE => 13,
+        S::DEPTH_BOUNDS => 14,
+        S::STENCIL_TEST_ENABLE => 15,
+        S::STENCIL_OP => 16,
+        S::STENCIL_COMPARE_MASK => 17,
+        S::STENCIL_WRITE_MASK => 18,
+        S::STENCIL_REFERENCE => 19,
+        S::BLEND_CONSTANTS => 20,
+        S::RASTERIZATION_SAMPLES_EXT => 21,
+        S::SAMPLE_MASK_EXT => 22,
+        S::ALPHA_TO_COVERAGE_ENABLE_EXT => 23,
+        S::COLOR_BLEND_ENABLE_EXT => 24,
+        S::COLOR_BLEND_EQUATION_EXT => 25,
+        S::COLOR_WRITE_MASK_EXT => 26,
+        S::PRIMITIVE_TOPOLOGY => 27,
+        S::PRIMITIVE_RESTART_ENABLE => 28,
+        S::VERTEX_INPUT_EXT => 29,
+        S::VERTEX_INPUT_BINDING_STRIDE => 30,
+        _ => 63,
+    }
+}
+
+/// The [`States`] of `states`.
+pub fn states_of(states: &[vk::DynamicState]) -> States {
+    states.iter().fold(0, |m, &s| m | state_bit(s))
+}
+
+/// Sets on `cmd` every state in `states` (a pipeline's, of `desc`) whose
+/// bit is in `only` where it is given, from `desc` or `draw`; binds the
+/// vertex buffers where `draw` gives any and the pipeline reads them.
+/// After the pipeline is bound and before a draw.
 ///
 /// # Safety
 /// `cmd` is recording on the device of `f`, and every extension function
@@ -92,14 +193,18 @@ pub unsafe fn record(
     cmd: vk::CommandBuffer,
     desc: &GraphicsDesc,
     states: &[vk::DynamicState],
+    only: Option<States>,
     draw: &DrawValues<'_>,
 ) {
     use vk::DynamicState as S;
     let d = f.device;
     let r = &desc.raster;
     let ds = &desc.depth_stencil;
-    let colors = desc.targets.colors.len();
+    let colors = desc.targets.colors.len().min(COLORS);
     for &state in states {
+        if only.is_some_and(|only| only & state_bit(state) == 0) {
+            continue;
+        }
         // SAFETY: the caller's word for `cmd` and the functions; every
         // slice lives across its call.
         unsafe {
@@ -218,36 +323,32 @@ pub unsafe fn record(
                 }
                 S::COLOR_BLEND_ENABLE_EXT => {
                     if let Some(e) = f.eds3 {
-                        let on: Vec<vk::Bool32> = (0..colors)
-                            .map(|i| desc.blend.attachment(i).enable.into())
-                            .collect();
-                        e.cmd_set_color_blend_enable(cmd, 0, &on);
+                        let on: [vk::Bool32; COLORS] =
+                            std::array::from_fn(|i| desc.blend.attachment(i).enable.into());
+                        e.cmd_set_color_blend_enable(cmd, 0, &on[..colors]);
                     }
                 }
                 S::COLOR_BLEND_EQUATION_EXT => {
                     if let Some(e) = f.eds3 {
-                        let eq: Vec<vk::ColorBlendEquationEXT> = (0..colors)
-                            .map(|i| {
-                                let a = desc.blend.attachment(i);
-                                vk::ColorBlendEquationEXT {
-                                    src_color_blend_factor: a.src_color,
-                                    dst_color_blend_factor: a.dst_color,
-                                    color_blend_op: a.color_op,
-                                    src_alpha_blend_factor: a.src_alpha,
-                                    dst_alpha_blend_factor: a.dst_alpha,
-                                    alpha_blend_op: a.alpha_op,
-                                }
-                            })
-                            .collect();
-                        e.cmd_set_color_blend_equation(cmd, 0, &eq);
+                        let eq: [vk::ColorBlendEquationEXT; COLORS] = std::array::from_fn(|i| {
+                            let a = desc.blend.attachment(i);
+                            vk::ColorBlendEquationEXT {
+                                src_color_blend_factor: a.src_color,
+                                dst_color_blend_factor: a.dst_color,
+                                color_blend_op: a.color_op,
+                                src_alpha_blend_factor: a.src_alpha,
+                                dst_alpha_blend_factor: a.dst_alpha,
+                                alpha_blend_op: a.alpha_op,
+                            }
+                        });
+                        e.cmd_set_color_blend_equation(cmd, 0, &eq[..colors]);
                     }
                 }
                 S::COLOR_WRITE_MASK_EXT => {
                     if let Some(e) = f.eds3 {
-                        let masks: Vec<vk::ColorComponentFlags> = (0..colors)
-                            .map(|i| desc.blend.attachment(i).write_mask)
-                            .collect();
-                        e.cmd_set_color_write_mask(cmd, 0, &masks);
+                        let masks: [vk::ColorComponentFlags; COLORS] =
+                            std::array::from_fn(|i| desc.blend.attachment(i).write_mask);
+                        e.cmd_set_color_write_mask(cmd, 0, &masks[..colors]);
                     }
                 }
                 S::PRIMITIVE_TOPOLOGY => d.cmd_set_primitive_topology(cmd, draw.topology),
@@ -258,33 +359,33 @@ pub unsafe fn record(
                     if let (Some(v), Geometry::Vertex { input, .. }) =
                         (f.vertex_input, &desc.geometry)
                     {
-                        let bindings: Vec<vk::VertexInputBindingDescription2EXT> = input
-                            .bindings
-                            .iter()
-                            .map(|b| {
-                                let stride = draw
-                                    .vertex_buffers
-                                    .get(b.binding as usize)
-                                    .map_or(0, |vb| vb.stride as u32);
-                                vk::VertexInputBindingDescription2EXT::default()
-                                    .binding(b.binding)
-                                    .stride(stride)
-                                    .input_rate(b.rate)
-                                    .divisor(b.divisor)
-                            })
-                            .collect();
-                        let attributes: Vec<vk::VertexInputAttributeDescription2EXT> = input
-                            .attributes
-                            .iter()
-                            .map(|a| {
-                                vk::VertexInputAttributeDescription2EXT::default()
-                                    .location(a.location)
-                                    .binding(a.binding)
-                                    .format(a.format)
-                                    .offset(a.offset)
-                            })
-                            .collect();
-                        v.cmd_set_vertex_input(cmd, &bindings, &attributes);
+                        let mut bindings =
+                            [vk::VertexInputBindingDescription2EXT::default(); SLOTS];
+                        let mut attributes =
+                            [vk::VertexInputAttributeDescription2EXT::default(); SLOTS];
+                        // D3D12 has at most 32 of each (the pipeline's
+                        // description was checked against it).
+                        let nb = input.bindings.len().min(SLOTS);
+                        let na = input.attributes.len().min(SLOTS);
+                        for (out, b) in bindings.iter_mut().zip(&input.bindings) {
+                            let stride = draw
+                                .vertex_buffers
+                                .get(b.binding as usize)
+                                .map_or(0, |vb| vb.stride as u32);
+                            *out = vk::VertexInputBindingDescription2EXT::default()
+                                .binding(b.binding)
+                                .stride(stride)
+                                .input_rate(b.rate)
+                                .divisor(b.divisor);
+                        }
+                        for (out, a) in attributes.iter_mut().zip(&input.attributes) {
+                            *out = vk::VertexInputAttributeDescription2EXT::default()
+                                .location(a.location)
+                                .binding(a.binding)
+                                .format(a.format)
+                                .offset(a.offset);
+                        }
+                        v.cmd_set_vertex_input(cmd, &bindings[..nb], &attributes[..na]);
                     }
                 }
                 // Set with the buffers below.
@@ -297,23 +398,73 @@ pub unsafe fn record(
         // With `VERTEX_INPUT_BINDING_STRIDE` the strides are set here;
         // with `VERTEX_INPUT_EXT` they were set above and none is given.
         let with_strides = states.contains(&S::VERTEX_INPUT_BINDING_STRIDE);
-        for (first, run) in vertex_buffer_runs(draw.vertex_buffers, f.null_descriptor) {
-            let buffers: Vec<vk::Buffer> = run.iter().map(|b| b.buffer).collect();
-            let offsets: Vec<u64> = run.iter().map(|b| b.offset).collect();
-            let sizes: Vec<u64> = run.iter().map(|b| b.size).collect();
-            let strides: Vec<u64> = run.iter().map(|b| b.stride).collect();
-            // SAFETY: the caller's word; the slices live across the call.
+        let mut buffers = [vk::Buffer::null(); SLOTS];
+        let mut offsets = [0u64; SLOTS];
+        let mut sizes = [0u64; SLOTS];
+        let mut strides = [0u64; SLOTS];
+        for_each_run(draw.vertex_buffers, f.null_descriptor, |first, run| {
+            let n = run.len().min(SLOTS);
+            for (i, b) in run.iter().take(n).enumerate() {
+                buffers[i] = b.buffer;
+                offsets[i] = b.offset;
+                sizes[i] = b.size;
+                strides[i] = b.stride;
+            }
+            // SAFETY: the caller's word; the arrays live across the call.
             unsafe {
                 d.cmd_bind_vertex_buffers2(
                     cmd,
                     first,
-                    &buffers,
-                    &offsets,
-                    Some(sizes.as_slice()),
-                    with_strides.then_some(strides.as_slice()),
+                    &buffers[..n],
+                    &offsets[..n],
+                    Some(&sizes[..n]),
+                    with_strides.then_some(&strides[..n]),
                 )
             };
+        });
+    }
+}
+
+/// Calls `bind` with each run of [`vertex_buffer_runs`], without making
+/// the list: a run is given on the stack.
+fn for_each_run(
+    buffers: &[VertexBuffer],
+    null_descriptor: bool,
+    mut bind: impl FnMut(u32, &[VertexBuffer]),
+) {
+    let mut run = [VertexBuffer {
+        buffer: vk::Buffer::null(),
+        offset: 0,
+        size: 0,
+        stride: 0,
+    }; SLOTS];
+    let mut n = 0;
+    let mut first = 0u32;
+    for (slot, b) in buffers.iter().take(SLOTS).enumerate() {
+        let slot = slot as u32;
+        if b.buffer == vk::Buffer::null() && !null_descriptor {
+            if n > 0 {
+                bind(first, &run[..n]);
+            }
+            n = 0;
+            continue;
         }
+        if n == 0 {
+            first = slot;
+        }
+        run[n] = if b.buffer == vk::Buffer::null() {
+            VertexBuffer {
+                offset: 0,
+                size: vk::WHOLE_SIZE,
+                ..*b
+            }
+        } else {
+            *b
+        };
+        n += 1;
+    }
+    if n > 0 {
+        bind(first, &run[..n]);
     }
 }
 
@@ -384,6 +535,25 @@ mod tests {
             [(0, 1), (2, 1)]
         );
         assert_eq!(without[1].1[0].buffer, vk::Handle::from_raw(2));
+        // The runs bound are the same, made on the stack.
+        for null_descriptor in [true, false] {
+            let mut runs = Vec::new();
+            for_each_run(&list, null_descriptor, |first, run| {
+                runs.push((first, run.to_vec()))
+            });
+            assert_eq!(runs, vertex_buffer_runs(&list, null_descriptor));
+        }
+    }
+
+    #[test]
+    fn every_state_has_a_bit_of_its_own_and_unknown_ones_share_the_last() {
+        for (i, &k) in KNOWN.iter().enumerate() {
+            assert_eq!(state_bit(k), 1 << i);
+        }
+        let all = states_of(&KNOWN);
+        assert_eq!(all.count_ones() as usize, KNOWN.len());
+        assert_eq!(all & (1 << 63), 0);
+        assert_eq!(state_bit(vk::DynamicState::LOGIC_OP_EXT), 1 << 63);
     }
 
     #[test]

@@ -234,6 +234,10 @@ pub type Summary = Vec<(Arc<Image>, Vec<(u32, Entry, Layout)>)>;
 pub struct Tracker {
     images: HashMap<usize, Touched>,
     written: std::collections::HashSet<(usize, u32)>,
+    /// Of them, those whose pending write is the store of a rendering
+    /// scope ([`Tracker::drew`]): ordered for the next scope on them by a
+    /// barrier between attachment stages alone.
+    drawn: std::collections::HashSet<(usize, u32)>,
 }
 
 fn key(image: &Arc<Image>) -> usize {
@@ -291,6 +295,7 @@ impl Tracker {
         let mut out = Vec::new();
         for unit in units {
             self.written.remove(&(k, unit));
+            self.drawn.remove(&(k, unit));
             let Some(u) = t.units.get_mut(unit as usize) else {
                 continue;
             };
@@ -403,6 +408,7 @@ impl Tracker {
         // that keeps the layout.
         let k = key(image);
         for &unit in units {
+            self.drawn.remove(&(k, unit));
             if self.written.remove(&(k, unit)) && !before.iter().any(|m| m.unit == unit) {
                 before.push(Move {
                     unit,
@@ -414,15 +420,42 @@ impl Tracker {
         (layout, before, after)
     }
 
+    /// Whether a command of the list wrote `unit` of `image` and no
+    /// barrier ordered it since.
+    pub fn is_written(&self, image: &Arc<Image>, unit: u32) -> bool {
+        self.written.contains(&(key(image), unit))
+    }
+
     /// Notes that a command wrote `units` of `image`; `after` the moves
     /// recorded after it, which order it already.
     pub fn wrote(&mut self, image: &Arc<Image>, units: &[u32], after: &[Move]) {
         let k = key(image);
         for &unit in units {
+            self.drawn.remove(&(k, unit));
             if !after.iter().any(|m| m.unit == unit) {
                 self.written.insert((k, unit));
             }
         }
+    }
+
+    /// [`Tracker::wrote`] for the store of a rendering scope's attachment.
+    pub fn drew(&mut self, image: &Arc<Image>, units: &[u32], after: &[Move]) {
+        self.wrote(image, units, after);
+        let k = key(image);
+        for &unit in units {
+            if self.written.contains(&(k, unit)) {
+                self.drawn.insert((k, unit));
+            }
+        }
+    }
+
+    /// Whether every write pending on `units` of `image` is a rendering
+    /// scope's store ([`Tracker::drew`]); true where none is pending.
+    pub fn only_drawn(&self, image: &Arc<Image>, units: &[u32]) -> bool {
+        let k = key(image);
+        units
+            .iter()
+            .all(|&u| !self.written.contains(&(k, u)) || self.drawn.contains(&(k, u)))
     }
 
     /// Tells the list that commands recorded by someone else moved `units`
@@ -445,6 +478,7 @@ impl Tracker {
     /// recording.
     pub fn finish(&mut self) -> Summary {
         self.written.clear();
+        self.drawn.clear();
         self.images
             .drain()
             .map(|(_, t)| {
@@ -464,6 +498,7 @@ impl Tracker {
     pub fn clear(&mut self) {
         self.images.clear();
         self.written.clear();
+        self.drawn.clear();
     }
 }
 
@@ -547,7 +582,16 @@ pub fn barriers(
                     base_mip_level: mip,
                     level_count: mips,
                     base_array_layer: layer,
-                    layer_count: layers,
+                    // A 3D image's one layer is all its depth slices, which
+                    // only `VK_REMAINING_ARRAY_LAYERS` says alike with and
+                    // without maintenance9 (with it, a count of 1 on a
+                    // `2D_ARRAY_COMPATIBLE` image is one slice: the
+                    // validation layer warns of the difference).
+                    layer_count: if image.ty == vk::ImageType::TYPE_3D {
+                        vk::REMAINING_ARRAY_LAYERS
+                    } else {
+                        layers
+                    },
                 })
         })
         .collect()
