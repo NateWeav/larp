@@ -326,6 +326,7 @@ impl Instance {
         let mut vrs = vk::PhysicalDeviceFragmentShadingRateFeaturesKHR::default();
         let mut border = vk::PhysicalDeviceCustomBorderColorFeaturesEXT::default();
         let mut clip = vk::PhysicalDeviceDepthClipEnableFeaturesEXT::default();
+        let mut robust2 = vk::PhysicalDeviceRobustness2FeaturesEXT::default();
         let mut features = vk::PhysicalDeviceFeatures2::default()
             .push_next(&mut v11)
             .push_next(&mut v12)
@@ -341,7 +342,8 @@ impl Instance {
             .push_next(&mut rayq)
             .push_next(&mut vrs)
             .push_next(&mut border)
-            .push_next(&mut clip);
+            .push_next(&mut clip)
+            .push_next(&mut robust2);
         // SAFETY: as for the properties.
         unsafe { instance.get_physical_device_features2(physical, &mut features) };
         let f = features.features;
@@ -460,6 +462,10 @@ impl Instance {
             depth_clip_enable: on(ash::ext::depth_clip_enable::NAME, clip.depth_clip_enable),
             conservative_rasterization: has(ash::ext::conservative_rasterization::NAME),
             swapchain: has(ash::khr::swapchain::NAME),
+            separate_depth_stencil_layouts: t(v12.separate_depth_stencil_layouts),
+            null_descriptor: on(ash::ext::robustness2::NAME, robust2.null_descriptor),
+            sampler_mirror_clamp_to_edge: t(v12.sampler_mirror_clamp_to_edge),
+            sampler_filter_minmax: t(v12.sampler_filter_minmax),
         };
 
         // SAFETY: `physical` came from this instance.

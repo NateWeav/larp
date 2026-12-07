@@ -122,7 +122,10 @@ impl Device {
             .buffer_device_address(true)
             .scalar_block_layout(true)
             .draw_indirect_count(true)
-            .shader_float16(c.shader_float16);
+            .shader_float16(c.shader_float16)
+            .separate_depth_stencil_layouts(c.separate_depth_stencil_layouts)
+            .sampler_mirror_clamp_to_edge(c.sampler_mirror_clamp_to_edge)
+            .sampler_filter_minmax(c.sampler_filter_minmax);
         let mut v13 = vk::PhysicalDeviceVulkan13Features::default()
             .dynamic_rendering(true)
             .synchronization2(true)
@@ -173,6 +176,7 @@ impl Device {
             vk::PhysicalDeviceCustomBorderColorFeaturesEXT::default().custom_border_colors(true);
         let mut clip =
             vk::PhysicalDeviceDepthClipEnableFeaturesEXT::default().depth_clip_enable(true);
+        let mut robust2 = vk::PhysicalDeviceRobustness2FeaturesEXT::default().null_descriptor(true);
 
         let priorities = [1.0; 2];
         let queues: Vec<vk::DeviceQueueCreateInfo> = plan
@@ -225,6 +229,9 @@ impl Device {
         }
         if c.depth_clip_enable {
             info = info.push_next(&mut clip);
+        }
+        if c.null_descriptor {
+            info = info.push_next(&mut robust2);
         }
         // SAFETY: `info` and its chain live across the call; every
         // feature asked for was reported by this physical device.
@@ -390,6 +397,7 @@ pub fn extensions(c: &Caps) -> Vec<&'static CStr> {
         &[ash::ext::custom_border_color::NAME],
     );
     add(c.depth_clip_enable, &[ash::ext::depth_clip_enable::NAME]);
+    add(c.null_descriptor, &[ash::ext::robustness2::NAME]);
     add(
         c.conservative_rasterization,
         &[ash::ext::conservative_rasterization::NAME],

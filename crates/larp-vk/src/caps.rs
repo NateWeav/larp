@@ -136,6 +136,15 @@ pub struct Caps {
     pub depth_clip_enable: bool,
     pub conservative_rasterization: bool,
     pub swapchain: bool,
+    /// Depth and stencil planes in layouts of their own (1.2 core,
+    /// optional): a D3D12 barrier on one plane of a depth-stencil texture.
+    pub separate_depth_stencil_layouts: bool,
+    /// `VK_EXT_robustness2`'s `nullDescriptor`: D3D12's null views.
+    pub null_descriptor: bool,
+    /// D3D12's `MIRROR_ONCE` addressing and minimum and maximum filters
+    /// (1.2 core, optional).
+    pub sampler_mirror_clamp_to_edge: bool,
+    pub sampler_filter_minmax: bool,
 }
 
 /// `VK_API_VERSION_1_3`: the oldest version the host runs on.
