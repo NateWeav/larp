@@ -12,11 +12,13 @@
 //!   aspects and how a shader reads it.
 //! * [`state`]: blend, rasterizer, depth-stencil, topology, input layout,
 //!   samplers, viewports and barriers.
+//! * [`root`]: the serialized root signature parsed.
 //! * [`footprint`]: `GetCopyableFootprints` and
 //!   `GetResourceAllocationInfo` as arithmetic.
 
 pub mod footprint;
 pub mod format;
+pub mod root;
 pub mod state;
 
 /// An `f32` compared and hashed by its bits, so a description holding
