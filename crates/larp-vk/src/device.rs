@@ -98,7 +98,12 @@ impl Device {
         let mut v13 = vk::PhysicalDeviceVulkan13Features::default()
             .dynamic_rendering(true)
             .synchronization2(true)
-            .maintenance4(true);
+            .maintenance4(true)
+            // Required of every 1.3 device: the console's shaders are
+            // written for 64 lanes and a pipeline asks for them
+            // (`pipeline`, `requiredSubgroupSize`).
+            .subgroup_size_control(true)
+            .compute_full_subgroups(true);
         let mut gpl = vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT::default()
             .graphics_pipeline_library(true);
         let mut eds2 = vk::PhysicalDeviceExtendedDynamicState2FeaturesEXT::default()
