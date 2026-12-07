@@ -14,7 +14,8 @@
 //! # The pass ([`record`])
 //!
 //! NVIDIA's sources (Image Scaling SDK 1.0.3, MIT: `nis/LICENSE.txt`),
-//! unchanged, `NVSharpen` with the options NVIDIA's `NISOptimizer` gives
+//! unchanged but for a guard around the main file's resources, which we
+//! declare for either host (`hlsl/nis_root.hlsli`, `crate::shaders`), `NVSharpen` with the options NVIDIA's `NISOptimizer` gives
 //! sharpening alone on its own cards (DLSS runs on no other), compiled by
 //! `D3DCompile` at the first pass (`crate::host::compile`, cs_5_1; NIS's
 //! HLSL 5 path takes both compilers it may be, Microsoft's and Wine's
@@ -73,11 +74,14 @@ pub fn strength() -> f32 {
 }
 
 const NIS_MAIN: &str = include_str!("nis/NIS_Main.hlsl");
+/// The header of our passes (`crate::shaders`) and NIS's resources declared through it, for either host: NIS's main
+/// file skips its own declarations after these (`NIS_RESOURCES_DECLARED`).
+const NIS_ROOT: &str = concat!(include_str!("hlsl/larp.hlsli"), include_str!("hlsl/nis_root.hlsli"));
 const NIS_SCALER: &str = include_str!("nis/NIS_Scaler.h");
 
 /// `NISOptimizer` (`NIS_Config.h`) for sharpening alone on NVIDIA's cards:
 /// 32 by 32 pixels to a group of 128 threads.
-const BLOCK: u32 = 32;
+pub(crate) const BLOCK: u32 = 32;
 const THREADS: u32 = 128;
 
 /// Views in our heap, used as a ring: a pass writes two (our texture's
@@ -110,7 +114,7 @@ fn give_up(why: String) {
 #[repr(C)]
 #[derive(Clone, Copy)]
 #[allow(dead_code)]
-struct Config {
+pub(crate) struct Config {
     detect_ratio: f32,
     detect_thres: f32,
     min_contrast_ratio: f32,
@@ -137,7 +141,7 @@ const _: () = assert!(CONSTANTS == 28);
 
 /// `NVSharpenUpdateConfig` (`NIS_Config.h`) for the whole of a `width` x
 /// `height` texture, sharpness `sharpness`, linear HDR (`hdr`) or SDR.
-fn config(sharpness: f32, width: u32, height: u32, hdr: bool) -> Config {
+pub(crate) fn config(sharpness: f32, width: u32, height: u32, hdr: bool) -> Config {
     let slider = sharpness.clamp(0.0, 1.0) - 0.5;
     // Different scales below and above the middle: 0 sharpens nothing, 1
     // not too much.
@@ -182,16 +186,18 @@ fn config(sharpness: f32, width: u32, height: u32, hdr: bool) -> Config {
     }
 }
 
-/// The shader's source: NIS's options ahead of its main file, its header
-/// in the place the main file includes it.
-fn source(hdr: bool) -> String {
+/// The shader's source: NIS's options, our header and NIS's resources
+/// declared through it ([`NIS_ROOT`]), NIS's main file, its header in the
+/// place the main file includes it. `build.rs` puts the same together for
+/// the Vulkan host.
+pub(crate) fn source(hdr: bool) -> String {
     let options = format!(
         "#define NIS_SCALER 0\n#define NIS_HDR_MODE {}\n#define NIS_CLAMP_OUTPUT {}\n#define NIS_BLOCK_WIDTH {BLOCK}\n\
          #define NIS_BLOCK_HEIGHT {BLOCK}\n#define NIS_THREAD_GROUP_SIZE {THREADS}\n",
         u8::from(hdr),
         u8::from(!hdr)
     );
-    options + &NIS_MAIN.replacen("#include \"NIS_Scaler.h\"", NIS_SCALER, 1)
+    options + NIS_ROOT + &NIS_MAIN.replacen("#include \"NIS_Scaler.h\"", NIS_SCALER, 1)
 }
 
 /// What the pass records with: the heap of its views, the root signature,
@@ -219,60 +225,82 @@ fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
         .as_ref()
 }
 
+/// The pass's root signature: NISConfig's constants at b0, a table of t0
+/// then u0, and NIS's `samplerLinearClamp` at s0.
+pub(crate) fn root_signature(device: &ID3D12Device) -> windows::core::Result<ID3D12RootSignature> {
+    let range = |kind, at| D3D12_DESCRIPTOR_RANGE {
+        RangeType: kind,
+        NumDescriptors: 1,
+        BaseShaderRegister: 0,
+        RegisterSpace: 0,
+        OffsetInDescriptorsFromTableStart: at,
+    };
+    // t0, then u0.
+    let ranges = [range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 0), range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1)];
+    let params = [
+        crate::host::root_param_constants(0, CONSTANTS),
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
+                    NumDescriptorRanges: ranges.len() as u32,
+                    pDescriptorRanges: ranges.as_ptr(),
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+    ];
+    // s0: NIS's `samplerLinearClamp`.
+    let sampler = D3D12_STATIC_SAMPLER_DESC {
+        Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
+        AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        ComparisonFunc: D3D12_COMPARISON_FUNC_NEVER,
+        MaxLOD: f32::MAX,
+        ShaderRegister: 0,
+        RegisterSpace: 0,
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        ..Default::default()
+    };
+    let desc = D3D12_ROOT_SIGNATURE_DESC {
+        NumParameters: params.len() as u32,
+        pParameters: params.as_ptr(),
+        NumStaticSamplers: 1,
+        pStaticSamplers: &sampler,
+        Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+    };
+    // SAFETY: the description points at the live parameters, ranges and
+    // sampler; the blob's bytes are used before it is dropped.
+    unsafe {
+        let mut blob: Option<windows::Win32::Graphics::Direct3D::ID3DBlob> = None;
+        D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None)?;
+        let blob = blob.ok_or_else(windows::core::Error::empty)?;
+        let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+        device.CreateRootSignature(0, bytes)
+    }
+}
+
+/// The pipeline of the linear HDR mode (`hdr`) or the SDR one on `device`
+/// with `root`, from the SPIR-V built in on the Vulkan host (`vulkan`).
+pub(crate) fn pipeline(
+    device: &ID3D12Device,
+    root: &ID3D12RootSignature,
+    vulkan: bool,
+    hdr: bool,
+) -> windows::core::Result<ID3D12PipelineState> {
+    use windows::core::s;
+    let name = if hdr { "nis_hdr" } else { "nis_sdr" };
+    let code = crate::shaders::code(vulkan, name, || crate::host::compile(&source(hdr), s!("main"), s!("cs_5_1")))?;
+    crate::host::compute_pipeline(device, root, &code)
+}
+
 impl Pass {
     fn new(device: &ID3D12Device) -> windows::core::Result<Pass> {
         let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-        let range = |kind, at| D3D12_DESCRIPTOR_RANGE {
-            RangeType: kind,
-            NumDescriptors: 1,
-            BaseShaderRegister: 0,
-            RegisterSpace: 0,
-            OffsetInDescriptorsFromTableStart: at,
-        };
-        // t0, then u0.
-        let ranges = [range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 0), range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1)];
-        let params = [
-            crate::host::root_param_constants(0, CONSTANTS),
-            D3D12_ROOT_PARAMETER {
-                ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
-                Anonymous: D3D12_ROOT_PARAMETER_0 {
-                    DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
-                        NumDescriptorRanges: ranges.len() as u32,
-                        pDescriptorRanges: ranges.as_ptr(),
-                    },
-                },
-                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
-            },
-        ];
-        // s0: NIS's `samplerLinearClamp`.
-        let sampler = D3D12_STATIC_SAMPLER_DESC {
-            Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
-            AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
-            AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
-            AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
-            ComparisonFunc: D3D12_COMPARISON_FUNC_NEVER,
-            MaxLOD: f32::MAX,
-            ShaderRegister: 0,
-            RegisterSpace: 0,
-            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
-            ..Default::default()
-        };
-        let desc = D3D12_ROOT_SIGNATURE_DESC {
-            NumParameters: params.len() as u32,
-            pParameters: params.as_ptr(),
-            NumStaticSamplers: 1,
-            pStaticSamplers: &sampler,
-            Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
-        };
-        // SAFETY: the description points at the live parameters, ranges and
-        // sampler; the blob's bytes are used before it is dropped; plain
-        // heap creation and queries.
+        let root = root_signature(device)?;
+        // SAFETY: plain heap creation and queries.
         unsafe {
-            let mut blob: Option<windows::Win32::Graphics::Direct3D::ID3DBlob> = None;
-            D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None)?;
-            let blob = blob.ok_or_else(windows::core::Error::empty)?;
-            let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-            let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
             let views: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: kind,
                 NumDescriptors: VIEWS,
@@ -296,24 +324,10 @@ impl Pass {
     fn pipeline(&self, device: &ID3D12Device, hdr: bool) -> Option<&ID3D12PipelineState> {
         self.pipelines[usize::from(hdr)]
             .get_or_init(|| {
-                let made = self.make(device, hdr);
+                let made = pipeline(device, &self.root, crate::host::on_vulkan(), hdr);
                 made.map_err(|e| give_up(format!("its pipeline, HDR {hdr} ({e})"))).ok()
             })
             .as_ref()
-    }
-
-    fn make(&self, device: &ID3D12Device, hdr: bool) -> windows::core::Result<ID3D12PipelineState> {
-        use windows::core::s;
-        let code = crate::host::compile(&source(hdr), s!("main"), s!("cs_5_1"))?;
-        // SAFETY: the description points at the live code and root
-        // signature through the call.
-        unsafe {
-            device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                pRootSignature: std::mem::transmute_copy(&self.root),
-                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
-                ..Default::default()
-            })
-        }
     }
 
     /// Our texture for an output of `desc`: the one there is if it has the

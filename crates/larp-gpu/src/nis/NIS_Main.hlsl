@@ -44,6 +44,9 @@
 #endif
 
 
+// larp: an includer that defines NIS_RESOURCES_DECLARED declares the resources below itself (larp-gpu's sharpen.rs
+// does, through its hlsl/nis_root.hlsli, for D3D12 and for Vulkan).
+#ifndef NIS_RESOURCES_DECLARED
 NIS_BINDING(0) cbuffer cb : register(b0)
 {
     float kDetectRatio;
@@ -95,6 +98,7 @@ NIS_BINDING(3) RWTexture2D<float4> out_texture : register(u0);
 NIS_BINDING(4) Texture2D coef_scaler           : register(t1);
 NIS_BINDING(5) Texture2D coef_usm              : register(t2);
 #endif
+#endif // NIS_RESOURCES_DECLARED
 
 
 

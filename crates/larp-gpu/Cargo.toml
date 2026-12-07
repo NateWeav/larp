@@ -33,12 +33,21 @@ windows = { workspace = true, features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
-# D3D12 Memory Allocator (`d3d12ma/`, `build.rs`).
+# D3D12 Memory Allocator (`d3d12ma/`, `build.rs`); the layer's own passes
+# compiled to SPIR-V where DXC is found, laid out as `larp-bind` says.
 [build-dependencies]
 cc = "1"
+larp-bind.workspace = true
 
 [dev-dependencies]
 larp-shader = { workspace = true, features = ["host"] }
+# The passes' differential tests (`src/shaders/tests.rs`): the Vulkan host, the
+# layout's notes, and the host's tests' harness (`larp-vk/tests/d3d12_common`,
+# which uses naga and windows-core).
+larp-bind.workspace = true
+larp-vk.workspace = true
+naga = { version = "31", features = ["wgsl-in", "glsl-in", "spv-out"] }
+windows-core.workspace = true
 
 [features]
 # Debugging switches (frame capture, the host debug layer, per-draw data).
