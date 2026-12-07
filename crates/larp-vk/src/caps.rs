@@ -224,6 +224,10 @@ pub struct Caps {
     /// `VK_EXT_robustness2`'s `nullDescriptor`: D3D12's null views and
     /// null vertex buffers, which read zeros.
     pub null_descriptor: bool,
+    /// `separateDepthStencilLayouts` (1.2 core, optional): the depth and
+    /// stencil planes of a texture in layouts of their own, as D3D12's
+    /// barriers on one plane of a depth-stencil texture move them.
+    pub separate_depth_stencil_layouts: bool,
     /// Descriptor indexing beyond [`Caps::descriptor_indexing`]'s
     /// required part: updates after bind of texel buffers (both kinds) and
     /// of acceleration structures, a variable count in the last binding,

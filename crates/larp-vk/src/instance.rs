@@ -605,6 +605,7 @@ impl Instance {
             maintenance6: on(ash::khr::maintenance6::NAME, m6.maintenance6),
 
             sampler_mirror_clamp_to_edge: t(v12.sampler_mirror_clamp_to_edge),
+            separate_depth_stencil_layouts: t(v12.separate_depth_stencil_layouts),
             sampler_filter_minmax: t(v12.sampler_filter_minmax),
             custom_border_color: on(
                 ash::ext::custom_border_color::NAME,

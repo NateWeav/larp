@@ -213,6 +213,7 @@ impl Device {
             .shader_int8(c.shader_int8)
             .sampler_mirror_clamp_to_edge(c.sampler_mirror_clamp_to_edge)
             .sampler_filter_minmax(c.sampler_filter_minmax)
+            .separate_depth_stencil_layouts(c.separate_depth_stencil_layouts)
             .shader_buffer_int64_atomics(c.buffer_int64_atomics)
             .shader_shared_int64_atomics(c.shared_int64_atomics)
             .shader_output_layer(c.shader_output_layer)

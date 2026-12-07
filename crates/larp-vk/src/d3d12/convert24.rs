@@ -1,0 +1,504 @@
+//! Depth between `D24_UNORM` and `D32_SFLOAT`, for a `D24_UNORM_S8_UINT`
+//! texture whose image is `D32_SFLOAT_S8_UINT` ([`crate::d3d12::texture`]'s
+//! stand-in, where the driver lacks `D24_UNORM_S8_UINT`, as AMD's do).
+//!
+//! D3D12 copies the depth plane of `D24_UNORM_S8_UINT` through a buffer as
+//! 4 bytes a texel, the 24-bit integer in the low bits
+//! (`D3D12_PLACED_SUBRESOURCE_FOOTPRINT` of `R32_TYPELESS`); the stand-in's
+//! depth aspect is copied as a 32-bit float (`VkBufferImageCopy`,
+//! "Depth/stencil formats"). A copy of it goes through a scratch buffer of
+//! the list's: the title's bytes copied in, converted in place by a compute
+//! shader, copied on; and the other way round. The shader is assembled
+//! here, word by word ([`spirv`]), and reads the scratch buffer by its
+//! device address (a push constant), so it needs no descriptors.
+//!
+//! The conversions are D3D12's: a 24-bit integer `v` is the depth
+//! `v / (2^24 - 1)`, and a depth `d` is `round(clamp(d, 0, 1) * (2^24 - 1))`
+//! rounded to even, which gives every integer back after the float (checked
+//! for all 2^24). Vulkan rounds a division within 2.5 ULP, which loses the
+//! last bit, so the quotient is made exactly: `v / (2^24 - 1)` is
+//! `v * (2^24 + 1) / (2^48 - 1)`, and `v * (2^24 + 1)` as a 64-bit integer
+//! converted to a float (correctly rounded, as Vulkan rounds conversions)
+//! then scaled by `2^-48` (exact) is it, correctly rounded. (`floor(x +
+//! 0.5)` in 32-bit floats does not round-trip either: the half rounds.)
+//!
+//! Lists on a queue family that runs no compute (the copy queue) cannot
+//! convert: such a copy is made unconverted and said at error level.
+
+use std::sync::Arc;
+
+use ash::vk;
+
+use crate::d3d12::core::Core;
+use crate::d3d12::memory::{Kind, Memory};
+use crate::d3d12::resource::Resource;
+use crate::d3d12::texture::{Image, Shared};
+
+/// The conversion's compute pipeline.
+pub struct Converter {
+    layout: vk::PipelineLayout,
+    pipeline: vk::Pipeline,
+}
+
+impl Converter {
+    fn new(core: &Core) -> Option<Self> {
+        let device = core.vk.raw();
+        let code = spirv();
+        let info = vk::ShaderModuleCreateInfo::default().code(&code);
+        // SAFETY: a live device; the code is a whole SPIR-V module.
+        let module = unsafe { device.create_shader_module(&info, None) }.ok()?;
+        let range = [vk::PushConstantRange {
+            stage_flags: vk::ShaderStageFlags::COMPUTE,
+            offset: 0,
+            size: 16,
+        }];
+        let layout_info = vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&range);
+        // SAFETY: a plain creation.
+        let layout = match unsafe { device.create_pipeline_layout(&layout_info, None) } {
+            Ok(l) => l,
+            Err(_) => {
+                // SAFETY: made above, used by nothing.
+                unsafe { device.destroy_shader_module(module, None) };
+                return None;
+            }
+        };
+        let stage = vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::COMPUTE)
+            .module(module)
+            .name(c"main");
+        let info = vk::ComputePipelineCreateInfo::default()
+            .stage(stage)
+            .layout(layout);
+        // SAFETY: a live device; the module and layout match.
+        let made =
+            unsafe { device.create_compute_pipelines(vk::PipelineCache::null(), &[info], None) };
+        // SAFETY: the module is not needed once the pipeline is made.
+        unsafe { device.destroy_shader_module(module, None) };
+        match made {
+            Ok(p) => Some(Self {
+                layout,
+                pipeline: p[0],
+            }),
+            Err(_) => {
+                // SAFETY: made above, used by nothing.
+                unsafe { device.destroy_pipeline_layout(layout, None) };
+                None
+            }
+        }
+    }
+
+    pub fn destroy(self, device: &ash::Device) {
+        // SAFETY: the device's last work is done (the caller retires it).
+        unsafe {
+            device.destroy_pipeline(self.pipeline, None);
+            device.destroy_pipeline_layout(self.layout, None);
+        }
+    }
+}
+
+/// A list's scratch buffer, given back once nothing submitted uses it.
+pub struct Scratch {
+    core: Arc<Core>,
+    buffer: vk::Buffer,
+    memory: Option<Memory>,
+    address: u64,
+}
+
+impl Scratch {
+    fn new(core: &Arc<Core>, size: u64) -> Option<Self> {
+        let (buffer, needs) = core.make_buffer(size, false).ok()?;
+        let device = core.vk.raw();
+        let memory = match core.allocate(needs.size, Kind::Card, needs.memory_type_bits, false) {
+            Ok(m) => m,
+            Err(_) => {
+                // SAFETY: just made, never used.
+                unsafe { device.destroy_buffer(buffer, None) };
+                return None;
+            }
+        };
+        // SAFETY: memory of a type the buffer takes, at 0.
+        if unsafe { device.bind_buffer_memory(buffer, memory.raw, 0) }.is_err() {
+            // SAFETY: just made, never used.
+            unsafe { device.destroy_buffer(buffer, None) };
+            core.free(memory, ());
+            return None;
+        }
+        let info = vk::BufferDeviceAddressInfo::default().buffer(buffer);
+        // SAFETY: a buffer made for device addresses, bound to memory.
+        let address = unsafe { device.get_buffer_device_address(&info) };
+        Some(Self {
+            core: core.clone(),
+            buffer,
+            memory: Some(memory),
+            address,
+        })
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let buffer = self.buffer;
+        self.core.retire(move |device| {
+            // SAFETY: nothing submitted uses it any more.
+            unsafe { device.destroy_buffer(buffer, None) };
+        });
+        if let Some(m) = self.memory.take() {
+            self.core.free(m, ());
+        }
+    }
+}
+
+/// A barrier from `src` work to `dst` work, all their writes and reads.
+fn barrier(
+    device: &ash::Device,
+    command: vk::CommandBuffer,
+    src: vk::PipelineStageFlags2,
+    dst: vk::PipelineStageFlags2,
+) {
+    let b = [vk::MemoryBarrier2::default()
+        .src_stage_mask(src)
+        .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+        .dst_stage_mask(dst)
+        .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)];
+    // SAFETY: recording.
+    unsafe {
+        device.cmd_pipeline_barrier2(command, &vk::DependencyInfo::default().memory_barriers(&b))
+    };
+}
+
+/// The bytes a region covers in its buffer, from its offset.
+fn span(r: &vk::BufferImageCopy) -> (u64, u64, u64, u64) {
+    let row = u64::from(if r.buffer_row_length == 0 {
+        r.image_extent.width
+    } else {
+        r.buffer_row_length
+    }) * 4;
+    let slice = u64::from(if r.buffer_image_height == 0 {
+        r.image_extent.height
+    } else {
+        r.buffer_image_height
+    }) * row;
+    let end = r.buffer_offset
+        + u64::from(r.image_extent.depth - 1) * slice
+        + u64::from(r.image_extent.height - 1) * row
+        + u64::from(r.image_extent.width) * 4;
+    (r.buffer_offset, end, row, slice)
+}
+
+/// A copy of the depth plane between `buffer` and a stand-in `image` in
+/// `layout`, converted on the way (the module's notes). `graphics`: the
+/// list's family runs compute. `scratch` keeps the buffer it goes
+/// through until the list is reset.
+#[allow(clippy::too_many_arguments)]
+pub fn copy(
+    shared: &Shared,
+    device: &ash::Device,
+    command: vk::CommandBuffer,
+    graphics: bool,
+    image: &Image,
+    layout: vk::ImageLayout,
+    buffer: &Resource,
+    regions: &[vk::BufferImageCopy],
+    to_image: bool,
+    scratch: &mut Vec<Scratch>,
+) {
+    let raw = |device: &ash::Device| {
+        // SAFETY: recording; the buffer and image are live, the regions
+        // inside both, the image in `layout`.
+        unsafe {
+            if to_image {
+                device.cmd_copy_buffer_to_image(command, buffer.buffer, image.raw, layout, regions)
+            } else {
+                device.cmd_copy_image_to_buffer(command, image.raw, layout, buffer.buffer, regions)
+            }
+        }
+    };
+    let converter = shared
+        .d24_convert
+        .get_or_init(|| Converter::new(&shared.core));
+    let start = regions.iter().map(|r| span(r).0).min().unwrap_or(0);
+    let end = regions.iter().map(|r| span(r).1).max().unwrap_or(0);
+    let made = (graphics && end > start)
+        .then_some(converter.as_ref())
+        .flatten()
+        .and_then(|c| {
+            Scratch::new(&shared.core, (end - start).next_multiple_of(4)).map(|s| (c, s))
+        });
+    let Some((c, s)) = made else {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::error!(
+                "d3d12 on vulkan: a D24 depth copy not converted (a copy queue, or no scratch \
+                 buffer or converter): its depth is the stand-in's floats (said once)"
+            )
+        });
+        return raw(device);
+    };
+    let shifted: Vec<vk::BufferImageCopy> = regions
+        .iter()
+        .map(|r| vk::BufferImageCopy {
+            buffer_offset: r.buffer_offset - start,
+            ..*r
+        })
+        .collect();
+    let words = ((end - start) / 4) as u32;
+    let convert = |mode: u32| {
+        let mut push = [0u8; 16];
+        push[..8].copy_from_slice(&s.address.to_le_bytes());
+        push[8..12].copy_from_slice(&words.to_le_bytes());
+        push[12..].copy_from_slice(&mode.to_le_bytes());
+        // SAFETY: recording outside a rendering scope; the pipeline and
+        // its layout are live; the scratch buffer holds `words` words.
+        unsafe {
+            device.cmd_bind_pipeline(command, vk::PipelineBindPoint::COMPUTE, c.pipeline);
+            device.cmd_push_constants(command, c.layout, vk::ShaderStageFlags::COMPUTE, 0, &push);
+            device.cmd_dispatch(command, words.div_ceil(64), 1, 1);
+        }
+    };
+    let (copy, compute) = (
+        vk::PipelineStageFlags2::ALL_TRANSFER,
+        vk::PipelineStageFlags2::COMPUTE_SHADER,
+    );
+    if to_image {
+        let whole = [vk::BufferCopy {
+            src_offset: start,
+            dst_offset: 0,
+            size: end - start,
+        }];
+        // SAFETY: recording; both buffers live, the range inside both.
+        unsafe { device.cmd_copy_buffer(command, buffer.buffer, s.buffer, &whole) };
+        barrier(device, command, copy, compute);
+        convert(0);
+        barrier(device, command, compute, copy);
+        // SAFETY: as `raw`, from the scratch buffer.
+        unsafe { device.cmd_copy_buffer_to_image(command, s.buffer, image.raw, layout, &shifted) };
+    } else {
+        // SAFETY: as `raw`, to the scratch buffer.
+        unsafe { device.cmd_copy_image_to_buffer(command, image.raw, layout, s.buffer, &shifted) };
+        barrier(device, command, copy, compute);
+        convert(1);
+        barrier(device, command, compute, copy);
+        // Back row by row: the title's bytes between rows stay its own.
+        let mut rows = Vec::new();
+        for r in regions {
+            let (at, _, row, slice) = span(r);
+            for z in 0..u64::from(r.image_extent.depth) {
+                for y in 0..u64::from(r.image_extent.height) {
+                    let o = at + z * slice + y * row;
+                    rows.push(vk::BufferCopy {
+                        src_offset: o - start,
+                        dst_offset: o,
+                        size: u64::from(r.image_extent.width) * 4,
+                    });
+                }
+            }
+        }
+        // SAFETY: recording; both buffers live, every row inside both.
+        unsafe { device.cmd_copy_buffer(command, s.buffer, buffer.buffer, &rows) };
+    }
+    scratch.push(s);
+}
+
+/// The conversion shader, as SPIR-V 1.5 words:
+///
+/// ```glsl
+/// layout(local_size_x = 64) in;
+/// layout(push_constant) uniform P { uint64_t address; uint count; uint mode; };
+/// void main() {
+///     uint i = gl_GlobalInvocationID.x;
+///     if (i < count) {
+///         uint* p = (uint*)(address + i * 4);   // a physical storage pointer
+///         uint w = *p;
+///         uint to_float = floatBitsToUint(float(uint64_t(w & 0xffffff) * 16777217ul) * 0x1p-48);
+///         uint to_unorm = uint(roundEven(nclamp(uintBitsToFloat(w), 0.0, 1.0) * 16777215.0));
+///         *p = mode == 0 ? to_float : to_unorm;
+///     }
+/// }
+/// ```
+pub fn spirv() -> Vec<u32> {
+    let mut w = Words::default();
+    // Ids.
+    let [glsl, main, gid, pc] = [1, 2, 3, 4];
+    let [
+        void,
+        func,
+        uint,
+        ulong,
+        float,
+        boolean,
+        v3,
+        p_in_v3,
+        pc_struct,
+        p_pc,
+    ] = [10, 11, 12, 13, 14, 15, 16, 17, 18, 19];
+    let [p_pc_ulong, p_pc_uint, p_psb, p_in_uint] = [20, 21, 22, 23];
+    let [c0, c1, c2, c4l, mask, fmax, f0, f1] = [30, 31, 32, 33, 34, 35, 36, 37];
+    let [entry, body, end] = [40, 41, 42];
+    let [
+        gidp,
+        x,
+        cntp,
+        cnt,
+        inb,
+        addrp,
+        addr,
+        x64,
+        off,
+        a,
+        p,
+        w_,
+        modep,
+        mode,
+    ] = [50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63];
+    let [low, lf, fl, fw, wf, cl, sc, rd, uw, isz, out, low64, q] =
+        [70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82];
+    let [c_q, c_scale] = [38, 39];
+    let bound = 100;
+    w.0 = vec![0x0723_0203, 0x0001_0500, 0, bound, 0];
+    w.op(17, &[1]); // OpCapability Shader
+    w.op(17, &[11]); // OpCapability Int64
+    w.op(17, &[5347]); // OpCapability PhysicalStorageBufferAddresses
+    w.op_str(11, &[glsl], "GLSL.std.450", &[]); // OpExtInstImport
+    w.op(14, &[5348, 1]); // OpMemoryModel PhysicalStorageBuffer64 GLSL450
+    w.op_str(15, &[5, main], "main", &[gid, pc]); // OpEntryPoint GLCompute
+    w.op(16, &[main, 17, 64, 1, 1]); // OpExecutionMode LocalSize
+    w.op(71, &[gid, 11, 28]); // OpDecorate BuiltIn GlobalInvocationId
+    w.op(71, &[pc_struct, 2]); // OpDecorate Block
+    w.op(72, &[pc_struct, 0, 35, 0]); // OpMemberDecorate Offset
+    w.op(72, &[pc_struct, 1, 35, 8]);
+    w.op(72, &[pc_struct, 2, 35, 12]);
+    w.op(19, &[void]);
+    w.op(33, &[func, void]);
+    w.op(21, &[uint, 32, 0]);
+    w.op(21, &[ulong, 64, 0]);
+    w.op(22, &[float, 32]);
+    w.op(20, &[boolean]);
+    w.op(23, &[v3, uint, 3]);
+    w.op(32, &[p_in_v3, 1, v3]); // Input
+    w.op(30, &[pc_struct, ulong, uint, uint]);
+    w.op(32, &[p_pc, 9, pc_struct]); // PushConstant
+    w.op(32, &[p_pc_ulong, 9, ulong]);
+    w.op(32, &[p_pc_uint, 9, uint]);
+    w.op(32, &[p_psb, 5349, uint]); // PhysicalStorageBuffer
+    w.op(32, &[p_in_uint, 1, uint]);
+    w.op(43, &[uint, c0, 0]);
+    w.op(43, &[uint, c1, 1]);
+    w.op(43, &[uint, c2, 2]);
+    w.op(43, &[ulong, c4l, 4, 0]);
+    w.op(43, &[uint, mask, 0x00ff_ffff]);
+    w.op(43, &[float, fmax, 16_777_215f32.to_bits()]);
+    w.op(43, &[float, f0, 0f32.to_bits()]);
+    w.op(43, &[float, f1, 1f32.to_bits()]);
+    w.op(43, &[ulong, c_q, (1 << 24) + 1, 0]);
+    w.op(43, &[float, c_scale, (2f32).powi(-48).to_bits()]);
+    w.op(59, &[p_in_v3, gid, 1]); // OpVariable Input
+    w.op(59, &[p_pc, pc, 9]); // OpVariable PushConstant
+    w.op(54, &[void, main, 0, func]); // OpFunction
+    w.op(248, &[entry]);
+    w.op(65, &[p_in_uint, gidp, gid, c0]); // OpAccessChain
+    w.op(61, &[uint, x, gidp]); // OpLoad
+    w.op(65, &[p_pc_uint, cntp, pc, c1]);
+    w.op(61, &[uint, cnt, cntp]);
+    w.op(176, &[boolean, inb, x, cnt]); // OpULessThan
+    w.op(247, &[end, 0]); // OpSelectionMerge
+    w.op(250, &[inb, body, end]); // OpBranchConditional
+    w.op(248, &[body]);
+    w.op(65, &[p_pc_ulong, addrp, pc, c0]);
+    w.op(61, &[ulong, addr, addrp]);
+    w.op(113, &[ulong, x64, x]); // OpUConvert
+    w.op(132, &[ulong, off, x64, c4l]); // OpIMul
+    w.op(128, &[ulong, a, addr, off]); // OpIAdd
+    w.op(120, &[p_psb, p, a]); // OpConvertUToPtr
+    w.op(61, &[uint, w_, p, 2, 4]); // OpLoad Aligned 4
+    w.op(65, &[p_pc_uint, modep, pc, c2]);
+    w.op(61, &[uint, mode, modep]);
+    w.op(199, &[uint, low, w_, mask]); // OpBitwiseAnd
+    w.op(113, &[ulong, low64, low]); // OpUConvert
+    w.op(132, &[ulong, q, low64, c_q]); // OpIMul
+    w.op(112, &[float, lf, q]); // OpConvertUToF
+    w.op(133, &[float, fl, lf, c_scale]); // OpFMul
+    w.op(124, &[uint, fw, fl]); // OpBitcast
+    w.op(124, &[float, wf, w_]);
+    w.op(12, &[float, cl, glsl, 81, wf, f0, f1]); // NClamp
+    w.op(133, &[float, sc, cl, fmax]); // OpFMul
+    w.op(12, &[float, rd, glsl, 2, sc]); // RoundEven
+    w.op(109, &[uint, uw, rd]); // OpConvertFToU
+    w.op(170, &[boolean, isz, mode, c0]); // OpIEqual
+    w.op(169, &[uint, out, isz, fw, uw]); // OpSelect
+    w.op(62, &[p, out, 2, 4]); // OpStore Aligned 4
+    w.op(249, &[end]); // OpBranch
+    w.op(248, &[end]);
+    w.op(253, &[]); // OpReturn
+    w.op(56, &[]); // OpFunctionEnd
+    w.0
+}
+
+/// SPIR-V words being written.
+#[derive(Default)]
+struct Words(Vec<u32>);
+
+impl Words {
+    fn op(&mut self, code: u32, operands: &[u32]) {
+        self.0.push(((operands.len() as u32 + 1) << 16) | code);
+        self.0.extend_from_slice(operands);
+    }
+
+    /// An instruction with a literal string among its operands: `before`,
+    /// the string (nul-terminated, in words), `after`.
+    fn op_str(&mut self, code: u32, before: &[u32], s: &str, after: &[u32]) {
+        let mut bytes = s.as_bytes().to_vec();
+        bytes.push(0);
+        while !bytes.len().is_multiple_of(4) {
+            bytes.push(0);
+        }
+        let words: Vec<u32> = bytes
+            .chunks(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        let mut operands = before.to_vec();
+        operands.extend(words);
+        operands.extend_from_slice(after);
+        self.op(code, &operands);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_conversion_shader_is_whole_spirv_with_its_bound_above_every_id() {
+        let w = spirv();
+        assert_eq!(w[0], 0x0723_0203);
+        // Every instruction's length adds up to the module's.
+        let mut at = 5;
+        while at < w.len() {
+            let n = (w[at] >> 16) as usize;
+            assert!(n > 0, "an instruction of no words at {at}");
+            at += n;
+        }
+        assert_eq!(at, w.len());
+        // Where the SDK's validator is, it passes the module.
+        let Some(val) = std::env::var_os("VULKAN_SDK")
+            .map(|sdk| std::path::Path::new(&sdk).join("Bin").join("spirv-val.exe"))
+            .filter(|p| p.exists())
+        else {
+            eprintln!("spirv-val not found: the module is not validated");
+            return;
+        };
+        let path = std::env::temp_dir().join(format!("larp-vk-d24-{}.spv", std::process::id()));
+        let bytes: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
+        std::fs::write(&path, bytes).unwrap();
+        let out = std::process::Command::new(val)
+            .args(["--target-env", "vulkan1.3"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            out.status.success(),
+            "spirv-val: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}

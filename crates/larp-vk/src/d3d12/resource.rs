@@ -1,13 +1,16 @@
-//! `ID3D12Resource` for buffers: committed (memory of its own), placed
-//! (in a heap at an offset, aliasing whatever else lies there) and
-//! reserved (tiles bound to heaps by `UpdateTileMappings`).
+//! `ID3D12Resource`: buffers committed (memory of its own), placed (in a
+//! heap at an offset, aliasing whatever else lies there) and reserved
+//! (tiles bound to heaps by `UpdateTileMappings`); textures committed and
+//! placed.
 //!
 //! A buffer is a `VkBuffer` made for every use a D3D12 buffer has
 //! ([`Core::buffer_info`]); its GPU address is its device address. A
-//! texture is the textures part's: making one answers `E_NOTIMPL`.
+//! texture is a `VkImage` ([`crate::d3d12::texture`]), its image views
+//! made as views of it are asked for and destroyed with it. Reserved
+//! textures are not made (`E_NOTIMPL`).
 
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 
 use ash::vk;
 use windows::Win32::Foundation::E_INVALIDARG;
@@ -19,6 +22,7 @@ use crate::d3d12::core::Core;
 use crate::d3d12::device::Device;
 use crate::d3d12::memory::{self, Heap, Memory};
 use crate::d3d12::object::{Base, device_child, stub};
+use crate::d3d12::texture::{self, Image};
 
 /// D3D12's tile: 64 KiB (`D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES`).
 pub const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
@@ -53,6 +57,11 @@ pub struct Resource {
     /// `Map`s not yet `Unmap`ped. The memory stays mapped regardless
     /// ([`crate::d3d12::memory`]); the count is kept as D3D12 keeps it.
     maps: AtomicU32,
+    /// A texture's image; `None` for a buffer.
+    pub image: Option<Arc<Image>>,
+    /// Classic descriptor mode: buffer views of typed views of a buffer,
+    /// by format, offset and range; destroyed with it.
+    texel_views: Mutex<Vec<((i32, u64, u64), vk::BufferView)>>,
 }
 
 // SAFETY: `ptr` points into memory mapped for the buffer's life; writes
@@ -125,7 +134,7 @@ pub fn allocation_info(desc: &D3D12_RESOURCE_DESC1) -> D3D12_RESOURCE_ALLOCATION
 
 impl Core {
     /// A buffer of `size` bytes and what its memory must be.
-    fn make_buffer(
+    pub(crate) fn make_buffer(
         &self,
         size: u64,
         sparse: bool,
@@ -158,8 +167,14 @@ impl Resource {
     ) -> Self {
         let address = device.core.address(buffer);
         crate::d3d12::query::addresses::note(&device.core.vk, address, desc.Width, buffer);
+        let base = Base::default();
+        base.show_as(
+            &device.core.vk,
+            vk::ObjectType::BUFFER,
+            vk::Handle::as_raw(buffer),
+        );
         Self {
-            base: Base::default(),
+            base,
             device: device.clone(),
             desc: normal(desc),
             address,
@@ -167,7 +182,182 @@ impl Resource {
             ptr,
             place,
             maps: AtomicU32::new(0),
+            image: None,
+            texel_views: Mutex::default(),
         }
+    }
+
+    /// A texture over `image`, of `plan`.
+    fn texture(
+        device: &ComObject<Device>,
+        plan: &texture::Plan,
+        image: vk::Image,
+        place: Place,
+    ) -> Self {
+        let separate = device.textures.separate_planes;
+        let base = Base::default();
+        base.show_as(
+            &device.core.vk,
+            vk::ObjectType::IMAGE,
+            vk::Handle::as_raw(image),
+        );
+        Self {
+            base,
+            device: device.clone(),
+            desc: plan.desc,
+            buffer: vk::Buffer::null(),
+            address: 0,
+            ptr: std::ptr::null_mut(),
+            place,
+            maps: AtomicU32::new(0),
+            image: Some(Arc::new(Image::new(image, plan, separate))),
+            texel_views: Mutex::default(),
+        }
+    }
+
+    /// Makes `plan`'s image, `E_INVALIDARG` where the driver will not.
+    fn make_image(core: &Core, plan: &texture::Plan) -> Result<vk::Image, HRESULT> {
+        let mut families = Vec::new();
+        let mut formats = vk::ImageFormatListCreateInfo::default();
+        let info = texture::create_info(core, plan, &mut families, &mut formats);
+        // SAFETY: a live device; `plan` checked the description with the
+        // driver.
+        unsafe { core.vk.raw().create_image(&info, None) }.map_err(|r| core.failed(r))
+    }
+
+    /// A committed texture: memory of its own of the kind `props` names
+    /// (D3D12 refuses textures in upload and readback heaps), zeroed
+    /// unless `flags` says not to.
+    pub fn committed_texture(
+        device: &ComObject<Device>,
+        props: &D3D12_HEAP_PROPERTIES,
+        flags: D3D12_HEAP_FLAGS,
+        desc: &D3D12_RESOURCE_DESC1,
+        castable: &[windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT],
+    ) -> windows_core::Result<Self> {
+        if matches!(
+            props.Type,
+            D3D12_HEAP_TYPE_UPLOAD | D3D12_HEAP_TYPE_READBACK
+        ) {
+            return Err(E_INVALIDARG.into());
+        }
+        let core = &device.core;
+        let kind = memory::kind(props, core.memory.uma)?;
+        let plan = texture::plan(&device.textures, desc, castable)?;
+        let image = Self::make_image(core, &plan)?;
+        // SAFETY: the image was just made.
+        let needs = unsafe { core.vk.raw().get_image_memory_requirements(image) };
+        let zeroed = (flags & D3D12_HEAP_FLAG_CREATE_NOT_ZEROED).0 == 0;
+        let made = core
+            .allocate(needs.size, kind, needs.memory_type_bits, zeroed)
+            .and_then(|memory| {
+                // SAFETY: memory of a type the image takes, at 0.
+                unsafe { core.vk.raw().bind_image_memory(image, memory.raw, 0) }
+                    .map(|()| memory)
+                    .map_err(|r| core.failed(r))
+            });
+        let memory = match made {
+            Ok(memory) => memory,
+            Err(e) => {
+                // SAFETY: just made, never used.
+                unsafe { core.vk.raw().destroy_image(image, None) };
+                return Err(e.into());
+            }
+        };
+        let targets = plan.usage.intersects(
+            vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
+        );
+        // The heap D3D12 says a committed texture is in takes textures of
+        // its kind alone.
+        let only = if targets {
+            D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES
+        } else {
+            D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES
+        };
+        Ok(Self::texture(
+            device,
+            &plan,
+            image,
+            Place::Committed {
+                props: memory::normal_properties(props),
+                flags: flags | only,
+                memory: Some(memory),
+            },
+        ))
+    }
+
+    /// A texture placed at `offset` in `heap`: D3D12's rules (a heap that
+    /// takes textures of its kind, the offset a multiple of the texture's
+    /// alignment) and the driver's (a memory type the image takes, the
+    /// image inside the heap).
+    pub fn placed_texture(
+        device: &ComObject<Device>,
+        heap: &ID3D12Heap,
+        offset: u64,
+        desc: &D3D12_RESOURCE_DESC1,
+        castable: &[windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT],
+    ) -> windows_core::Result<Self> {
+        let heap = heap.cast_object::<Heap>().map_err(|_| E_INVALIDARG)?;
+        let core = &device.core;
+        let plan = texture::plan(&device.textures, desc, castable)?;
+        let targets = plan.usage.intersects(
+            vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
+        );
+        let denied = if targets {
+            D3D12_HEAP_FLAG_DENY_RT_DS_TEXTURES
+        } else {
+            D3D12_HEAP_FLAG_DENY_NON_RT_DS_TEXTURES
+        };
+        if (heap.desc.Flags & denied).0 != 0 || !offset.is_multiple_of(plan.alignment) {
+            return Err(E_INVALIDARG.into());
+        }
+        let image = Self::make_image(core, &plan)?;
+        // SAFETY: the image was just made.
+        let needs = unsafe { core.vk.raw().get_image_memory_requirements(image) };
+        let fits = needs.memory_type_bits & (1 << heap.memory_type()) != 0
+            && offset.is_multiple_of(needs.alignment)
+            && offset.saturating_add(needs.size) <= heap.desc.SizeInBytes;
+        // SAFETY: the heap's memory, of a type the image takes, with room.
+        let bound =
+            fits && unsafe { core.vk.raw().bind_image_memory(image, heap.raw, offset) }.is_ok();
+        if !bound {
+            tracing::warn!(
+                offset,
+                size = needs.size,
+                alignment = needs.alignment,
+                heap = heap.desc.SizeInBytes,
+                "d3d12 on vulkan: a placed texture does not fit its heap as Vulkan has it"
+            );
+            // SAFETY: just made, never used.
+            unsafe { core.vk.raw().destroy_image(image, None) };
+            return Err(E_INVALIDARG.into());
+        }
+        Ok(Self::texture(device, &plan, image, Place::Placed { heap }))
+    }
+
+    /// Classic descriptor mode: the buffer view of a typed view of this
+    /// buffer, made once.
+    pub fn texel_view(
+        &self,
+        format: vk::Format,
+        offset: u64,
+        range: u64,
+    ) -> Result<vk::BufferView, String> {
+        let key = (format.as_raw(), offset, range);
+        let mut views = self.texel_views.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, v)) = views.iter().find(|(k, _)| *k == key) {
+            return Ok(*v);
+        }
+        let info = vk::BufferViewCreateInfo::default()
+            .buffer(self.buffer)
+            .format(format)
+            .offset(offset)
+            .range(range);
+        // SAFETY: a live buffer; the range inside it (the caller's check).
+        let view = unsafe { self.device.core.vk.raw().create_buffer_view(&info, None) }
+            .map_err(|e| format!("vkCreateBufferView: {e:?}"))?;
+        views.push((key, view));
+        Ok(view)
     }
 
     /// A committed buffer: memory of its own of the kind `props` names,
@@ -179,7 +369,7 @@ impl Resource {
         desc: &D3D12_RESOURCE_DESC1,
     ) -> windows_core::Result<Self> {
         if !is_buffer(desc)? {
-            return stub!("ID3D12Device::CreateCommittedResource of a texture");
+            return Self::committed_texture(device, props, flags, desc, &[]);
         }
         let core = &device.core;
         let kind = memory::kind(props, core.memory.uma)?;
@@ -227,7 +417,7 @@ impl Resource {
         desc: &D3D12_RESOURCE_DESC1,
     ) -> windows_core::Result<Self> {
         if !is_buffer(desc)? {
-            return stub!("ID3D12Device::CreatePlacedResource of a texture");
+            return Self::placed_texture(device, heap, offset, desc, &[]);
         }
         let heap = heap.cast_object::<Heap>().map_err(|_| E_INVALIDARG)?;
         if !offset.is_multiple_of(TILE)
@@ -406,6 +596,23 @@ impl Drop for Resource {
         let core = self.device.core.clone();
         let private = self.base.take();
         let buffer = self.buffer;
+        let texel_views: Vec<vk::BufferView> = std::mem::take(
+            self.texel_views
+                .get_mut()
+                .unwrap_or_else(|e| e.into_inner()),
+        )
+        .into_iter()
+        .map(|(_, v)| v)
+        .collect();
+        let (image, views) = match &self.image {
+            Some(i) => (
+                i.raw,
+                std::mem::take(&mut *i.views.lock().unwrap_or_else(|e| e.into_inner()))
+                    .into_values()
+                    .collect::<Vec<_>>(),
+            ),
+            None => (vk::Image::null(), Vec::new()),
+        };
         crate::d3d12::query::addresses::forget(&core.vk, self.address, buffer);
         let (memory, heaps) = match &mut self.place {
             Place::Committed { memory, .. } => (memory.take(), Vec::new()),
@@ -424,7 +631,18 @@ impl Drop for Resource {
         core.retire(move |device| {
             // SAFETY: nothing submitted uses them any more.
             unsafe {
-                device.destroy_buffer(buffer, None);
+                for v in texel_views {
+                    device.destroy_buffer_view(v, None);
+                }
+                for v in views {
+                    device.destroy_image_view(v, None);
+                }
+                if image != vk::Image::null() {
+                    device.destroy_image(image, None);
+                }
+                if buffer != vk::Buffer::null() {
+                    device.destroy_buffer(buffer, None);
+                }
                 if let Some(memory) = memory {
                     device.free_memory(memory, None);
                 }

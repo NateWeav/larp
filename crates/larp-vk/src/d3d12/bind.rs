@@ -40,17 +40,14 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail, ensure};
 use ash::vk;
 
-use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG, E_NOTIMPL, RECT};
+use windows::Win32::Foundation::{E_INVALIDARG, RECT};
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY;
 use windows::Win32::Graphics::Direct3D12::*;
-use windows_core::{ComObject, Interface, Ref, implement};
+use windows_core::{ComObject, Interface, Ref};
 
 use crate::convert::layout::StageLayout;
 use crate::d3d12::core::Core;
-use crate::d3d12::device::{DESCRIPTOR_SIZE, Device};
 use crate::d3d12::list::{List, Pool};
-use crate::d3d12::memory::{Kind as MemoryKind, Memory};
-use crate::d3d12::object::{Base, device_child};
 use crate::d3d12::pso::{self, PipelineState};
 use crate::d3d12::root::{self, Kind, Param, RootInfo, TableHeap};
 use crate::pipeline::{AccelerationHeap, DescriptorMode, PipelineLayout};
@@ -118,10 +115,10 @@ pub trait ShaderVisibleHeap {
 /// The heap behind `heap`, where it is a shader-visible heap of ours.
 /// The descriptor heaps part adds its own heap's type here.
 pub fn shader_visible(heap: &ID3D12DescriptorHeap) -> Option<HeapBinding> {
-    if let Ok(h) = heap.cast_object_ref::<StandInHeap>() {
-        return Some(h.binding());
-    }
-    None
+    let h = heap
+        .cast_object_ref::<crate::d3d12::descriptor::DescriptorHeap>()
+        .ok()?;
+    h.slots.visible.then(|| h.binding())
 }
 
 // ---------------------------------------------------------------------
@@ -939,185 +936,6 @@ impl List {
             Ok(())
         });
     }
-}
-
-// ---------------------------------------------------------------------
-// A stand-in heap.
-
-/// A shader-visible view heap of storage-buffer descriptors only, on a
-/// descriptor buffer: what lists bind until the descriptor heaps part
-/// lands, and what its tests bind. Made by [`stand_in_heap`]; slots are
-/// written by [`stand_in_storage_buffer`].
-#[implement(ID3D12DescriptorHeap)]
-pub struct StandInHeap {
-    pub base: Base,
-    pub device: ComObject<Device>,
-    desc: D3D12_DESCRIPTOR_HEAP_DESC,
-    buffer: vk::Buffer,
-    /// Taken by `Drop`.
-    memory: Option<Memory>,
-    address: u64,
-}
-
-// SAFETY: the mapped pointer in `memory` is written only through
-// `stand_in_storage_buffer`, slot by slot, as D3D12 lets descriptors be
-// written from any thread.
-unsafe impl Send for StandInHeap {}
-// SAFETY: as above.
-unsafe impl Sync for StandInHeap {}
-
-impl ShaderVisibleHeap for StandInHeap {
-    fn binding(&self) -> HeapBinding {
-        let accel_own = matches!(
-            self.device.core.engine.heaps().acceleration,
-            AccelerationHeap::Own { .. }
-        );
-        HeapBinding {
-            samplers: false,
-            gpu_start: self.address,
-            increment: u64::from(DESCRIPTOR_SIZE),
-            count: self.desc.NumDescriptors,
-            place: HeapPlace::Buffer {
-                address: self.address,
-                usage: vk::BufferUsageFlags::RESOURCE_DESCRIPTOR_BUFFER_EXT,
-                offset: 0,
-                acceleration: accel_own.then_some(0),
-            },
-        }
-    }
-}
-
-impl Drop for StandInHeap {
-    fn drop(&mut self) {
-        let buffer = self.buffer;
-        let core = &self.device.core;
-        core.retire(move |device| {
-            // SAFETY: no submitted work reads it any more.
-            unsafe { device.destroy_buffer(buffer, None) };
-        });
-        if let Some(memory) = self.memory.take() {
-            core.free(memory, self.base.take());
-        }
-    }
-}
-
-device_child!(StandInHeap_Impl);
-
-impl ID3D12Pageable_Impl for StandInHeap_Impl {}
-
-impl ID3D12DescriptorHeap_Impl for StandInHeap_Impl {
-    fn GetDesc(&self) -> D3D12_DESCRIPTOR_HEAP_DESC {
-        self.desc
-    }
-    fn GetCPUDescriptorHandleForHeapStart(&self) -> D3D12_CPU_DESCRIPTOR_HANDLE {
-        D3D12_CPU_DESCRIPTOR_HANDLE {
-            ptr: self.address as usize,
-        }
-    }
-    fn GetGPUDescriptorHandleForHeapStart(&self) -> D3D12_GPU_DESCRIPTOR_HANDLE {
-        D3D12_GPU_DESCRIPTOR_HANDLE { ptr: self.address }
-    }
-}
-
-/// A [`StandInHeap`] of `count` slots on `device`, which must be ours, in
-/// descriptor buffer mode (`E_NOTIMPL` otherwise).
-pub fn stand_in_heap(
-    device: &ID3D12Device,
-    count: u32,
-) -> windows_core::Result<ID3D12DescriptorHeap> {
-    let device = device
-        .cast_object::<Device>()
-        .map_err(|_| windows_core::Error::from(E_INVALIDARG))?;
-    let core = device.core.clone();
-    let heaps = core.engine.heaps();
-    if heaps.mode != DescriptorMode::Buffer || count > heaps.capacity.views {
-        return Err(E_NOTIMPL.into());
-    }
-    // The whole set, whatever `count` (VUID-vkCmdSetDescriptorBufferOffsetsEXT-pOffsets-08063).
-    let size = heaps.buffer_sizes().0;
-    let raw = core.vk.raw();
-    let info = vk::BufferCreateInfo::default().size(size).usage(
-        vk::BufferUsageFlags::RESOURCE_DESCRIPTOR_BUFFER_EXT
-            | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
-    );
-    // SAFETY: a valid description on a live device.
-    let buffer = unsafe { raw.create_buffer(&info, None) }.map_err(|r| core.failed(r))?;
-    // SAFETY: made above.
-    let needs = unsafe { raw.get_buffer_memory_requirements(buffer) };
-    let memory = match core.allocate(needs.size, MemoryKind::Upload, needs.memory_type_bits, true) {
-        Ok(m) => m,
-        Err(e) => {
-            // SAFETY: made above, used by nothing.
-            unsafe { raw.destroy_buffer(buffer, None) };
-            return Err(e.into());
-        }
-    };
-    // SAFETY: memory of a type the buffer takes, large enough, unbound.
-    if let Err(r) = unsafe { raw.bind_buffer_memory(buffer, memory.raw, 0) } {
-        // SAFETY: as above.
-        unsafe { raw.destroy_buffer(buffer, None) };
-        core.free(memory, ());
-        return Err(core.failed(r).into());
-    }
-    // SAFETY: a buffer made for addresses, in memory allocated for them.
-    let address = unsafe {
-        raw.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer))
-    };
-    let heap: ID3D12DescriptorHeap = StandInHeap {
-        base: Base::default(),
-        device: device.clone(),
-        desc: D3D12_DESCRIPTOR_HEAP_DESC {
-            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-            NumDescriptors: count,
-            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
-            NodeMask: 1,
-        },
-        buffer,
-        memory: Some(memory),
-        address,
-    }
-    .into();
-    Ok(heap)
-}
-
-/// Writes slot `index` of a [`StandInHeap`]: a storage buffer of `size`
-/// bytes at device address `address` (a raw or structured view of our
-/// buffer at that GPU address).
-pub fn stand_in_storage_buffer(
-    heap: &ID3D12DescriptorHeap,
-    index: u32,
-    address: u64,
-    size: u64,
-) -> windows_core::Result<()> {
-    let h = heap
-        .cast_object_ref::<StandInHeap>()
-        .map_err(|_| windows_core::Error::from(E_INVALIDARG))?;
-    if index >= h.desc.NumDescriptors {
-        return Err(E_INVALIDARG.into());
-    }
-    let engine = &h.device.core.engine;
-    let heaps = engine.heaps();
-    let dbuf = engine.descriptor_buffer().ok_or(E_FAIL)?;
-    let kind = larp_bind::HeapKind::StorageBuffer;
-    let mut bytes = vec![0u8; heaps.kind_sizes[kind as usize] as usize];
-    let at = vk::DescriptorAddressInfoEXT::default()
-        .address(address)
-        .range(size);
-    let info = vk::DescriptorGetInfoEXT::default()
-        .ty(crate::pipeline::layout::descriptor_type(kind))
-        .data(vk::DescriptorDataEXT {
-            p_storage_buffer: &at,
-        });
-    // SAFETY: the engine's device; a descriptor of a kind the heap's
-    // mutable list holds, into a buffer of its size.
-    unsafe { dbuf.get_descriptor(&info, &mut bytes) };
-    let memory = h.memory.as_ref().ok_or(E_FAIL)?;
-    let offset = u64::from(index) * heaps.view_stride;
-    // SAFETY: the slot lies in the mapped buffer (a whole set).
-    unsafe {
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), memory.ptr.add(offset as usize), bytes.len())
-    };
-    Ok(())
 }
 
 #[cfg(test)]

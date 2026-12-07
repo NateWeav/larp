@@ -447,31 +447,20 @@ pub fn finish(
         .collect()
 }
 
-/// A shader-visible heap of `n` views on either host: D3D12's own, or on
-/// ours the stand-in until the descriptor heaps part lands (`None` where
-/// the device has no descriptor buffers).
-pub fn view_heap(device: &ID3D12Device, host: Host, n: u32) -> Option<ID3D12DescriptorHeap> {
-    match host {
-        // SAFETY: plain object creation.
-        Host::D3d12 => Some(
-            unsafe {
-                device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                    NumDescriptors: n,
-                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
-                    NodeMask: 0,
-                })
-            }
-            .expect("a view heap"),
-        ),
-        Host::Vulkan => match larp_vk::d3d12::bind::stand_in_heap(device, n) {
-            Ok(h) => Some(h),
-            Err(e) => {
-                eprintln!("skipped on vulkan: no stand-in view heap ({e})");
-                None
-            }
-        },
-    }
+/// A shader-visible heap of `n` views, on either host.
+pub fn view_heap(device: &ID3D12Device, _host: Host, n: u32) -> Option<ID3D12DescriptorHeap> {
+    // SAFETY: plain object creation.
+    Some(
+        unsafe {
+            device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: n,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            })
+        }
+        .expect("a view heap"),
+    )
 }
 
 /// The step between two handles of a view heap.
@@ -497,21 +486,16 @@ pub fn gpu_handle(
 
 /// Puts a structured view of `n` dwords of `b` at slot `slot` of `heap`:
 /// read only (a shader resource view) or written (an unordered access
-/// view). On ours both are a storage buffer by address.
+/// view).
 pub fn put_view(
     device: &ID3D12Device,
-    host: Host,
+    _host: Host,
     heap: &ID3D12DescriptorHeap,
     slot: u32,
     b: &ID3D12Resource,
     n: u32,
     written: bool,
 ) {
-    if host == Host::Vulkan {
-        larp_vk::d3d12::bind::stand_in_storage_buffer(heap, slot, address(b), u64::from(n) * 4)
-            .expect("a view in the stand-in heap");
-        return;
-    }
     // SAFETY: a live heap.
     let start = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
     let cpu = D3D12_CPU_DESCRIPTOR_HANDLE {
