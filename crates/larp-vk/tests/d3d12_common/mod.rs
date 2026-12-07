@@ -74,6 +74,18 @@ pub fn on_vulkan_alone(body: impl FnOnce(ID3D12Device)) {
     );
 }
 
+/// The pipeline engine's choices the tests force: with
+/// `LARP_VK_TEST_DESCRIPTORS=classic`, descriptor sets in place of
+/// descriptor buffers (the path of a device without
+/// `VK_EXT_descriptor_buffer`), so every suite runs on it.
+pub fn engine_options() -> larp_vk::pipeline::EngineOptions {
+    let classic = std::env::var("LARP_VK_TEST_DESCRIPTORS").is_ok_and(|v| v == "classic");
+    larp_vk::pipeline::EngineOptions {
+        descriptors: classic.then_some(larp_vk::pipeline::DescriptorMode::Classic),
+        ..Default::default()
+    }
+}
+
 fn vulkan() -> Option<ID3D12Device> {
     vulkan_with(&larp_vk::vendor::Requirements::default())
 }
@@ -92,6 +104,7 @@ pub fn vulkan_with(requirements: &larp_vk::vendor::Requirements) -> Option<ID3D1
     let options = larp_vk::d3d12::Options {
         validation,
         requirements: requirements.clone(),
+        engine: engine_options(),
         ..Default::default()
     };
     match larp_vk::d3d12::create_device(&options) {

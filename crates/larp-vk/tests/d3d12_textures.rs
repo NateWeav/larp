@@ -1399,6 +1399,13 @@ fn descriptors_copied_into_a_shader_visible_heap_are_the_bytes_written_there_dir
                 at(c0, 0),
                 D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
             );
+            if ours.slot_bytes(10).is_none() {
+                // Descriptor sets (no `VK_EXT_descriptor_buffer`, or the
+                // classic path forced): no bytes to compare; the copies
+                // are checked by what shaders read through them.
+                eprintln!("skipped: the heap holds descriptor sets, not bytes");
+                return;
+            }
             for i in 0..4u32 {
                 let copied = ours.slot_bytes(10 + i).expect("bytes");
                 let direct = ours.slot_bytes(40 + i).expect("bytes");

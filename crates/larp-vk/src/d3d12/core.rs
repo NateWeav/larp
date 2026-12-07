@@ -203,6 +203,13 @@ impl Core {
             },
         )
         .context("the pipeline engine")?;
+        let lost = engine.descriptor_mode().losses(vk.caps());
+        if !lost.is_empty() {
+            tracing::warn!(
+                lost = ?lost,
+                "d3d12 on vulkan: descriptor sets in place of descriptor buffers; not done"
+            );
+        }
         let mut slots = Vec::new();
         let mut graphics = Vec::new();
         let mut copies = None;
