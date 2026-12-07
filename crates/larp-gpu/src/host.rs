@@ -12942,6 +12942,24 @@ pub(crate) fn on_vulkan() -> bool {
     host_api() == HostApi::Vulkan
 }
 
+/// For a vendor feature that is handed a real D3D12 device (DLSS, DLSS
+/// frame generation, Streamline, Reflex, NVAPI, Aftermath, the MFG
+/// unlocker) or has no Vulkan path here yet (AMD FidelityFX): `Some(why)` on
+/// the Vulkan host, where it is off, said once by name; `None` on D3D12.
+/// Chosen by the host, never by the card's vendor.
+pub(crate) fn off_on_vulkan(what: &'static str) -> Option<String> {
+    if !on_vulkan() {
+        return None;
+    }
+    static SAID: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if !said.contains(&what) {
+        said.push(what);
+        tracing::info!("{what}: off on the Vulkan host");
+    }
+    Some("off on the Vulkan host".to_owned())
+}
+
 #[cfg(test)]
 mod host_api_tests {
     use super::{HostApi, host_api_from};

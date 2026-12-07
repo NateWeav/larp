@@ -240,6 +240,9 @@ fn give(wanted: u8) {
 }
 
 fn load() -> Result<Api, String> {
+    if let Some(why) = crate::host::off_on_vulkan("Reflex") {
+        return Err(why);
+    }
     use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
     let host = crate::host::host().ok_or("no host device")?;
     if crate::slfg::reflex_ready() {

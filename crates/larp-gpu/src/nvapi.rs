@@ -154,6 +154,9 @@ pub(crate) fn has_expanded_bar(total: u64) -> bool {
 /// Total bytes of NVAPI CPU-visible video memory reported for `device`, cached once per process.
 /// Opt-in via F10 (`nvapi_cvv = on`) or `LARP_CVV=1`.
 pub(crate) fn cpu_visible_vidmem(device: &ID3D12Device) -> Option<u64> {
+    if crate::host::off_on_vulkan("NVAPI").is_some() {
+        return None;
+    }
     static TOTAL: OnceLock<Option<u64>> = OnceLock::new();
     *TOTAL.get_or_init(|| {
         if !cvv_asked() {

@@ -73,9 +73,16 @@ pub(crate) fn parse_enabled(value: Option<&str>) -> bool {
     value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"))
 }
 
-/// Whether `LARP_MFG_UNLOCKER` is enabled (`1`, `true`, or `on`).
+/// Whether `LARP_MFG_UNLOCKER` is enabled (`1`, `true`, or `on`), on a
+/// host where it can act ([`off_on_host`]).
 pub fn enabled() -> bool {
-    parse_enabled(std::env::var("LARP_MFG_UNLOCKER").ok().as_deref())
+    parse_enabled(std::env::var("LARP_MFG_UNLOCKER").ok().as_deref()) && !off_on_host()
+}
+
+/// Whether the MFG unlocker is off on this run's host: on Vulkan, where the
+/// DLSS frame generation it unlocks is off. Said once.
+pub fn off_on_host() -> bool {
+    crate::host::off_on_vulkan("MFG unlocker").is_some()
 }
 
 /// Records whether an external `mfg\winmm.dll` / `MFGUnlocker.dll` was loaded.

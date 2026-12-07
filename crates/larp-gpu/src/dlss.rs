@@ -919,6 +919,9 @@ fn preset_name(preset: u32) -> String {
 /// there and checks the parameter maps' layout. Ok: the line to print;
 /// Err: why DLSS is not used.
 pub fn prepare() -> Result<String, String> {
+    if let Some(why) = crate::host::off_on_vulkan("DLSS") {
+        return Err(why);
+    }
     let _zone = larp_tracy::zone!("upscaler: prepare");
     let host = crate::host::host().ok_or("no host D3D12 device")?;
     let (module, core) = load_core()?;

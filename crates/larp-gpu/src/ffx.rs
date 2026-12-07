@@ -352,6 +352,10 @@ pub fn provider(library: Library, context: &mut Context) -> Option<String> {
 /// this device; Err: why it is not there. Calling again returns the first
 /// answer.
 pub fn prepare(library: Library) -> Result<String, String> {
+    // Its D3D12 backend takes a D3D12 device; the Vulkan path is to come.
+    if let Some(why) = crate::host::off_on_vulkan("FidelityFX (FSR, FSR frame generation, DittoSR)") {
+        return Err(why);
+    }
     static ANSWER: [OnceLock<Result<String, String>>; 2] = [const { OnceLock::new() }; 2];
     ANSWER[library.index()].get_or_init(|| load(library)).clone()
 }
