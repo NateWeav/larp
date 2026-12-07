@@ -21,6 +21,7 @@
 //! | [`list::List`] | `ID3D12CommandList`, `ID3D12GraphicsCommandList` .. `10` |
 //! | [`memory::Heap`] | `ID3D12Heap`, `ID3D12Heap1` |
 //! | [`resource::Resource`] | `ID3D12Resource` .. `ID3D12Resource2` |
+//! | [`query::QueryHeap`] | `ID3D12QueryHeap` |
 //!
 //! Every one has `ID3D12Object` from [`object::Base`] (name, private
 //! data) and, but the device, `ID3D12DeviceChild` from
@@ -54,6 +55,7 @@ mod format;
 pub mod list;
 pub mod memory;
 pub mod object;
+pub mod query;
 pub mod queue;
 pub mod resource;
 
