@@ -911,15 +911,12 @@ impl Device_Impl {
             h.update(format!("{input:?} {}", d.topology.0).as_bytes());
             let mut bindings = Vec::with_capacity(input.bindings.len());
             for b in &input.bindings {
-                ensure!(
-                    b.divisor == 1,
-                    "input slot {} steps every {} instances: only every instance is supported",
-                    b.binding,
-                    b.divisor
-                );
+                // A step rate other than 1 is the engine's to refuse where
+                // the device has no attribute divisor.
                 bindings.push(pl::VertexBinding {
                     binding: b.binding,
                     rate: b.rate,
+                    divisor: b.divisor,
                 });
             }
             Geometry::Vertex {
@@ -950,21 +947,15 @@ impl Device_Impl {
             None => None,
         };
 
+        // Wireframe and a logic op are the engine's to refuse, where the
+        // device lacks them.
         let r = &d.raster;
-        ensure!(
-            r.polygon_mode == vk::PolygonMode::FILL,
-            "wireframe: the pipeline description has no fill mode"
-        );
         ensure!(
             r.forced_sample_count == 0,
             "a forced sample count of {}",
             r.forced_sample_count
         );
         let blend = cs::blend(&d.blend);
-        ensure!(
-            blend.logic_op.is_none(),
-            "a logic op: the pipeline description has none"
-        );
         let colors = d
             .targets
             .iter()
@@ -1029,6 +1020,12 @@ impl Device_Impl {
                 },
                 depth_clip: r.depth_clip,
                 conservative: r.conservative,
+                polygon_mode: r.polygon_mode,
+                // How lines are drawn is said only where lines are drawn,
+                // so that it parts no pipelines of triangles.
+                line: (r.polygon_mode == vk::PolygonMode::LINE
+                    || cs::topology_class(d.topology) == Some(cs::TopologyClass::Line))
+                .then_some(r.line),
             },
             depth_stencil: pl::DepthStencil {
                 depth_test: depth_on && ds.depth_test,
@@ -1041,6 +1038,7 @@ impl Device_Impl {
             },
             blend: pl::Blend {
                 alpha_to_coverage: blend.alpha_to_coverage,
+                logic_op: blend.logic_op,
                 attachments: colors
                     .iter()
                     .enumerate()

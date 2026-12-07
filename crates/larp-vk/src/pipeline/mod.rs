@@ -24,12 +24,12 @@ pub mod split;
 pub mod store;
 
 pub use desc::{
-    AttachmentBlend, Blend, ComputeDesc, DepthBias, DepthStencil, Geometry, GraphicsDesc,
+    AttachmentBlend, Blend, ComputeDesc, DepthBias, DepthStencil, Geometry, GraphicsDesc, LineMode,
     Multisample, PrimitiveClass, Raster, Shader, StaticSampler, StencilFace, Targets,
     VertexAttribute, VertexBinding, VertexInput,
 };
 pub use dynamic::{DrawValues, VertexBuffer};
-pub use engine::{Count, Counts, Engine, EngineOptions, Made, Origin, Pipeline};
+pub use engine::{Count, Counts, Engine, EngineOptions, Made, Origin, Pipeline, check};
 pub use layout::{AccelerationHeap, DescriptorMode, HeapCapacity, Heaps, PipelineLayout};
 pub use split::{Dynamics, Flavour, Key, Part, Parts};
 pub use store::{CacheIdentity, Found, Store, StoreCounts};

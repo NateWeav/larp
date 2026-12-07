@@ -156,11 +156,13 @@ impl Resource {
         ptr: *mut u8,
         place: Place,
     ) -> Self {
+        let address = device.core.address(buffer);
+        crate::d3d12::query::addresses::note(&device.core.vk, address, desc.Width, buffer);
         Self {
             base: Base::default(),
             device: device.clone(),
             desc: normal(desc),
-            address: device.core.address(buffer),
+            address,
             buffer,
             ptr,
             place,
@@ -404,6 +406,7 @@ impl Drop for Resource {
         let core = self.device.core.clone();
         let private = self.base.take();
         let buffer = self.buffer;
+        crate::d3d12::query::addresses::forget(&core.vk, self.address, buffer);
         let (memory, heaps) = match &mut self.place {
             Place::Committed { memory, .. } => (memory.take(), Vec::new()),
             Place::Placed { heap } => (None, vec![heap.clone()]),

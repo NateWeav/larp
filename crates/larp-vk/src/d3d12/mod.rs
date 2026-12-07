@@ -23,6 +23,7 @@
 //! | [`resource::Resource`] | `ID3D12Resource` .. `ID3D12Resource2` |
 //! | [`root::RootSignature`] | `ID3D12RootSignature` |
 //! | [`pso::PipelineState`] | `ID3D12PipelineState` |
+//! | [`query::QueryHeap`] | `ID3D12QueryHeap` |
 //!
 //! Every one has `ID3D12Object` from [`object::Base`] (name, private
 //! data) and, but the device, `ID3D12DeviceChild` from
@@ -58,6 +59,7 @@ pub mod list;
 pub mod memory;
 pub mod object;
 pub mod pso;
+pub mod query;
 pub mod queue;
 pub mod resource;
 pub mod root;
@@ -87,13 +89,19 @@ pub struct Options {
     pub pipelines_dir: Option<std::path::PathBuf>,
     /// A run under a capture tool: its pipelines are kept apart.
     pub capture: bool,
+    /// What vendor SDKs need of the instance and device
+    /// ([`crate::vendor`]), each item where offered.
+    pub requirements: crate::vendor::Requirements,
 }
 
 /// A D3D12 device on Vulkan: the instance, the adapter, the Vulkan device
 /// and its queues, as an `ID3D12Device` that answers for every version
 /// `larp-gpu` asks for.
 pub fn create_device(options: &Options) -> Result<ID3D12Device> {
-    let instance = Arc::new(Instance::new(options.validation)?);
+    let instance = Arc::new(Instance::with_requirements(
+        options.validation,
+        &options.requirements,
+    )?);
     let adapter = match options.luid {
         Some(luid) => instance
             .adapters()?
@@ -102,7 +110,7 @@ pub fn create_device(options: &Options) -> Result<ID3D12Device> {
             .context("no Vulkan adapter the host runs on has that LUID")?,
         None => instance.default_adapter()?,
     };
-    let vk = crate::Device::new(instance, adapter)?;
+    let vk = crate::Device::with_requirements(instance, adapter, &options.requirements)?;
     let core = core::Core::new(vk, options)?;
     let device: ID3D12Device14 = device::Device::new(core).into();
     Ok(device.cast()?)

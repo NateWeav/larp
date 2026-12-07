@@ -233,6 +233,8 @@ pub struct List {
     /// Pipeline, root signatures and arguments, heaps, draw state
     /// ([`crate::d3d12::bind`]).
     pub(super) binder: Mutex<crate::d3d12::bind::Binder>,
+    /// Queries and labels ([`crate::d3d12::query`]).
+    pub queries: crate::d3d12::query::ListQueries,
 }
 
 /// A barrier from all work and its writes to all later work, and to the
@@ -398,6 +400,7 @@ impl List {
                 error: None,
             }),
             binder: Mutex::default(),
+            queries: Default::default(),
         })
     }
 
@@ -418,7 +421,7 @@ impl List {
     /// Records with the open command buffer: nothing where the list is not
     /// open (D3D12 removes the device then; here the call is dropped and
     /// `Close` says so).
-    pub(super) fn record(&self, f: impl FnOnce(&ash::Device, vk::CommandBuffer, &Pool)) {
+    pub(crate) fn record(&self, f: impl FnOnce(&ash::Device, vk::CommandBuffer, &Pool)) {
         let mut s = self.lock();
         if !s.open {
             s.error.get_or_insert(E_FAIL);
@@ -428,7 +431,7 @@ impl List {
         f(self.device.core.vk.raw(), r.command, &r.pool);
     }
 
-    pub(super) fn fail(&self, e: HRESULT) {
+    pub(crate) fn fail(&self, e: HRESULT) {
         self.lock().error.get_or_insert(e);
     }
 
@@ -460,6 +463,7 @@ impl List {
         let initial = state.as_ref().and_then(crate::d3d12::pso::of);
         *self.binder.lock().unwrap_or_else(|e| e.into_inner()) =
             crate::d3d12::bind::Binder::new(initial);
+        self.queries.reset();
         Ok(())
     }
 
@@ -473,6 +477,7 @@ impl List {
         s.open = false;
         let r = s.current.as_ref().expect("an open list records");
         let device = self.device.core.vk.raw();
+        self.queries.close(&self.device.core.vk, r.command);
         full_barrier(device, r.command, true);
         // SAFETY: recording, its pool held by this list's recording.
         let ended = unsafe { device.end_command_buffer(r.command) };
@@ -961,30 +966,37 @@ impl ID3D12GraphicsCommandList_Impl for List_Impl {
     }
     fn BeginQuery(
         &self,
-        _pqueryheap: windows_core::Ref<ID3D12QueryHeap>,
-        _kind: D3D12_QUERY_TYPE,
-        _index: u32,
+        pqueryheap: windows_core::Ref<ID3D12QueryHeap>,
+        kind: D3D12_QUERY_TYPE,
+        index: u32,
     ) {
-        stub!("ID3D12GraphicsCommandList::BeginQuery")
+        self.begin_query(pqueryheap, kind, index)
     }
     fn EndQuery(
         &self,
-        _pqueryheap: windows_core::Ref<ID3D12QueryHeap>,
-        _kind: D3D12_QUERY_TYPE,
-        _index: u32,
+        pqueryheap: windows_core::Ref<ID3D12QueryHeap>,
+        kind: D3D12_QUERY_TYPE,
+        index: u32,
     ) {
-        stub!("ID3D12GraphicsCommandList::EndQuery")
+        self.end_query(pqueryheap, kind, index)
     }
     fn ResolveQueryData(
         &self,
-        _pqueryheap: windows_core::Ref<ID3D12QueryHeap>,
-        _kind: D3D12_QUERY_TYPE,
-        _startindex: u32,
-        _numqueries: u32,
-        _pdestinationbuffer: windows_core::Ref<ID3D12Resource>,
-        _aligneddestinationbufferoffset: u64,
+        pqueryheap: windows_core::Ref<ID3D12QueryHeap>,
+        kind: D3D12_QUERY_TYPE,
+        startindex: u32,
+        numqueries: u32,
+        pdestinationbuffer: windows_core::Ref<ID3D12Resource>,
+        aligneddestinationbufferoffset: u64,
     ) {
-        stub!("ID3D12GraphicsCommandList::ResolveQueryData")
+        self.resolve_query_data(
+            pqueryheap,
+            kind,
+            startindex,
+            numqueries,
+            pdestinationbuffer,
+            aligneddestinationbufferoffset,
+        )
     }
     fn SetPredication(
         &self,
@@ -994,14 +1006,14 @@ impl ID3D12GraphicsCommandList_Impl for List_Impl {
     ) {
         stub!("ID3D12GraphicsCommandList::SetPredication")
     }
-    fn SetMarker(&self, _metadata: u32, _pdata: *const core::ffi::c_void, _size: u32) {
-        stub!("ID3D12GraphicsCommandList::SetMarker")
+    fn SetMarker(&self, metadata: u32, pdata: *const core::ffi::c_void, size: u32) {
+        self.set_marker(metadata, pdata, size)
     }
-    fn BeginEvent(&self, _metadata: u32, _pdata: *const core::ffi::c_void, _size: u32) {
-        stub!("ID3D12GraphicsCommandList::BeginEvent")
+    fn BeginEvent(&self, metadata: u32, pdata: *const core::ffi::c_void, size: u32) {
+        self.begin_event(metadata, pdata, size)
     }
     fn EndEvent(&self) {
-        stub!("ID3D12GraphicsCommandList::EndEvent")
+        self.end_event()
     }
     fn ExecuteIndirect(
         &self,
@@ -1077,11 +1089,11 @@ impl ID3D12GraphicsCommandList1_Impl for List_Impl {
 impl ID3D12GraphicsCommandList2_Impl for List_Impl {
     fn WriteBufferImmediate(
         &self,
-        _count: u32,
-        _pparams: *const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER,
-        _pmodes: *const D3D12_WRITEBUFFERIMMEDIATE_MODE,
+        count: u32,
+        pparams: *const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER,
+        pmodes: *const D3D12_WRITEBUFFERIMMEDIATE_MODE,
     ) {
-        stub!("ID3D12GraphicsCommandList2::WriteBufferImmediate")
+        self.write_buffer_immediate(count, pparams, pmodes)
     }
 }
 

@@ -74,6 +74,7 @@ fn descs(salt: u32) -> Vec<GraphicsDesc> {
                                 bindings: vec![VertexBinding {
                                     binding: 0,
                                     rate: vk::VertexInputRate::VERTEX,
+                                    divisor: 1,
                                 }],
                                 attributes: vec![VertexAttribute {
                                     location: 0,

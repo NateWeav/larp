@@ -11,6 +11,8 @@ use std::sync::Arc;
 use ash::vk;
 use larp_bind::{Block, Stage};
 
+pub use crate::convert::state::LineMode;
+
 /// A translated shader: SPIR-V words and what the host needs beside them.
 #[derive(Clone)]
 pub struct Shader {
@@ -131,6 +133,11 @@ impl PrimitiveClass {
 pub struct VertexBinding {
     pub binding: u32,
     pub rate: vk::VertexInputRate,
+    /// Instances per element of per-instance data (D3D12's
+    /// `InstanceDataStepRate`): 1 for per-vertex data; another value needs
+    /// `VK_KHR_vertex_attribute_divisor`, 0 its zero divisor (the engine
+    /// refuses either where the device lacks it).
+    pub divisor: u32,
 }
 
 /// One element of the input layout.
@@ -199,6 +206,12 @@ pub struct Raster {
     /// Overestimating conservative rasterisation
     /// (`VK_EXT_conservative_rasterization`).
     pub conservative: bool,
+    /// D3D12's fill mode: `LINE` for `WIREFRAME`, which needs
+    /// `fillModeNonSolid` (refused without it).
+    pub polygon_mode: vk::PolygonMode,
+    /// How lines are drawn (D3D12's line flags), `None` for the driver's
+    /// default. A mode the device lacks is drawn as the default.
+    pub line: Option<LineMode>,
 }
 
 impl Default for Raster {
@@ -209,6 +222,8 @@ impl Default for Raster {
             depth_bias: DepthBias::default(),
             depth_clip: true,
             conservative: false,
+            polygon_mode: vk::PolygonMode::FILL,
+            line: None,
         }
     }
 }
@@ -297,6 +312,9 @@ impl Default for AttachmentBlend {
 pub struct Blend {
     pub alpha_to_coverage: bool,
     pub attachments: Vec<AttachmentBlend>,
+    /// D3D12's `LogicOpEnable` and `LogicOp` (of target 0, for all), which
+    /// need `logicOp` (refused without it).
+    pub logic_op: Option<vk::LogicOp>,
 }
 
 impl Blend {

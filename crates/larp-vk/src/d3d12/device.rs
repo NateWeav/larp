@@ -1054,11 +1054,11 @@ impl ID3D12Device_Impl for Device_Impl {
     }
     fn CreateQueryHeap(
         &self,
-        _pdesc: *const D3D12_QUERY_HEAP_DESC,
-        _riid: *const windows_core::GUID,
-        _ppvheap: *mut *mut core::ffi::c_void,
+        pdesc: *const D3D12_QUERY_HEAP_DESC,
+        riid: *const windows_core::GUID,
+        ppvheap: *mut *mut core::ffi::c_void,
     ) -> windows_core::Result<()> {
-        stub!("ID3D12Device::CreateQueryHeap")
+        self.create_query_heap(pdesc, riid, ppvheap)
     }
     fn SetStablePowerState(&self, _enable: windows_core::BOOL) -> windows_core::Result<()> {
         stub!("ID3D12Device::SetStablePowerState")
