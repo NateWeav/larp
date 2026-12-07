@@ -395,9 +395,13 @@ pub struct Draw {
     /// Front and back.
     pub stencil_reference: [u32; 2],
     pub depth_bounds: [f32; 2],
-    /// `IASetIndexBufferStripCutValue`, for a pipeline made with
-    /// `DYNAMIC_INDEX_BUFFER_STRIP_CUT`.
+    /// The strip cut drawn with: the pipeline state's, set with it, then
+    /// `IASetIndexBufferStripCutValue`'s for a pipeline made with
+    /// `DYNAMIC_INDEX_BUFFER_STRIP_CUT` ([`Binder::set_pipeline`]).
     pub strip_cut: D3D12_INDEX_BUFFER_STRIP_CUT_VALUE,
+    /// `RSSetDepthBias`'s depth bias, clamp and slope, for a pipeline made
+    /// with `DYNAMIC_DEPTH_BIAS`; `None`: the pipeline state's own.
+    pub depth_bias: Option<[f32; 3]>,
 }
 
 impl Default for Draw {
@@ -416,6 +420,7 @@ impl Default for Draw {
             stencil_reference: [0; 2],
             depth_bounds: [0.0, 1.0],
             strip_cut: D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED,
+            depth_bias: None,
         }
     }
 }
@@ -501,11 +506,24 @@ pub struct Binder {
 
 impl Binder {
     /// The state of a list reset with `initial` (or `ClearState`).
-    pub fn new(initial: Option<u32>) -> Self {
-        Self {
-            pipeline: initial,
-            ..Default::default()
+    pub fn new(held: &Held, initial: Option<u32>) -> Self {
+        let mut b = Self::default();
+        b.set_pipeline(held, initial);
+        b
+    }
+
+    /// `SetPipelineState`: the pipeline state, and the strip cut and depth
+    /// bias drawn with its own again. A pipeline state set "must" bring
+    /// its depth bias and strip cut back, whatever `RSSetDepthBias` and
+    /// `IASetIndexBufferStripCutValue` set before (DirectX-Specs,
+    /// *VulkanOn12*, dynamic pipeline state, DDI 0099).
+    pub fn set_pipeline(&mut self, held: &Held, i: Option<u32>) {
+        self.pipeline = i;
+        if let Some(i) = i {
+            self.draw.strip_cut = held.get(i).strip_cut;
         }
+        self.draw.depth_bias = None;
+        self.draw_dirty = true;
     }
 
     /// The command buffer is about to be, or was, recorded into by
@@ -920,7 +938,13 @@ impl List {
                 .held
                 .hold(pso)
                 .context("a pipeline state of another device")?;
-            o.binder.pipeline = Some(i);
+            let b = &mut *o.binder;
+            if b.pipeline != Some(i)
+                || b.draw.depth_bias.is_some()
+                || b.draw.strip_cut != o.held.get(i).strip_cut
+            {
+                b.set_pipeline(o.held, Some(i));
+            }
             Ok(())
         });
     }
@@ -1058,7 +1082,7 @@ impl List {
                         .context("a pipeline state of another device")?,
                 ),
             };
-            *o.binder = Binder::new(initial);
+            *o.binder = Binder::new(o.held, initial);
             Ok(())
         });
     }

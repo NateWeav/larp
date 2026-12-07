@@ -126,6 +126,9 @@ pub struct Functions {
     /// `dynamicRenderingUnusedAttachments`: a scope's attachments need not
     /// be exactly the pipeline's ([`key_of`]).
     pub unused_attachments: bool,
+    /// `depthBiasClamp`: without it a bias is set unclamped
+    /// (VUID-vkCmdSetDepthBias-depthBiasClamp-00790).
+    pub depth_bias_clamp: bool,
     /// The pass `ExecuteIndirect` gates indirect dispatches with
     /// ([`crate::d3d12::indirect`]), made the first time one is counted.
     pub(crate) gate:
@@ -157,6 +160,7 @@ impl Functions {
             },
             null_descriptor: caps.null_descriptor,
             unused_attachments: caps.dynamic_rendering_unused_attachments,
+            depth_bias_clamp: caps.depth_bias_clamp,
             gate: std::sync::OnceLock::new(),
             core: core.clone(),
         }
@@ -796,6 +800,9 @@ pub struct Bound {
     bounds: [f32; 2],
     topology: vk::PrimitiveTopology,
     restart: bool,
+    /// The depth bias the list set (`RSSetDepthBias`) as the command
+    /// buffer has it; `None`: the bound pipeline's own.
+    bias: Option<[f32; 3]>,
     /// The views the pipeline's input slots were bound from, by slot.
     vertex_views: Vec<D3D12_VERTEX_BUFFER_VIEW>,
     index_view: Option<D3D12_INDEX_BUFFER_VIEW>,
@@ -1434,6 +1441,45 @@ impl Binder {
                         };
                     }
                 }
+            }
+            // The list's depth bias for a pipeline made with
+            // `DYNAMIC_DEPTH_BIAS`, set again after the pipeline's own
+            // where the pipeline changed; the pipeline's again where the
+            // list's is no longer drawn with.
+            let bias = d.depth_bias.filter(|_| pso.dynamic_depth_bias);
+            if bias != g.bias || (bias.is_some() && new_pso) {
+                match bias {
+                    Some([constant, clamp, slope]) => {
+                        let clamp = if functions.depth_bias_clamp {
+                            clamp
+                        } else {
+                            0.0
+                        };
+                        // SAFETY: recording inside the scope, the pipeline
+                        // bound (it declares both states).
+                        unsafe {
+                            device.cmd_set_depth_bias(command, constant, clamp, slope);
+                            device.cmd_set_depth_bias_enable(
+                                command,
+                                constant != 0.0 || slope != 0.0,
+                            );
+                        }
+                    }
+                    None => {
+                        let bits = dynamic::state_bit(vk::DynamicState::DEPTH_BIAS)
+                            | dynamic::state_bit(vk::DynamicState::DEPTH_BIAS_ENABLE);
+                        // SAFETY: as above.
+                        unsafe {
+                            core.engine.record_dynamic_mask(
+                                command,
+                                pipeline,
+                                bits,
+                                &DrawValues::default(),
+                            )
+                        };
+                    }
+                }
+                g.bias = bias;
             }
             std::mem::swap(&mut g.viewports, &mut g.new_viewports);
             std::mem::swap(&mut g.scissors, &mut g.new_scissors);

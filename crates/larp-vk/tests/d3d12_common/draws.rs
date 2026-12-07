@@ -409,6 +409,7 @@ pub struct Pso<'a> {
     pub raster: D3D12_RASTERIZER_DESC,
     pub depth: D3D12_DEPTH_STENCIL_DESC1,
     pub strip_cut: D3D12_INDEX_BUFFER_STRIP_CUT_VALUE,
+    pub flags: D3D12_PIPELINE_STATE_FLAGS,
 }
 
 impl Default for Pso<'_> {
@@ -427,6 +428,7 @@ impl Default for Pso<'_> {
             raster: raster(D3D12_CULL_MODE_NONE, false),
             depth: D3D12_DEPTH_STENCIL_DESC1::default(),
             strip_cut: D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED,
+            flags: D3D12_PIPELINE_STATE_FLAG_NONE,
         }
     }
 }
@@ -451,6 +453,7 @@ struct Stream {
     targets: Sub<D3D12_RT_FORMAT_ARRAY>,
     dsv: Sub<DXGI_FORMAT>,
     samples: Sub<DXGI_SAMPLE_DESC>,
+    flags: Sub<D3D12_PIPELINE_STATE_FLAGS>,
 }
 
 impl Pso<'_> {
@@ -521,6 +524,7 @@ impl Pso<'_> {
                     Quality: 0,
                 },
             ),
+            flags: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS, self.flags),
         };
         let desc = D3D12_PIPELINE_STATE_STREAM_DESC {
             SizeInBytes: size_of::<Stream>(),

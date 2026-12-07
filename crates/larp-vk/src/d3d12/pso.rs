@@ -735,6 +735,9 @@ pub struct PipelineState {
     /// (`DYNAMIC_INDEX_BUFFER_STRIP_CUT`).
     pub strip_cut: D3D12_INDEX_BUFFER_STRIP_CUT_VALUE,
     pub dynamic_strip_cut: bool,
+    /// `DYNAMIC_DEPTH_BIAS`: `RSSetDepthBias` changes the bias drawn with
+    /// until the pipeline state is set again.
+    pub dynamic_depth_bias: bool,
     blob: Vec<u8>,
     /// A draw with it was skipped for its render targets, and said so
     /// ([`crate::d3d12::draw`]): once per pipeline state.
@@ -796,14 +799,18 @@ fn sampler_limits(core: &crate::d3d12::core::Core) -> (f32, f32) {
     )
 }
 
-/// The flags this host honours: `TOOL_DEBUG` (nothing to do) and
-/// `DYNAMIC_INDEX_BUFFER_STRIP_CUT` (the cut is the list's).
+/// The flags this host honours: `TOOL_DEBUG` (nothing to do),
+/// `DYNAMIC_INDEX_BUFFER_STRIP_CUT` and `DYNAMIC_DEPTH_BIAS` (the list may
+/// change the cut and the bias: depth bias is a dynamic state of every
+/// pipeline of the engine).
 fn check_flags(flags: D3D12_PIPELINE_STATE_FLAGS) -> Result<()> {
     let known = D3D12_PIPELINE_STATE_FLAG_TOOL_DEBUG.0
-        | D3D12_PIPELINE_STATE_FLAG_DYNAMIC_INDEX_BUFFER_STRIP_CUT.0;
+        | D3D12_PIPELINE_STATE_FLAG_DYNAMIC_INDEX_BUFFER_STRIP_CUT.0
+        | D3D12_PIPELINE_STATE_FLAG_DYNAMIC_DEPTH_BIAS.0;
     ensure!(
         flags.0 & !known == 0,
-        "pipeline state flags {:#x}: only TOOL_DEBUG and DYNAMIC_INDEX_BUFFER_STRIP_CUT are honoured",
+        "pipeline state flags {:#x}: only TOOL_DEBUG, DYNAMIC_INDEX_BUFFER_STRIP_CUT and \
+         DYNAMIC_DEPTH_BIAS are honoured",
         flags.0
     );
     Ok(())
@@ -863,6 +870,7 @@ impl Device_Impl {
             dynamic_strip_cut: d.flags.0
                 & D3D12_PIPELINE_STATE_FLAG_DYNAMIC_INDEX_BUFFER_STRIP_CUT.0
                 != 0,
+            dynamic_depth_bias: d.flags.0 & D3D12_PIPELINE_STATE_FLAG_DYNAMIC_DEPTH_BIAS.0 != 0,
             blob: blob(&self.core.vk.adapter.identity, &description),
             skipped: Default::default(),
         }

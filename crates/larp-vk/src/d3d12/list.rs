@@ -598,7 +598,7 @@ impl List {
         s.scopes = Scopes::default();
         s.held.clear();
         let initial = state.as_ref().and_then(|p| s.held.hold(p));
-        s.binder = Binder::new(initial);
+        s.binder = Binder::new(&s.held, initial);
         s.queries = ListQueryState::default();
         Ok(())
     }
@@ -1443,11 +1443,13 @@ impl ID3D12GraphicsCommandList8_Impl for List_Impl {
 }
 
 impl ID3D12GraphicsCommandList9_Impl for List_Impl {
-    fn RSSetDepthBias(&self, _depthbias: f32, _depthbiasclamp: f32, _slopescaleddepthbias: f32) {
-        // Valid only with a pipeline made with `DYNAMIC_DEPTH_BIAS`, which
-        // this device refuses (`DynamicDepthBiasSupported` is false,
-        // `crate::d3d12::features`): a pipeline's bias is its own.
-        stub!("ID3D12GraphicsCommandList9::RSSetDepthBias")
+    fn RSSetDepthBias(&self, depthbias: f32, depthbiasclamp: f32, slopescaleddepthbias: f32) {
+        // Drawn with by a pipeline made with `DYNAMIC_DEPTH_BIAS` until the
+        // next `SetPipelineState` ([`crate::d3d12::draw`]).
+        self.draw_state(|d| {
+            d.depth_bias = Some([depthbias, depthbiasclamp, slopescaleddepthbias]);
+            Ok(())
+        })
     }
     fn IASetIndexBufferStripCutValue(&self, ibstripcutvalue: D3D12_INDEX_BUFFER_STRIP_CUT_VALUE) {
         self.draw_state(|d| {

@@ -518,6 +518,102 @@ fn independent_stencil_refs(device: &ID3D12Device) -> bool {
     .is_ok_and(|()| o.IndependentFrontAndBackStencilRefMaskSupported.as_bool())
 }
 
+/// Whether `device` takes a depth bias from the list (`OPTIONS16`).
+fn dynamic_depth_bias(device: &ID3D12Device) -> bool {
+    let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
+    // SAFETY: a live device and a structure of the feature's size.
+    unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS16,
+            std::ptr::from_mut(&mut o).cast(),
+            size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS16>() as u32,
+        )
+    }
+    .is_ok_and(|()| o.DynamicDepthBiasSupported.as_bool())
+}
+
+#[test]
+fn a_depth_bias_the_list_sets_holds_until_the_pipeline_state_is_set_again() {
+    const SIZE: (u32, u32) = (16, 16);
+    const DS: DXGI_FORMAT = DXGI_FORMAT_D32_FLOAT;
+    let (vs, ps) = (colored_vs(), colored_ps());
+    let results = run(|host, device| {
+        if !dynamic_depth_bias(device) {
+            eprintln!("no dynamic depth bias on {host:?}");
+            return None;
+        }
+        let rs = ia_root(device);
+        let pso = Pso {
+            vs: Some(&vs),
+            ps: Some(&ps),
+            input: colored_input(),
+            dsv: DS,
+            depth: depth_state(Some(D3D12_COMPARISON_FUNC_LESS), false, None, false),
+            flags: D3D12_PIPELINE_STATE_FLAG_DYNAMIC_DEPTH_BIAS,
+            ..Default::default()
+        }
+        .make(device, host, &rs)
+        .expect("a pipeline");
+        let other = Pso {
+            vs: Some(&vs),
+            ps: Some(&ps),
+            input: colored_input(),
+            dsv: DS,
+            ..Default::default()
+        }
+        .make(device, host, &rs)
+        .expect("a pipeline");
+        let t = render_target(device, DXGI_FORMAT_R8G8B8A8_UNORM, SIZE, 1);
+        let views = rtvs(device, &[&t]);
+        let d = depth_buffer(device, DS, SIZE);
+        let (_dh, dview) = dsv(device, &d, D3D12_DSV_FLAG_NONE);
+        // Three quads at the depth the buffer is cleared to: drawn only
+        // where a bias brings them nearer.
+        let mut geometry = quad(-1.0, 1.0, 0.0, 0.0, 0.5, RED);
+        geometry.extend(quad(0.0, 1.0, 1.0, 0.0, 0.5, GREEN));
+        geometry.extend(quad(-1.0, 0.0, 0.0, -1.0, 0.5, BLUE));
+        let (_vb, vb) = vertices(device, &geometry);
+        // SAFETY: live objects.
+        Some(
+            drawn(device, |list| unsafe {
+                let l9: ID3D12GraphicsCommandList9 = list.cast().expect("a list");
+                clear(list, &views, CLEAR);
+                list.ClearDepthStencilView(dview, D3D12_CLEAR_FLAG_DEPTH, 0.5, 0, None);
+                list.SetGraphicsRootSignature(&rs);
+                list.SetPipelineState(&pso);
+                whole(list, SIZE);
+                ia(list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, &vb);
+                list.OMSetRenderTargets(1, Some(&views.handles[0]), false, Some(&dview));
+                // Nearer by a bias: drawn.
+                l9.RSSetDepthBias(-1000.0, 0.0, 0.0);
+                list.DrawInstanced(6, 1, 0, 0);
+                // The pipeline state set again: its own bias (none), not drawn.
+                // (Another one first: real D3D12 on the driver this was written on
+                // keeps the list's bias where the same pipeline state is set twice
+                // in a row, which the specification's own example says it may not:
+                // DirectX-Specs, *VulkanOn12*, DDI 0099.)
+                list.SetPipelineState(&other);
+                list.SetPipelineState(&pso);
+                list.DrawInstanced(6, 1, 6, 0);
+                // A slope-scaled bias does nothing to a flat quad; a constant
+                // one draws it.
+                l9.RSSetDepthBias(0.0, 0.0, -4.0);
+                l9.RSSetDepthBias(-2000.0, 0.0, 0.0);
+                list.DrawInstanced(6, 1, 12, 0);
+                read_target(device, list, &t)
+            })
+            .pixels(),
+        )
+    });
+    let Some(Some(image)) = same("a dynamic depth bias", &results) else {
+        return;
+    };
+    let w = SIZE.0;
+    assert_eq!(px(&image, w, 0, 0), [255, 0, 0, 255]);
+    assert_eq!(px(&image, w, 15, 0), [0, 0, 0, 0]);
+    assert_eq!(px(&image, w, 0, 15), [0, 0, 255, 255]);
+}
+
 #[test]
 fn depth_tests_and_writes_stencil_references_per_face_and_depth_bounds_match() {
     const SIZE: (u32, u32) = (16, 16);
