@@ -843,6 +843,46 @@ fn blend(on: bool) -> D3D12_BLEND_DESC {
 }
 
 #[test]
+fn only_a_pipeline_state_a_list_sets_gets_an_optimised_link() {
+    let (vs, red, green) = (vertex(), pixel([1.0, 0.0, 0.0]), pixel([0.0, 1.0, 0.0]));
+    on_vulkan_alone(|device| {
+        let host = Host::Vulkan;
+        let c = larp_vk::d3d12::pso::engine_counts(&device).expect("our device");
+        let rs = graphics_root(&device);
+        let set = graphics_pso(&device, host, &rs, &vs, &red).expect("a pipeline");
+        let _unset = graphics_pso(&device, host, &rs, &vs, &green).expect("a pipeline");
+        let made = larp_vk::d3d12::pso::engine_counts(&device).expect("our device");
+        if made.fast_links.n == c.fast_links.n {
+            eprintln!("skipped: the device does not fast-link");
+            return;
+        }
+        let (_allocator, list) = list(&device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+        // SAFETY: a live list and pipeline state.
+        unsafe {
+            list.SetPipelineState(&set);
+            list.SetPipelineState(&set);
+            list.Close().expect("closed");
+        }
+        // The one set is made behind; the other never is.
+        let began = std::time::Instant::now();
+        let optimised = loop {
+            let n = larp_vk::d3d12::pso::engine_counts(&device)
+                .expect("our device")
+                .optimised
+                .n();
+            if n > c.optimised.n() || began.elapsed().as_secs() > 30 {
+                break n - c.optimised.n();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert_eq!(optimised, 1);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let after = larp_vk::d3d12::pso::engine_counts(&device).expect("our device");
+        assert_eq!(after.optimised.n() - c.optimised.n(), 1);
+    });
+}
+
+#[test]
 fn two_pipelines_sharing_a_vertex_shader_compile_it_once() {
     let (vs, red, green) = (vertex(), pixel([1.0, 0.0, 0.0]), pixel([0.0, 1.0, 0.0]));
     let results = run(|host, device| {

@@ -205,6 +205,8 @@ impl Resource {
             vk::ObjectType::IMAGE,
             vk::Handle::as_raw(image),
         );
+        let image = Arc::new(Image::new(image, plan, separate));
+        base.show_views_of(&device.core.vk, &image);
         Self {
             base,
             device: device.clone(),
@@ -214,7 +216,7 @@ impl Resource {
             ptr: std::ptr::null_mut(),
             place,
             maps: AtomicU32::new(0),
-            image: Some(Arc::new(Image::new(image, plan, separate))),
+            image: Some(image),
             texel_views: Mutex::default(),
         }
     }
@@ -614,6 +616,17 @@ impl Heap {
             .as_ref()
             .map_or(u32::MAX, |m| m.type_index)
     }
+}
+
+/// The name a texture of ours gives its image views (`SetName`'s), and
+/// how many it has made; `None` for a buffer or a resource not of this
+/// crate.
+pub fn view_names(resource: &ID3D12Resource) -> Option<(String, usize)> {
+    let r = resource.cast_object_ref::<Resource>().ok()?;
+    let image = r.image.as_ref()?;
+    let n = image.views.lock().unwrap_or_else(|e| e.into_inner()).len();
+    let name = image.name.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    Some((name, n))
 }
 
 impl Drop for Resource {

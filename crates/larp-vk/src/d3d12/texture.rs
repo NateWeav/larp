@@ -648,6 +648,9 @@ pub struct Image {
     /// Image views made of it, by what they are; destroyed with the
     /// resource.
     pub(crate) views: Mutex<HashMap<crate::d3d12::view::ImageViewKey, vk::ImageView>>,
+    /// The resource's name (`SetName`), which its views take, those made
+    /// already and those made later ([`Image::rename`]).
+    pub(crate) name: Mutex<String>,
 }
 
 // The tracked layouts in the D3D12 subresource order: mips fastest, then
@@ -676,6 +679,19 @@ impl Image {
             separate_layouts: separate_planes,
             global: Mutex::new(vec![vk::ImageLayout::UNDEFINED; units]),
             views: Mutex::default(),
+            name: Mutex::default(),
+        }
+    }
+
+    /// The resource is named `name`: so are its views, and the views made
+    /// after. (Views are many and made lazily; an object's own list of
+    /// Vulkan names, [`crate::d3d12::object::Base::show_as`], keeps the
+    /// image alone.)
+    pub fn rename(&self, device: &crate::Device, name: &str) {
+        let views = self.views.lock().unwrap_or_else(|e| e.into_inner());
+        *self.name.lock().unwrap_or_else(|e| e.into_inner()) = name.to_owned();
+        for &v in views.values() {
+            device.set_name(vk::ObjectType::IMAGE_VIEW, vk::Handle::as_raw(v), name);
         }
     }
 
@@ -729,15 +745,11 @@ impl Image {
     }
 
     /// The aspect of D3D12 plane `plane` (a copy's, a view's), as the image
-    /// has it.
-    /// (`format::plane_aspect` reads the format alone, which for a
-    /// typeless format with a depth member made a depth image says colour.)
+    /// has it ([`format::plane_aspect`]); past the planes, the first's.
     pub fn plane_aspect(&self, plane: u32) -> vk::ImageAspectFlags {
-        match (self.is_depth(), self.planes, plane) {
-            (false, _, _) => vk::ImageAspectFlags::COLOR,
-            (true, 2, 1) => vk::ImageAspectFlags::STENCIL,
-            (true, _, _) => vk::ImageAspectFlags::DEPTH,
-        }
+        format::plane_aspect(self.dxgi, self.is_depth(), plane)
+            .or_else(|| format::plane_aspect(self.dxgi, self.is_depth(), 0))
+            .unwrap_or(vk::ImageAspectFlags::COLOR)
     }
 
     /// The aspects a barrier on tracked plane `plane` moves.

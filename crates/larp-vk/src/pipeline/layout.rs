@@ -58,6 +58,34 @@ impl DescriptorMode {
             DescriptorMode::Classic
         }
     }
+
+    /// What a device of `caps` cannot do in this mode that it could with
+    /// descriptor buffers, by name; nothing in buffer mode. The classic
+    /// mode runs every differential suite of this crate but these
+    /// (`LARP_VK_TEST_DESCRIPTORS=classic` runs them on it):
+    /// * ray tracing: views of acceleration structures are written only
+    ///   into descriptor buffers ([`crate::d3d12::raytracing`]), so
+    ///   `OPTIONS5` says no ray tracing;
+    /// * typed buffer views (texel buffers) written into a shader-visible
+    ///   heap after a list bound it, where the device has no
+    ///   `descriptorBinding*TexelBufferUpdateAfterBind`: the list's
+    ///   command buffer is invalidated, where D3D12 lets a title write
+    ///   descriptors until the list runs.
+    pub fn losses(self, caps: &crate::Caps) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        if self == DescriptorMode::Buffer {
+            return out;
+        }
+        if caps.acceleration_structure && caps.ray_query {
+            out.push("ray tracing (acceleration structure views need descriptor buffers)");
+        }
+        if !caps.texel_buffer_update_after_bind {
+            out.push(
+                "typed buffer views written into a bound shader-visible heap before the list runs",
+            );
+        }
+        out
+    }
 }
 
 /// The slots of the heaps.
@@ -140,16 +168,23 @@ pub fn descriptor_type(kind: HeapKind) -> vk::DescriptorType {
 }
 
 /// The kinds that take updates after bind on the device `device.rs` makes
-/// (`descriptorBinding*UpdateAfterBind` it enables): not the texel buffers
-/// nor the structures.
-fn update_after_bind(kind: HeapKind) -> bool {
-    matches!(
-        kind,
+/// (`descriptorBinding*UpdateAfterBind` it enables): images and buffers
+/// always (required), texel buffers and structures where the device has
+/// their features. Without it, a heap slot of the kind written after a
+/// list bound the heap invalidates the list's command buffer (D3D12 lets
+/// a title write descriptors until the list runs): the classic path's
+/// limit on such a device.
+fn update_after_bind(kind: HeapKind, caps: &crate::Caps) -> bool {
+    match kind {
         HeapKind::SampledImage
-            | HeapKind::StorageImage
-            | HeapKind::UniformBuffer
-            | HeapKind::StorageBuffer
-    )
+        | HeapKind::StorageImage
+        | HeapKind::UniformBuffer
+        | HeapKind::StorageBuffer => true,
+        HeapKind::UniformTexelBuffer | HeapKind::StorageTexelBuffer => {
+            caps.texel_buffer_update_after_bind
+        }
+        HeapKind::AccelerationStructure => caps.acceleration_structure_update_after_bind,
+    }
 }
 
 impl Heaps {
@@ -242,7 +277,7 @@ impl Heaps {
                             set_layouts[HeapKind::SampledImage.set() as usize];
                         continue;
                     }
-                    let uab = update_after_bind(kind);
+                    let uab = update_after_bind(kind, device.caps());
                     let binding = [heap_binding(descriptor_type(kind), capacity.views)];
                     let mut flags = vk::DescriptorBindingFlags::PARTIALLY_BOUND;
                     let mut layout_flags = set_flags;
@@ -837,4 +872,27 @@ fn device_push_limit(device: &Device) -> u32 {
     }
     .limits
     .max_push_constants_size
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_classic_mode_names_what_a_device_without_descriptor_buffers_loses() {
+        let caps = crate::Caps {
+            acceleration_structure: true,
+            ray_query: true,
+            ..Default::default()
+        };
+        assert!(DescriptorMode::Buffer.losses(&caps).is_empty());
+        let lost = DescriptorMode::Classic.losses(&caps);
+        assert_eq!(lost.len(), 2, "{lost:?}");
+        assert!(lost[0].starts_with("ray tracing"));
+        let caps = crate::Caps {
+            texel_buffer_update_after_bind: true,
+            ..Default::default()
+        };
+        assert!(DescriptorMode::Classic.losses(&caps).is_empty());
+    }
 }

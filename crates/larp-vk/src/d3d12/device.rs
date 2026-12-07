@@ -67,6 +67,7 @@ impl Device {
             cache_coherent_uma,
             gpu_upload: types.gpu_upload(core.buffer_bits),
             reserved: core.sparse.is_some(),
+            heaps: core.engine.heaps().capacity,
         };
         Self {
             base: Base::default(),

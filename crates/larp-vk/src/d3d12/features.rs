@@ -50,6 +50,8 @@ pub struct Facts {
     /// Acceleration structures and ray queries
     /// ([`crate::d3d12::raytracing::Raytracing`]).
     pub raytracing: bool,
+    /// The descriptors a shader-visible heap holds at most.
+    pub heaps: crate::pipeline::HeapCapacity,
 }
 
 /// What a format supports, `None` for one the device has no format for.
@@ -314,10 +316,111 @@ pub fn answer(
                 Ok(())
             })
         }
+        D3D12_FEATURE_D3D12_OPTIONS13 => {
+            fill(data, size, |o: &mut D3D12_FEATURE_DATA_D3D12_OPTIONS13| {
+                *o = D3D12_FEATURE_DATA_D3D12_OPTIONS13 {
+                    // Not done here: copies keep D3D12's pitch and
+                    // placement alignments, input elements their alignment,
+                    // and copies are between textures of one dimension.
+                    UnrestrictedBufferTextureCopyPitchSupported: b(false),
+                    UnrestrictedVertexElementAlignmentSupported: b(false),
+                    TextureCopyBetweenDimensionsSupported: b(false),
+                    // A viewport of negative height is one of no area here
+                    // (`convert::state::viewport`): not flipped.
+                    InvertedViewportHeightFlipsYSupported: b(false),
+                    // Depths are passed as given: Vulkan takes a minimum
+                    // above the maximum, which flips depth.
+                    InvertedViewportDepthFlipsZSupported: b(true),
+                    // `ALPHA_FACTOR` is `CONSTANT_ALPHA`.
+                    AlphaBlendFactorSupported: b(true),
+                };
+                Ok(())
+            })
+        }
+        D3D12_FEATURE_D3D12_OPTIONS14 => {
+            fill(data, size, |o: &mut D3D12_FEATURE_DATA_D3D12_OPTIONS14| {
+                *o = D3D12_FEATURE_DATA_D3D12_OPTIONS14 {
+                    // Shader model 6.7's texture operations and writable
+                    // multisampled textures: not translated.
+                    AdvancedTextureOpsSupported: b(false),
+                    WriteableMSAATexturesSupported: b(false),
+                    // Front and back references are set apart
+                    // (`OMSetFrontAndBackStencilRef`), the masks of
+                    // `DEPTH_STENCIL_DESC2` read per face: Vulkan has both.
+                    IndependentFrontAndBackStencilRefMaskSupported: b(true),
+                };
+                Ok(())
+            })
+        }
+        D3D12_FEATURE_D3D12_OPTIONS15 => {
+            fill(data, size, |o: &mut D3D12_FEATURE_DATA_D3D12_OPTIONS15| {
+                *o = D3D12_FEATURE_DATA_D3D12_OPTIONS15 {
+                    // `TRIANGLEFAN` is Vulkan's triangle fan.
+                    TriangleFanSupported: b(true),
+                    // `IASetIndexBufferStripCutValue` with
+                    // `DYNAMIC_INDEX_BUFFER_STRIP_CUT`.
+                    DynamicIndexBufferStripCutSupported: b(true),
+                };
+                Ok(())
+            })
+        }
         D3D12_FEATURE_D3D12_OPTIONS16 => {
             fill(data, size, |o: &mut D3D12_FEATURE_DATA_D3D12_OPTIONS16| {
-                o.DynamicDepthBiasSupported = b(false);
+                // Depth bias is a dynamic state of every pipeline: the
+                // list's bias costs a call (`RSSetDepthBias`).
+                o.DynamicDepthBiasSupported = b(true);
                 o.GPUUploadHeapSupported = b(facts.gpu_upload);
+                Ok(())
+            })
+        }
+        D3D12_FEATURE_D3D12_OPTIONS17 => {
+            fill(data, size, |o: &mut D3D12_FEATURE_DATA_D3D12_OPTIONS17| {
+                *o = D3D12_FEATURE_DATA_D3D12_OPTIONS17::default();
+                Ok(())
+            })
+        }
+        D3D12_FEATURE_D3D12_OPTIONS18 => {
+            fill(data, size, |o: &mut D3D12_FEATURE_DATA_D3D12_OPTIONS18| {
+                // `BeginRenderPass` is not implemented.
+                o.RenderPassesValid = b(false);
+                Ok(())
+            })
+        }
+        D3D12_FEATURE_D3D12_OPTIONS19 => {
+            fill(data, size, |o: &mut D3D12_FEATURE_DATA_D3D12_OPTIONS19| {
+                *o = D3D12_FEATURE_DATA_D3D12_OPTIONS19 {
+                    // A draw with no target is drawn single-sampled.
+                    SupportedSampleCountsWithNoOutputs: 1,
+                    // `RASTERIZER2` is read.
+                    RasterizerDesc2Supported: b(true),
+                    // The heaps hold what resource binding tier 3 does.
+                    MaxSamplerDescriptorHeapSize: facts.heaps.samplers,
+                    MaxSamplerDescriptorHeapSizeWithStaticSamplers: facts.heaps.samplers,
+                    MaxViewDescriptorHeapSize: facts.heaps.views,
+                    ..Default::default()
+                };
+                Ok(())
+            })
+        }
+        D3D12_FEATURE_D3D12_OPTIONS20 => {
+            fill(data, size, |o: &mut D3D12_FEATURE_DATA_D3D12_OPTIONS20| {
+                *o = D3D12_FEATURE_DATA_D3D12_OPTIONS20 {
+                    ComputeOnlyWriteWatchSupported: b(false),
+                    RecreateAtTier: D3D12_RECREATE_AT_TIER_NOT_SUPPORTED,
+                };
+                Ok(())
+            })
+        }
+        D3D12_FEATURE_D3D12_OPTIONS21 => {
+            fill(data, size, |o: &mut D3D12_FEATURE_DATA_D3D12_OPTIONS21| {
+                *o = D3D12_FEATURE_DATA_D3D12_OPTIONS21 {
+                    WorkGraphsTier: D3D12_WORK_GRAPHS_TIER_NOT_SUPPORTED,
+                    // `ExecuteIndirect` of the first tier
+                    // ([`crate::d3d12::indirect`]).
+                    ExecuteIndirectTier: D3D12_EXECUTE_INDIRECT_TIER_1_0,
+                    SampleCmpGradientAndBiasSupported: b(false),
+                    ExtendedCommandInfoSupported: b(false),
+                };
                 Ok(())
             })
         }
@@ -460,6 +563,7 @@ mod tests {
             gpu_upload: true,
             reserved: true,
             raytracing: false,
+            heaps: Default::default(),
         }
     }
 
@@ -604,6 +708,79 @@ mod tests {
         assert!(o16.GPUUploadHeapSupported.as_bool());
         let o22 = ask(OPTIONS22, [7u32; 4]).unwrap();
         assert_eq!(o22, [0; 4]);
+    }
+
+    #[test]
+    fn options_13_to_21_answer_what_the_host_does() {
+        let o13 = ask(
+            D3D12_FEATURE_D3D12_OPTIONS13,
+            D3D12_FEATURE_DATA_D3D12_OPTIONS13::default(),
+        )
+        .unwrap();
+        assert!(o13.AlphaBlendFactorSupported.as_bool());
+        assert!(!o13.InvertedViewportHeightFlipsYSupported.as_bool());
+        let o14 = ask(
+            D3D12_FEATURE_D3D12_OPTIONS14,
+            D3D12_FEATURE_DATA_D3D12_OPTIONS14::default(),
+        )
+        .unwrap();
+        assert!(o14.IndependentFrontAndBackStencilRefMaskSupported.as_bool());
+        assert!(!o14.WriteableMSAATexturesSupported.as_bool());
+        let o15 = ask(
+            D3D12_FEATURE_D3D12_OPTIONS15,
+            D3D12_FEATURE_DATA_D3D12_OPTIONS15::default(),
+        )
+        .unwrap();
+        assert!(o15.TriangleFanSupported.as_bool());
+        assert!(o15.DynamicIndexBufferStripCutSupported.as_bool());
+        let o16 = ask(
+            D3D12_FEATURE_D3D12_OPTIONS16,
+            D3D12_FEATURE_DATA_D3D12_OPTIONS16::default(),
+        )
+        .unwrap();
+        assert!(o16.DynamicDepthBiasSupported.as_bool());
+        assert!(
+            !ask(
+                D3D12_FEATURE_D3D12_OPTIONS18,
+                D3D12_FEATURE_DATA_D3D12_OPTIONS18::default()
+            )
+            .unwrap()
+            .RenderPassesValid
+            .as_bool()
+        );
+        let o19 = ask(
+            D3D12_FEATURE_D3D12_OPTIONS19,
+            D3D12_FEATURE_DATA_D3D12_OPTIONS19::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                o19.MaxSamplerDescriptorHeapSize,
+                o19.MaxViewDescriptorHeapSize
+            ),
+            (2048, 1_000_000)
+        );
+        assert!(
+            ask(
+                D3D12_FEATURE_D3D12_OPTIONS17,
+                D3D12_FEATURE_DATA_D3D12_OPTIONS17::default()
+            )
+            .is_ok()
+        );
+        assert!(
+            ask(
+                D3D12_FEATURE_D3D12_OPTIONS20,
+                D3D12_FEATURE_DATA_D3D12_OPTIONS20::default()
+            )
+            .is_ok()
+        );
+        let o21 = ask(
+            D3D12_FEATURE_D3D12_OPTIONS21,
+            D3D12_FEATURE_DATA_D3D12_OPTIONS21::default(),
+        )
+        .unwrap();
+        assert_eq!(o21.WorkGraphsTier, D3D12_WORK_GRAPHS_TIER_NOT_SUPPORTED);
+        assert_eq!(o21.ExecuteIndirectTier, D3D12_EXECUTE_INDIRECT_TIER_1_0);
     }
 
     #[test]

@@ -42,6 +42,9 @@ pub struct Base {
     /// The Vulkan objects that are this object (as `VkObjectType` and
     /// handle), which its name is given to ([`Base::show_as`]).
     vulkan: Mutex<Vec<(vk::ObjectType, u64)>>,
+    /// A texture's image, whose views take the name too
+    /// ([`crate::d3d12::texture::Image::rename`]).
+    image: std::sync::OnceLock<std::sync::Arc<crate::d3d12::texture::Image>>,
 }
 
 /// What [`Base::take`] gives: the private data, released on drop.
@@ -88,11 +91,29 @@ impl Base {
         }
     }
 
-    /// Gives the object's name to the Vulkan objects it is.
+    /// Notes that the object is a texture of `image`: its views are named
+    /// with it.
+    pub fn show_views_of(
+        &self,
+        device: &crate::Device,
+        image: &std::sync::Arc<crate::d3d12::texture::Image>,
+    ) {
+        if self.image.set(image.clone()).is_ok()
+            && let Some(name) = self.name()
+        {
+            image.rename(device, &name);
+        }
+    }
+
+    /// Gives the object's name to the Vulkan objects it is (and a
+    /// texture's to its views).
     pub fn name_vulkan(&self, device: &crate::Device) {
         let name = self.name().unwrap_or_default();
         for &(kind, handle) in self.vulkan.lock().unwrap_or_else(|e| e.into_inner()).iter() {
             device.set_name(kind, handle, &name);
+        }
+        if let Some(image) = self.image.get() {
+            image.rename(device, &name);
         }
     }
 

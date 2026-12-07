@@ -1399,6 +1399,13 @@ fn descriptors_copied_into_a_shader_visible_heap_are_the_bytes_written_there_dir
                 at(c0, 0),
                 D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
             );
+            if ours.slot_bytes(10).is_none() {
+                // Descriptor sets (no `VK_EXT_descriptor_buffer`, or the
+                // classic path forced): no bytes to compare; the copies
+                // are checked by what shaders read through them.
+                eprintln!("skipped: the heap holds descriptor sets, not bytes");
+                return;
+            }
             for i in 0..4u32 {
                 let copied = ours.slot_bytes(10 + i).expect("bytes");
                 let direct = ours.slot_bytes(40 + i).expect("bytes");
@@ -1421,5 +1428,82 @@ fn descriptors_copied_into_a_shader_visible_heap_are_the_bytes_written_there_dir
                 Some(13)
             );
         }
+    });
+}
+
+#[test]
+fn a_texture_s_name_goes_to_its_image_views_made_before_and_after() {
+    use d3d12_common::draws::{render_target, rtvs};
+    use larp_vk::d3d12::resource::view_names;
+    on_vulkan_alone(|device| {
+        let t = render_target(&device, DXGI_FORMAT_R8G8B8A8_UNORM, (8, 8), 1);
+        // A view made before the name takes it when it is given.
+        let _before = rtvs(&device, &[&t]);
+        let (_, made) = view_names(&t).expect("a texture of ours");
+        assert!(made >= 1, "a render target view makes an image view");
+        // SAFETY: a live resource and a null-terminated name.
+        unsafe { t.SetName(windows_core::w!("shadow map")) }.expect("named");
+        assert_eq!(view_names(&t).unwrap().0, "shadow map");
+        // SAFETY: as above.
+        unsafe { t.SetName(windows_core::w!("lights")) }.expect("named again");
+        // One made after takes the name too, and the views are not counted
+        // over again on each name (the list of names does not grow).
+        let _after = rtvs(&device, &[&t]);
+        let (name, n) = view_names(&t).unwrap();
+        assert_eq!(name, "lights");
+        assert_eq!(n, made, "the same view, from the image's cache");
+    });
+}
+
+#[test]
+fn barriers_on_a_3d_target_name_its_slices_alike_with_and_without_maintenance9() {
+    on_vulkan_alone(|device| {
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+            Width: 8,
+            Height: 8,
+            DepthOrArraySize: 4,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..Default::default()
+        };
+        let mut t: Option<ID3D12Resource> = None;
+        // SAFETY: plain object creation.
+        unsafe {
+            device.CreateCommittedResource(
+                &heap(D3D12_HEAP_TYPE_DEFAULT),
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                None,
+                &mut t,
+            )
+        }
+        .expect("a 3D render target");
+        let t = t.expect("a texture");
+        let (_alloc, l) = list(&device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+        d3d12_common::draws::barrier(
+            &l,
+            &t,
+            D3D12_RESOURCE_STATE_RENDER_TARGET,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+        );
+        d3d12_common::draws::barrier(
+            &l,
+            &t,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+        );
+        d3d12_common::draws::execute(&device, &l);
+        let warned: Vec<String> = larp_vk::instance::validation_warnings()
+            .into_iter()
+            .filter(|w| w.contains("maintenance9"))
+            .collect();
+        assert!(warned.is_empty(), "{warned:#?}");
     });
 }

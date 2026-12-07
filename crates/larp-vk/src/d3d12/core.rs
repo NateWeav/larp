@@ -177,6 +177,9 @@ pub struct Core {
     /// [`Zeroing::timeline`], read without its lock (which is taken
     /// before a queue's, never after).
     zero_timeline: vk::Semaphore,
+    /// The rendering scopes of every list closed so far
+    /// ([`crate::d3d12::draw::scope_counts`]).
+    pub scopes: Mutex<crate::d3d12::draw::ScopeCounts>,
 }
 
 /// A new timeline semaphore at `initial`.
@@ -190,16 +193,27 @@ fn timeline(vk: &crate::Device, initial: u64) -> std::result::Result<vk::Semapho
 }
 
 impl Core {
-    pub fn new(vk: Arc<crate::Device>, options: &super::Options) -> Result<Arc<Self>> {
+    pub fn new(
+        vk: Arc<crate::Device>,
+        options: &super::Options,
+        engine: &crate::pipeline::EngineOptions,
+    ) -> Result<Arc<Self>> {
         let engine = crate::pipeline::Engine::new(
             vk.clone(),
             crate::pipeline::EngineOptions {
                 pipelines_dir: options.pipelines_dir.clone(),
                 capture: options.capture,
-                ..Default::default()
+                ..engine.clone()
             },
         )
         .context("the pipeline engine")?;
+        let lost = engine.descriptor_mode().losses(vk.caps());
+        if !lost.is_empty() {
+            tracing::warn!(
+                lost = ?lost,
+                "d3d12 on vulkan: descriptor sets in place of descriptor buffers; not done"
+            );
+        }
         let mut slots = Vec::new();
         let mut graphics = Vec::new();
         let mut copies = None;
@@ -261,6 +275,7 @@ impl Core {
             thread: Mutex::new(None),
             zeroing: Mutex::new(zeroing),
             zero_timeline,
+            scopes: Mutex::default(),
         };
         let mut families = Vec::new();
         let info = core.buffer_info(1 << 16, false, &mut families);

@@ -1,6 +1,6 @@
-//! What a draw costs the CPU on ours and on real D3D12, recording a few
-//! thousand draws with state changes between them, validation off on
-//! both. Ignored by default; run with
+//! What a draw (and a dispatch) costs the CPU on ours and on real D3D12,
+//! recording a few thousand of them with state changes between them,
+//! validation off on both. Ignored by default; run with
 //! `cargo test --release -p larp-vk --test d3d12_draws_timing -- --ignored --nocapture`.
 
 mod d3d12_common;
@@ -8,6 +8,7 @@ mod d3d12_common;
 use std::time::{Duration, Instant};
 
 use d3d12_common::draws::*;
+use d3d12_common::pipelines::{compute_pso, constants, hlsl, root_signature, spirv};
 use d3d12_common::*;
 use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -21,8 +22,9 @@ const ROUNDS: usize = 7;
 const SIZE: (u32, u32) = (64, 64);
 
 /// Ours without validation, and real D3D12 on the same adapter without
-/// its debug layer.
-fn devices() -> Vec<(Host, ID3D12Device)> {
+/// its debug layer; then ours with the blend states static (each blend a
+/// pipeline of its own, where the device lets them be dynamic), named.
+fn devices() -> Vec<(Host, &'static str, ID3D12Device)> {
     let mut out = Vec::new();
     let ours = match larp_vk::d3d12::create_device(&larp_vk::d3d12::Options::default()) {
         Ok(d) => d,
@@ -48,10 +50,27 @@ fn devices() -> Vec<(Host, ID3D12Device)> {
             })
     };
     match theirs {
-        Some(d) => out.push((Host::D3d12, d)),
+        Some(d) => out.push((Host::D3d12, "D3D12", d)),
         None => eprintln!("skipped on d3d12"),
     }
-    out.push((Host::Vulkan, ours));
+    out.push((Host::Vulkan, "Vulkan", ours));
+    let options = larp_vk::d3d12::Options::default();
+    let mut engine = larp_vk::pipeline::EngineOptions::default();
+    let caps = larp_vk::Instance::new(false)
+        .and_then(|i| i.default_adapter())
+        .map(|a| a.caps);
+    if let Ok(caps) = caps {
+        let mut dynamics = larp_vk::pipeline::Dynamics::of(&caps);
+        if dynamics.blend_enable || dynamics.blend_equation || dynamics.write_mask {
+            dynamics.blend_enable = false;
+            dynamics.blend_equation = false;
+            dynamics.write_mask = false;
+            engine.dynamics = Some(dynamics);
+            if let Ok(d) = larp_vk::d3d12::create_device_with(&options, &engine) {
+                out.push((Host::Vulkan, "Vulkan, static blend", d));
+            }
+        }
+    }
     out
 }
 
@@ -91,11 +110,68 @@ fn record(
     best
 }
 
+/// A compute shader that reads two root constants and does nothing.
+fn idle_cs(host: Host) -> Vec<u8> {
+    match host {
+        Host::D3d12 => hlsl(
+            "cbuffer C : register(b0) { uint k; uint b; };
+            [numthreads(64, 1, 1)] void main(uint3 id : SV_DispatchThreadID) {}",
+            "cs_5_1",
+        ),
+        Host::Vulkan => spirv(
+            "OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %main \"main\"
+OpExecutionMode %main LocalSize 64 1 1
+OpModuleProcessed \"larp.block 8 0\"
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%main = OpFunction %void None %fn
+%entry = OpLabel
+OpReturn
+OpFunctionEnd
+",
+        ),
+    }
+}
+
+/// The best time of [`ROUNDS`] to record [`DRAWS`] dispatches of one
+/// group, each after what `change` sets for dispatch `i`.
+fn dispatches(
+    device: &ID3D12Device,
+    rs: &ID3D12RootSignature,
+    pso: &ID3D12PipelineState,
+    change: impl Fn(&ID3D12GraphicsCommandList, u32),
+) -> Duration {
+    let mut best = Duration::MAX;
+    let q = queue(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+    let f = fence(device, 0);
+    for round in 0..ROUNDS {
+        let (_alloc, list) = list(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+        // SAFETY: live objects.
+        unsafe {
+            list.SetComputeRootSignature(rs);
+            list.SetPipelineState(pso);
+            list.SetComputeRoot32BitConstants(0, 2, [0u32, 0].as_ptr().cast(), 0);
+            list.Dispatch(1, 1, 1);
+            let began = Instant::now();
+            for i in 0..DRAWS {
+                change(&list, i);
+                list.Dispatch(1, 1, 1);
+            }
+            best = best.min(began.elapsed());
+        }
+        submit(&q, &list, &f, round as u64 + 1);
+        wait(&f, round as u64 + 1);
+    }
+    best
+}
+
 #[test]
 #[ignore = "a measurement; run in release with --ignored --nocapture"]
 fn the_cpu_cost_of_a_draw_with_and_without_state_changes() {
     let (vs, ps) = (colored_vs(), colored_ps());
-    for (host, device) in devices() {
+    for (host, name, device) in devices() {
         let rs = ia_root(&device);
         let base = Pso {
             vs: Some(&vs),
@@ -145,9 +221,26 @@ fn the_cpu_cost_of_a_draw_with_and_without_state_changes() {
             l.OMSetBlendFactor(Some(&[i as f32 / DRAWS as f32, 0.5, 0.5, 1.0]));
             l.IASetVertexBuffers(0, Some(&[vbs[(i & 1) as usize]]));
         });
+        let crs = root_signature(
+            &device,
+            &[constants(0, 0, 2)],
+            &[],
+            D3D12_ROOT_SIGNATURE_FLAG_NONE,
+        );
+        let cpso = compute_pso(&device, &crs, &idle_cs(host), &[]).expect("a compute pipeline");
+        let idle = dispatches(&device, &crs, &cpso, |_, _| {});
+        // SAFETY: a live list in the state set above.
+        let set = dispatches(&device, &crs, &cpso, |l, i| unsafe {
+            l.SetComputeRoot32BitConstant(0, i, 0);
+        });
         let per = |d: Duration| d.as_nanos() as f64 / f64::from(DRAWS);
         eprintln!(
-            "{host:?}: per draw, nothing changed {:.0} ns; blend factor, stencil reference, \
+            "{name}: per dispatch, nothing changed {:.0} ns; a root constant changed {:.0} ns",
+            per(idle),
+            per(set)
+        );
+        eprintln!(
+            "{name}: per draw, nothing changed {:.0} ns; blend factor, stencil reference, \
              vertex buffer and viewport changed {:.0} ns; pipeline, blend factor and vertex \
              buffer changed {:.0} ns",
             per(same),

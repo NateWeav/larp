@@ -227,6 +227,12 @@ pub struct Caps {
     /// sized ones) and `maintenance6`.
     pub maintenance5: bool,
     pub maintenance6: bool,
+    /// `VK_EXT_dynamic_rendering_unused_attachments`: a pipeline draws in
+    /// a rendering scope whose attachments are not exactly its own (a view
+    /// where it has no format, none where it has one), as D3D12 draws with
+    /// targets bound that a pipeline does not declare or declared ones not
+    /// bound ([`crate::d3d12::draw`]).
+    pub dynamic_rendering_unused_attachments: bool,
 
     // Samplers and descriptors.
     /// `samplerMirrorClampToEdge`: D3D12's `MIRROR_ONCE`.
