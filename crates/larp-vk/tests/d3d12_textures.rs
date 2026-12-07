@@ -655,10 +655,16 @@ fn clears_of_targets_with_and_without_rects_read_back_the_same() {
                 );
             },
         );
-        // The stencil plane: after the depth plane's 24 rows of 4 bytes.
-        all[24 * 16 * 4..].to_vec()
+        // The depth plane (24-bit integers) then the stencil plane.
+        all
     });
-    same_bytes("stencil clears", &stencils);
+    let both = same_bytes("depth and stencil clears", &stencils);
+    if let Some(b) = both {
+        // Depth 1.0 is all ones in 24 bits; the stencil rect is 200.
+        assert_eq!(&b[..4], &[0xff, 0xff, 0xff, 0]);
+        assert_eq!(b[24 * 16 * 4], 200);
+        assert_eq!(b[24 * 16 * 4 + 23], 7);
+    }
 }
 
 /// A multisampled 2D texture's description.

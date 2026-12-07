@@ -20,9 +20,11 @@
 //!   [`Tracker::moved`]: telling the list commands of someone else's left
 //!   it in another.
 //!
-//! What is not done: `D24_UNORM_S8_UINT` copies of the depth plane through
-//! a buffer where the image stands in as `D32_SFLOAT_S8_UINT` are
-//! converted (`convert24`); copies between a depth and a colour texture
+//! `D24_UNORM_S8_UINT` copies of the depth plane through a buffer where
+//! the image stands in as `D32_SFLOAT_S8_UINT` are converted
+//! ([`crate::d3d12::convert24`]).
+//!
+//! What is not done: copies between a depth and a colour texture
 //! (Vulkan copies images of one aspect kind) and resolves of integer
 //! formats or of depth to another place are refused (said at error level).
 
@@ -77,6 +79,9 @@ pub struct Textures {
     pub targets: Targets,
     /// What the last closed recording leaves ([`layout::join`]).
     pub(crate) summary: Option<Arc<Summary>>,
+    /// Buffers depth conversions go through, kept until the list is reset
+    /// (a closed list may run again).
+    pub(crate) scratch: Vec<crate::d3d12::convert24::Scratch>,
 }
 
 impl Textures {
@@ -85,6 +90,7 @@ impl Textures {
         self.tracker.clear();
         self.targets = Targets::default();
         self.summary = None;
+        self.scratch.clear();
     }
 
     /// The list is closed: its summary for the submissions.
@@ -600,12 +606,21 @@ impl List {
         } else {
             Use::CopySource
         };
-        self.with_textures(|device, command, _, t| {
+        self.with_textures(|device, command, pool, t| {
             let (l, before, after) = t.tracker.ensure(image, &[unit], use_);
             layout::record_moves(device, command, image, &before);
             if convert {
                 crate::d3d12::convert24::copy(
-                    shared, device, command, image, l, buffer, &regions, to_image,
+                    shared,
+                    device,
+                    command,
+                    pool.graphics,
+                    image,
+                    l,
+                    buffer,
+                    &regions,
+                    to_image,
+                    &mut t.scratch,
                 );
             } else if to_image {
                 // SAFETY: recording; the buffer and image are live, the
