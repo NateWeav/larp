@@ -745,15 +745,11 @@ impl Image {
     }
 
     /// The aspect of D3D12 plane `plane` (a copy's, a view's), as the image
-    /// has it.
-    /// (`format::plane_aspect` reads the format alone, which for a
-    /// typeless format with a depth member made a depth image says colour.)
+    /// has it ([`format::plane_aspect`]); past the planes, the first's.
     pub fn plane_aspect(&self, plane: u32) -> vk::ImageAspectFlags {
-        match (self.is_depth(), self.planes, plane) {
-            (false, _, _) => vk::ImageAspectFlags::COLOR,
-            (true, 2, 1) => vk::ImageAspectFlags::STENCIL,
-            (true, _, _) => vk::ImageAspectFlags::DEPTH,
-        }
+        format::plane_aspect(self.dxgi, self.is_depth(), plane)
+            .or_else(|| format::plane_aspect(self.dxgi, self.is_depth(), 0))
+            .unwrap_or(vk::ImageAspectFlags::COLOR)
     }
 
     /// The aspects a barrier on tracked plane `plane` moves.

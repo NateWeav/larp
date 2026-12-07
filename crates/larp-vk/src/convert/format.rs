@@ -428,17 +428,24 @@ pub fn plane_count(format: DXGI_FORMAT) -> u32 {
 }
 
 /// The Vulkan aspect of D3D12's plane `plane` of a resource of `format`
-/// (a copy's or a view's `PlaneSlice`): depth then stencil for the depth
-/// formats with stencil, the one plane of the rest. `None` past the planes.
-pub fn plane_aspect(format: DXGI_FORMAT, plane: u32) -> Option<vk::ImageAspectFlags> {
-    let i = info(format);
-    match (plane_count(format), plane) {
-        (2, 0) => Some(DEPTH),
-        (2, 1) => Some(STENCIL),
-        (1, 0) if i.depth_stencil() => Some(DEPTH),
-        (1, 0) => Some(COLOR),
-        _ => None,
+/// (a copy's or a view's `PlaneSlice`), made as a depth image where
+/// `depth` (a depth format, or a typeless one with a depth member made
+/// with `ALLOW_DEPTH_STENCIL`: `R32_TYPELESS` is colour as a format and
+/// depth as such an image): depth then stencil for the formats with
+/// stencil, depth for the rest; colour for every plane of a colour image.
+/// `None` past the planes.
+pub fn plane_aspect(format: DXGI_FORMAT, depth: bool, plane: u32) -> Option<vk::ImageAspectFlags> {
+    let planes = plane_count(format).max(1);
+    if plane >= planes {
+        return None;
     }
+    Some(
+        match (depth || info(format).depth_stencil(), planes, plane) {
+            (false, _, _) => COLOR,
+            (true, 2, 1) => STENCIL,
+            (true, _, _) => DEPTH,
+        },
+    )
 }
 
 /// The bytes of a texel (or block) of plane `plane`, and the format D3D12
@@ -912,12 +919,15 @@ mod tests {
         same!(info(d(45)).aspects, DEPTH | STENCIL);
         assert_eq!(plane_count(d(45)), 2);
         assert_eq!(plane_count(d(40)), 1);
-        same!(plane_aspect(d(44), 0), Some(DEPTH));
-        same!(plane_aspect(d(44), 1), Some(STENCIL));
-        same!(plane_aspect(d(44), 2), None);
-        same!(plane_aspect(d(55), 0), Some(DEPTH));
-        same!(plane_aspect(d(28), 0), Some(COLOR));
-        same!(plane_aspect(d(28), 1), None);
+        same!(plane_aspect(d(44), false, 0), Some(DEPTH));
+        same!(plane_aspect(d(44), true, 1), Some(STENCIL));
+        same!(plane_aspect(d(44), true, 2), None);
+        same!(plane_aspect(d(55), false, 0), Some(DEPTH));
+        same!(plane_aspect(d(28), false, 0), Some(COLOR));
+        same!(plane_aspect(d(28), false, 1), None);
+        // R32_TYPELESS: colour as a format, depth made as a depth image.
+        same!(plane_aspect(d(39), false, 0), Some(COLOR));
+        same!(plane_aspect(d(39), true, 0), Some(DEPTH));
         assert_eq!(plane_bytes(d(45), 0), Some((4, d(39))));
         assert_eq!(plane_bytes(d(20), 1), Some((1, d(60))));
         assert_eq!(plane_bytes(d(28), 0), Some((4, d(28))));
@@ -938,13 +948,19 @@ mod tests {
         // A typed image without a castable list views itself and its sRGB
         // twin only.
         let typed = image(d(28), false, &[]).unwrap();
-        same!(typed.list, [vk::Format::R8G8B8A8_UNORM, vk::Format::R8G8B8A8_SRGB]);
+        same!(
+            typed.list,
+            [vk::Format::R8G8B8A8_UNORM, vk::Format::R8G8B8A8_SRGB]
+        );
         assert!(view(&typed, d(28)).is_ok());
         assert!(view(&typed, d(29)).is_ok());
         assert!(view(&typed, d(27)).is_err());
         assert!(view(&typed, d(30)).is_err());
         let srgb = image(d(29), false, &[]).unwrap();
-        same!(view(&srgb, d(28)).unwrap().format, vk::Format::R8G8B8A8_UNORM);
+        same!(
+            view(&srgb, d(28)).unwrap().format,
+            vk::Format::R8G8B8A8_UNORM
+        );
         // Without a twin: itself only, not mutable.
         let uint = image(d(30), false, &[]).unwrap();
         assert!(uint.list.is_empty() && uint.flags.is_empty());

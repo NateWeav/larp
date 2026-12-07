@@ -336,6 +336,13 @@ fn full_barrier(device: &ash::Device, command: vk::CommandBuffer, host: bool) {
 /// graphics work or one that copies only (where every stage but copies is
 /// all commands). Split barriers and the stages this device has no
 /// extension for are all commands: never less than D3D12 asked.
+///
+/// This and [`accesses`] are the crate's one translation of enhanced
+/// barriers' sync and access bits (buffers', global and textures'): a
+/// translation of the bits alone would name stages a queue that only
+/// copies does not have (VUID-vkCmdPipelineBarrier2-srcStageMask-09673)
+/// and the ray-tracing ones the device may lack, so it takes the queue's
+/// kind and the device's capabilities.
 pub fn stages(
     sync: D3D12_BARRIER_SYNC,
     graphics: bool,

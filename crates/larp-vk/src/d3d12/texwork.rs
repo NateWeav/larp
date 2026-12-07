@@ -307,7 +307,7 @@ impl List {
     /// end half of a split one, or a whole one) and unordered access
     /// barriers on textures. Buffers' are the caller's.
     pub(crate) fn texture_transitions(&self, barriers: &[D3D12_RESOURCE_BARRIER]) {
-        self.with_textures(End::Barrier, |device, command, pool, t| {
+        self.with_textures(End::Barrier, |device, command, _, t| {
             let mut out = Vec::new();
             for b in barriers {
                 if b.Flags.0 & D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY.0 != 0 {
@@ -331,33 +331,14 @@ impl List {
                     |u| image.of_state(image.unit_split(u).2, after),
                     false,
                 );
-                let src = crate::convert::state::legacy(before);
-                let dst = crate::convert::state::legacy(after);
-                let scope = |stages: vk::PipelineStageFlags2, access| {
-                    if pool.graphics {
-                        layout::Scope { stages, access }
-                    } else {
-                        layout::Scope {
-                            stages: vk::PipelineStageFlags2::ALL_COMMANDS,
-                            access,
-                        }
-                    }
-                };
-                let (src_access, dst_access) = (
-                    vk::AccessFlags2::MEMORY_WRITE,
-                    vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
-                );
+                // From all work and its writes to all work: a legacy
+                // transition names states, not stages (and all commands is
+                // a stage of every queue).
                 out.extend(layout::barriers(
                     &image,
                     &moves,
-                    scope(
-                        src.stages | vk::PipelineStageFlags2::ALL_COMMANDS,
-                        src_access,
-                    ),
-                    scope(
-                        dst.stages | vk::PipelineStageFlags2::ALL_COMMANDS,
-                        dst_access,
-                    ),
+                    layout::Scope::ALL_BEFORE,
+                    layout::Scope::ALL_AFTER,
                 ));
             }
             if !out.is_empty() {
