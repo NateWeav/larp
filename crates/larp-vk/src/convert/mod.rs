@@ -10,11 +10,14 @@
 //!
 //! * [`format`]: every `DXGI_FORMAT`, its Vulkan format, block, family,
 //!   aspects and how a shader reads it.
+//! * [`state`]: blend, rasterizer, depth-stencil, topology, input layout,
+//!   samplers, viewports and barriers.
 //! * [`footprint`]: `GetCopyableFootprints` and
 //!   `GetResourceAllocationInfo` as arithmetic.
 
 pub mod footprint;
 pub mod format;
+pub mod state;
 
 /// An `f32` compared and hashed by its bits, so a description holding
 /// floats can be a key. `-0.0` and `0.0` are two keys, as are two NaNs of
@@ -123,6 +126,13 @@ impl<T: Raw> Raw for Vec<T> {
     type Shown = Vec<T::Shown>;
     fn raw(&self) -> Self::Shown {
         self.iter().map(Raw::raw).collect()
+    }
+}
+
+impl<A: Raw, B: Raw> Raw for (A, B) {
+    type Shown = (A::Shown, B::Shown);
+    fn raw(&self) -> Self::Shown {
+        (self.0.raw(), self.1.raw())
     }
 }
 
