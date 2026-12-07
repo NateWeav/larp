@@ -10,6 +10,9 @@ use std::hash::{BuildHasherDefault, Hasher};
 
 pub mod opt;
 mod pairs;
+/// The module's second writer: SPIR-V for a Vulkan host.
+#[path = "spirv/mod.rs"]
+pub mod spirv;
 
 /// Fast, deterministic non-cryptographic hasher (FxHash) for internal lookup
 /// tables that are never iterated (so output ordering never depends on hashes).

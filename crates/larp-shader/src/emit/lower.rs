@@ -2293,6 +2293,10 @@ pub fn host_uses_wave32() -> bool {
     if LANE_PAIRS.get() {
         return false;
     }
+    // (a SPIR-V translation: the device's subgroup sizes, for this call alone)
+    if let Some(wave32) = super::bitcode::spirv::host_wave32() {
+        return wave32;
+    }
     #[cfg(test)]
     if let Some(wave32) = TEST_HOST_WAVE32.get() {
         return wave32;
@@ -3689,7 +3693,7 @@ impl<'a> Lower<'a> {
             .collect();
         let dxil = {
             let _zone = larp_tracy::zone!("shader: write DXIL");
-            self.s.finish()
+            self.s.finish_target().map_err(Stop::Fail)?
         };
         Ok(Lowered {
             #[cfg(all(test, windows))]

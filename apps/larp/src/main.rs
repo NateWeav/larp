@@ -101,6 +101,11 @@ enum Command {
         /// Worker threads (default: every logical core).
         #[arg(long)]
         jobs: Option<std::num::NonZeroUsize>,
+        /// Write SPIR-V for a Vulkan host instead of DXIL (no replacements,
+        /// no pipelines); with --validate, check it with the Vulkan SDK's
+        /// spirv-val (`VULKAN_SDK`).
+        #[arg(long)]
+        spirv: bool,
     },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
@@ -213,13 +218,14 @@ fn main() -> Result<()> {
             pipelines,
             list,
             jobs,
+            spirv,
         } => {
             // `LARP_VIEW_LIMIT=<null slot>`: translate as on a host whose view heap is capped
             // there, with the end of the title's slots that follows from it.
             if let Some(n) = view_limit_from_env(std::env::var("LARP_VIEW_LIMIT").ok().as_deref()) {
                 larp_hle::translate_as_host(n);
             }
-            translate::run(paths, validate, pipelines, list, jobs.map(std::num::NonZeroUsize::get))
+            translate::run(paths, validate, pipelines, list, jobs.map(std::num::NonZeroUsize::get), spirv)
         }
         Command::Run {
             exe,

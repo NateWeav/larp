@@ -13,6 +13,10 @@ zlib-rs.workspace = true
 # Keys of the rules for single programs (`emit::by_hash`).
 blake3.workspace = true
 larp-tracy.workspace = true
+# The bindings a SPIR-V translation lies at (`emit::spirv`).
+larp-bind.workspace = true
+# SPIR-V's enumerations: opcodes, capabilities, decorations (Apache-2.0).
+spirv = "0.4"
 windows-sys = { workspace = true, features = ["Win32_System_LibraryLoader"] }
 windows = { workspace = true, optional = true, features = [
     "Win32_Foundation",
@@ -32,6 +36,12 @@ windows = { workspace = true, features = [
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
 ] }
+
+# SPIR-V translations validated in the tests: SPIRV-Tools' validator, built
+# from source (Apache-2.0), and run on the host's Vulkan driver through ash.
+[dev-dependencies]
+spirv-tools = { version = "0.13", default-features = false, features = ["use-compiled-tools"] }
+ash.workspace = true
 
 [features]
 # Host D3D12 pipeline checks (`emit::host`).
