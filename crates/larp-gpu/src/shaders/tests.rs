@@ -14,7 +14,7 @@
 #![allow(clippy::too_many_arguments)]
 
 #[path = "../../../larp-vk/tests/d3d12_common/mod.rs"]
-mod d3d12_common;
+pub(crate) mod d3d12_common;
 
 use d3d12_common::pipelines::{address, explain, finish, output, upload, words_bytes};
 use d3d12_common::{Host, list, run, same};

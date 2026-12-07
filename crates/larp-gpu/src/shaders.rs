@@ -98,5 +98,7 @@ pub(crate) fn blob_bytes(blob: &windows::Win32::Graphics::Direct3D::ID3DBlob) ->
     }
 }
 
+// (Its harness, `tests::d3d12_common`, is the FidelityFX tests' too:
+// `crate::ffx::tests`.)
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
