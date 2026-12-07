@@ -1207,6 +1207,29 @@ impl Shader {
         container::build(&parts)
     }
 
+    /// The finished shader in the form this thread's translation asks for:
+    /// the DXIL container ([`Self::finish`]), or a SPIR-V module (its words,
+    /// little-endian) where a SPIR-V translation runs
+    /// (`super::bitcode::spirv::with_spirv`).
+    pub fn finish_target(self) -> Result<Vec<u8>, crate::ShaderError> {
+        match super::bitcode::spirv::options() {
+            None => Ok(self.finish()),
+            Some(options) => self.finish_spirv(&options),
+        }
+    }
+
+    /// The SPIR-V module: the same clean-up and single latches as for DXIL,
+    /// then the module's SPIR-V writer.
+    fn finish_spirv(mut self, options: &super::bitcode::spirv::SpirvOptions) -> Result<Vec<u8>, crate::ShaderError> {
+        let passes = super::shader_opt() & super::bitcode::opt::MODULE;
+        if passes != 0 {
+            self.m.optimise(passes);
+        }
+        self.m.single_latches();
+        let words = super::bitcode::spirv::write(&self, options)?;
+        Ok(words.iter().flat_map(|w| w.to_le_bytes()).collect())
+    }
+
     /// The user-data buffer's annotation carries its size, known only now.
     fn fix_user_data_size(&mut self, size: u32) {
         let old = [self.m.i32(13), self.m.i32(u32::MAX)];
