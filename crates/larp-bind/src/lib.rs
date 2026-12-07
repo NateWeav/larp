@@ -15,15 +15,21 @@
 //!   shown once per type, each in a set of its own with the one binding
 //!   [`HEAP_BINDING`], an array without a size: the same slots under every
 //!   type, and a slot is read through the set of the type its view was
-//!   made as. The sampler heap is one more such set.
+//!   made as. The sampler heap is one more such set. The slots have one
+//!   index under every type but need not share their bytes: a driver
+//!   that will not keep ray-tracing structures in the same descriptors
+//!   as the other kinds has the host keep those in an array of their own
+//!   behind [`HeapKind::AccelerationStructure`]'s set, slot for slot.
 //! * **Immediate samplers** in a set of the stage's own
 //!   ([`Stage::static_sampler_set`]), sampler `n` at binding `n`.
 //! * **Root arguments** ([`Arg`], [`block`]) in push constants: each
 //!   stage has a block at a fixed offset, holding the root parameters
 //!   that stage sees, in the root signature's order. Root constants lie
 //!   there as they are; a root descriptor (a buffer by address) is the
-//!   buffer's 64-bit device address; a table of one view is that view's
-//!   index in the heap. A block larger than the stage's share of the push
+//!   buffer's 64-bit device address; a table is the index of its first
+//!   descriptor in its heap (the views' or the samplers'), and the code
+//!   reads the table's other descriptors at the indices after it. A
+//!   block larger than the stage's share of the push
 //!   constants lies in memory instead, and the push constants hold its
 //!   address ([`Block::indirect`]).
 //! * **Stage inputs and outputs** at the location of their signature
@@ -79,8 +85,9 @@ pub const HEAP_BINDING: u32 = 0;
 /// The sets of a pipeline layout: the heaps, then one of immediate
 /// samplers for each of the two stage places.
 pub const SET_COUNT: u32 = 10;
-/// The bytes of push constants a pipeline layout declares, and the least
-/// a device must offer (`maxPushConstantsSize`).
+/// The bytes of push constants a pipeline layout declares. Vulkan
+/// promises 128 (`maxPushConstantsSize`); the host runs on devices with
+/// this many and refuses the others by name.
 pub const PUSH_BYTES: u32 = 256;
 
 /// The stages a translated shader runs as.
@@ -125,7 +132,9 @@ pub enum Arg {
     /// A root descriptor: the 64-bit device address of the buffer's bytes
     /// the title's address names.
     Address,
-    /// A table of one view: the view's index in the heap, 32 bits.
+    /// A table of descriptors, one or many, views or samplers: the index
+    /// of its first descriptor in its heap, 32 bits. Those after it lie
+    /// at the indices that follow.
     Table,
 }
 
