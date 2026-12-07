@@ -31,9 +31,10 @@
 //!
 //! **Draw state.** Topology, vertex and index buffers, viewports,
 //! scissors, blend factor, stencil reference and depth bounds are kept
-//! ([`Draw`]) for the draw, which begins rendering, binds with
-//! [`crate::pipeline::Engine::bind`] and sets the dynamic states from
-//! them.
+//! ([`Draw`]) for the draw ([`crate::d3d12::draw`]), which begins
+//! rendering, binds the pipeline and sets the dynamic states from them.
+//! The setters record nothing, so they leave a rendering scope open;
+//! a dispatch ends it.
 
 use std::sync::Arc;
 
@@ -173,6 +174,20 @@ pub struct Point {
 }
 
 impl Point {
+    /// Something else bound a pipeline at this point and pushed
+    /// constants: both are recorded again at the next flush.
+    pub(crate) fn forget_bound(&mut self) {
+        self.bound_pipeline = vk::Pipeline::null();
+        self.bound_layout = vk::PipelineLayout::null();
+        self.pushed_for = None;
+    }
+
+    /// Something else pushed constants: they are pushed again at the next
+    /// flush.
+    pub(crate) fn forget_pushed(&mut self) {
+        self.pushed_for = None;
+    }
+
     /// `Set*RootSignature`: the same one again keeps the arguments, any
     /// other drops them.
     pub fn set_root(&mut self, root: Arc<RootInfo>) {
@@ -316,10 +331,22 @@ impl Draw {
     /// scissor rectangle gets an empty one (D3D12's scissor test is
     /// always on).
     pub fn viewports_and_scissors(&self) -> (Vec<vk::Viewport>, Vec<vk::Rect2D>) {
+        let mut viewports = Vec::new();
+        let mut scissors = Vec::new();
+        self.viewports_and_scissors_into(&mut viewports, &mut scissors);
+        (viewports, scissors)
+    }
+
+    /// [`Draw::viewports_and_scissors`] into vectors kept by the caller.
+    pub fn viewports_and_scissors_into(
+        &self,
+        viewports: &mut Vec<vk::Viewport>,
+        scissors: &mut Vec<vk::Rect2D>,
+    ) {
         let n = self.viewports.len().max(1);
         let empty = vk::Rect2D::default();
-        let mut viewports = Vec::with_capacity(n);
-        let mut scissors = Vec::with_capacity(n);
+        viewports.clear();
+        scissors.clear();
         for i in 0..n {
             let v = self
                 .viewports
@@ -345,7 +372,6 @@ impl Draw {
                 }
             }
         }
-        (viewports, scissors)
     }
 }
 
@@ -360,6 +386,10 @@ pub struct Binder {
     pub graphics: Point,
     pub heaps: Heaps,
     pub draw: Draw,
+    /// The draw state changed since the last draw.
+    pub(crate) draw_dirty: bool,
+    /// What the command buffer has bound for draws ([`crate::d3d12::draw`]).
+    pub(crate) gfx: crate::d3d12::draw::Bound,
     /// Scratch for a block.
     block: Vec<u8>,
 }
@@ -378,9 +408,12 @@ impl Binder {
     /// the binder has open in it is ended, and everything it bound
     /// (pipelines, descriptor buffers and sets, push constants) is taken
     /// as gone, so the next dispatch or draw binds it all again. **The
-    /// draw path keeps this true of what it adds**: a rendering scope it
-    /// has open is ended here, and dynamic state it applied is marked to
-    /// be applied again. The one hook for foreign commands.
+    /// draw path keeps this true of what it adds**: its rendering scope is
+    /// ended before (the caller records through [`List::record`], which
+    /// ends it, [`crate::d3d12::draw`]), and the graphics pipeline, every
+    /// dynamic state, the vertex and the index buffers it set are taken
+    /// as gone here, so the next draw sets them all. The one hook for
+    /// foreign commands.
     pub fn interrupt(&mut self, _device: &ash::Device, _command: vk::CommandBuffer) {
         for point in [&mut self.compute, &mut self.graphics] {
             point.bound_pipeline = vk::Pipeline::null();
@@ -390,6 +423,7 @@ impl Binder {
         }
         // A generation no heaps have: their buffers are bound again.
         self.heaps.bound = u64::MAX;
+        self.gfx = Default::default();
     }
 
     pub fn point(&mut self, kind: Kind) -> &mut Point {
@@ -434,14 +468,37 @@ impl Binder {
     /// list set: the pipeline (for compute; a draw binds a graphics one
     /// with [`crate::pipeline::Engine::bind`]), the heaps, the immediate
     /// samplers, the root arguments. Only what changed is recorded.
-    /// Returns the pipeline state.
     pub fn flush(
         &mut self,
         core: &Core,
         cmd: vk::CommandBuffer,
         pool: &Pool,
         graphics: bool,
-    ) -> Result<ComObject<PipelineState>> {
+    ) -> Result<()> {
+        // Nothing changed since the last flush at this bind point (a draw
+        // after a draw): nothing to check again, nothing to record.
+        if let Some(pso) = &self.pipeline
+            && graphics == (pso.kind != Kind::Compute)
+            && self.heaps.bound == self.heaps.generation
+        {
+            let point = match pso.kind {
+                Kind::Compute => &self.compute,
+                Kind::Vertex | Kind::Mesh => &self.graphics,
+            };
+            let pipeline = pso.pipeline();
+            if point
+                .root
+                .as_ref()
+                .is_some_and(|r| Arc::ptr_eq(r, &pso.root))
+                && point.bound_layout == pipeline.layout().raw
+                && point.heaps_for == self.heaps.generation
+                && !point.dirty
+                && point.pushed_for == Some(pso.kind)
+                && (graphics || point.bound_pipeline == pipeline.handle())
+            {
+                return Ok(());
+            }
+        }
         let pso = self.pipeline.clone().context("no pipeline state set")?;
         let kind = pso.kind;
         ensure!(
@@ -491,7 +548,7 @@ impl Binder {
             self.point(kind).values = values;
             pushed?;
         }
-        Ok(pso)
+        Ok(())
     }
 
     /// Binds the heaps' descriptor buffers (buffer mode).
@@ -746,7 +803,8 @@ impl List {
     ) {
         let core = &self.device.core;
         let mut failed = None;
-        self.record(|_, command, pool| {
+        // The setters record nothing: an open rendering scope stays.
+        self.with_scope(|_, command, pool, _, _| {
             let mut b = self.binder.lock().unwrap_or_else(|e| e.into_inner());
             if let Err(e) = f(&mut b, core, command, pool) {
                 tracing::warn!(error = %format!("{e:#}"), "{what}: dropped");
@@ -851,31 +909,61 @@ impl List {
         self.bind("SetDescriptorHeaps", |b, _, _, _| b.set_heaps(heaps));
     }
 
+    /// Runs `f` on the binding state of the open list outside any
+    /// rendering scope (a dispatch's), as [`List::bind`].
+    pub(crate) fn bind_outside(
+        &self,
+        what: &str,
+        f: impl FnOnce(&mut Binder, &Core, vk::CommandBuffer, &Pool) -> Result<()>,
+    ) {
+        let core = &self.device.core;
+        let mut failed = false;
+        self.record(|_, command, pool| {
+            let mut b = self.binder.lock().unwrap_or_else(|e| e.into_inner());
+            if self.queries.take_disturbed() {
+                b.disturbed();
+            }
+            if let Err(e) = f(&mut b, core, command, pool) {
+                tracing::warn!(error = %format!("{e:#}"), "{what}: dropped");
+                failed = true;
+            }
+        });
+        if failed {
+            self.fail(E_INVALIDARG);
+        }
+    }
+
     pub(super) fn dispatch(&self, x: u32, y: u32, z: u32) {
-        self.bind("Dispatch", |b, core, cmd, pool| {
+        self.bind_outside("Dispatch", |b, core, cmd, pool| {
             b.flush(core, cmd, pool, false)?;
             if x == 0 || y == 0 || z == 0 {
                 return Ok(());
             }
-            // SAFETY: recording, with a compute pipeline and all it reads
-            // bound.
+            // SAFETY: recording outside a rendering scope, with a compute
+            // pipeline and all it reads bound.
             unsafe { core.vk.raw().cmd_dispatch(cmd, x, y, z) };
             Ok(())
         });
     }
 
+    /// `ClearState`: the list's state as just reset, render targets
+    /// included (an open scope ends with them).
     pub(super) fn clear_state(&self, pso: Ref<ID3D12PipelineState>) {
         self.bind("ClearState", |b, _, _, _| {
-            // As a list just reset: what the command buffer has bound is
-            // bound again at the next dispatch or draw.
+            // What the command buffer has bound is bound again at the next
+            // dispatch or draw.
             *b = Binder::new(pso_of(&pso)?);
             Ok(())
         });
+        self.with_textures(|_, _, _, t| t.targets = Default::default());
     }
 
     /// Changes the draw state.
     pub(super) fn draw_state(&self, f: impl FnOnce(&mut Draw) -> Result<()>) {
-        self.bind("draw state", |b, _, _, _| f(&mut b.draw));
+        self.bind("draw state", |b, _, _, _| {
+            b.draw_dirty = true;
+            f(&mut b.draw)
+        });
     }
 
     pub(super) fn set_topology(&self, t: D3D_PRIMITIVE_TOPOLOGY) {

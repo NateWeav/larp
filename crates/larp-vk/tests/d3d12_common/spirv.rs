@@ -26,7 +26,9 @@ const OPS: &[(&str, u32)] = &[
     ("OpTypeInt", 21),
     ("OpTypeFloat", 22),
     ("OpTypeVector", 23),
+    ("OpTypeImage", 25),
     ("OpTypeSampler", 26),
+    ("OpTypeSampledImage", 27),
     ("OpTypeArray", 28),
     ("OpTypeRuntimeArray", 29),
     ("OpTypeStruct", 30),
@@ -44,11 +46,20 @@ const OPS: &[(&str, u32)] = &[
     ("OpMemberDecorate", 72),
     ("OpCompositeConstruct", 80),
     ("OpCompositeExtract", 81),
+    ("OpSampledImage", 86),
+    ("OpImageSampleExplicitLod", 88),
+    ("OpConvertFToU", 109),
+    ("OpConvertUToF", 112),
+    ("OpBitcast", 124),
     ("OpIAdd", 128),
     ("OpISub", 130),
+    ("OpFAdd", 129),
+    ("OpFSub", 131),
     ("OpIMul", 132),
+    ("OpFMul", 133),
     ("OpUMod", 137),
     ("OpEmitVertex", 218),
+    ("OpAtomicIAdd", 234),
     ("OpEndPrimitive", 219),
     ("OpLabel", 248),
     ("OpReturn", 253),
@@ -58,8 +69,10 @@ const OPS: &[(&str, u32)] = &[
 const CAPABILITIES: &[(&str, u32)] = &[
     ("Shader", 1),
     ("Geometry", 2),
+    ("DrawParameters", 4427),
     ("ShaderNonUniform", 5301),
     ("RuntimeDescriptorArray", 5302),
+    ("SampledImageArrayNonUniformIndexing", 5307),
     ("StorageBufferArrayNonUniformIndexing", 5308),
     ("PhysicalStorageBufferAddresses", 5347),
 ];
@@ -83,6 +96,7 @@ const DECORATIONS: &[(&str, u32)] = &[
     ("Block", 2),
     ("ArrayStride", 6),
     ("BuiltIn", 11),
+    ("Flat", 14),
     ("NonWritable", 24),
     ("Location", 30),
     ("Binding", 33),
@@ -90,7 +104,15 @@ const DECORATIONS: &[(&str, u32)] = &[
     ("Offset", 35),
     ("NonUniform", 5300),
 ];
-const BUILTINS: &[(&str, u32)] = &[("Position", 0), ("GlobalInvocationId", 28)];
+const BUILTINS: &[(&str, u32)] = &[
+    ("Position", 0),
+    ("FragCoord", 15),
+    ("GlobalInvocationId", 28),
+    ("VertexIndex", 42),
+    ("InstanceIndex", 43),
+    ("BaseVertex", 4424),
+    ("BaseInstance", 4425),
+];
 const STORAGE: &[(&str, u32)] = &[
     ("UniformConstant", 0),
     ("Input", 1),
@@ -102,6 +124,7 @@ const STORAGE: &[(&str, u32)] = &[
 ];
 const CONTROL: &[(&str, u32)] = &[("None", 0)];
 const ACCESS: &[(&str, u32)] = &[("None", 0), ("Aligned", 2)];
+const IMAGE_OPERANDS: &[(&str, u32)] = &[("Lod", 2)];
 
 /// The enumerants operand `index` (after the result id, if any, is taken
 /// out) of `op` is one of, given the operands before it.
@@ -120,6 +143,7 @@ fn enumerants(op: &str, index: usize, before: &[String]) -> Option<&'static [(&'
         ("OpVariable", 1) => STORAGE,
         ("OpFunction", 1) => CONTROL,
         ("OpLoad", 2) | ("OpStore", 2) => ACCESS,
+        ("OpImageSampleExplicitLod", 3) => IMAGE_OPERANDS,
         _ => return None,
     })
 }

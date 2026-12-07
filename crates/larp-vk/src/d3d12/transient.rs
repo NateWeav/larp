@@ -52,6 +52,17 @@ impl Transient {
     /// CPU writes them, and the card's address of them. Valid until the
     /// allocator is reset.
     pub fn take(&mut self, core: &Core, bytes: u64) -> Result<(*mut u8, u64), HRESULT> {
+        self.take_in(core, bytes)
+            .map(|(ptr, address, ..)| (ptr, address))
+    }
+
+    /// [`Transient::take`], with the buffer the bytes lie in and their
+    /// offset there, for commands that take a buffer rather than an address.
+    pub fn take_in(
+        &mut self,
+        core: &Core,
+        bytes: u64,
+    ) -> Result<(*mut u8, u64, vk::Buffer, u64), HRESULT> {
         let bytes = bytes.max(1);
         loop {
             if let Some(c) = self.chunks.get(self.current) {
@@ -60,7 +71,7 @@ impl Transient {
                     self.used = at + bytes;
                     // SAFETY: `at + bytes` lies within the mapped chunk.
                     let ptr = unsafe { c.memory.ptr.add(at as usize) };
-                    return Ok((ptr, c.address + at));
+                    return Ok((ptr, c.address + at, c.buffer, at));
                 }
                 if self.current + 1 < self.chunks.len() {
                     self.current += 1;

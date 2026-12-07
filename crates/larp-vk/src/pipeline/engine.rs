@@ -642,6 +642,45 @@ impl Engine {
         let Kind::Graphics { desc, states, .. } = &pipeline.inner.kind else {
             return;
         };
+        // SAFETY: the caller's word.
+        unsafe { self.record_states(cmd, desc, states, draw) };
+    }
+
+    /// Sets those of the dynamic states `pipeline` declares that are in
+    /// `only`, as [`Engine::record_dynamic`] sets all of them, and binds
+    /// `draw`'s vertex buffers where it gives any: what a draw changed since
+    /// all of them were set. Nothing for a compute pipeline.
+    ///
+    /// # Safety
+    /// As [`Engine::record_dynamic`].
+    pub unsafe fn record_dynamic_only(
+        &self,
+        cmd: vk::CommandBuffer,
+        pipeline: &Pipeline,
+        only: &[vk::DynamicState],
+        draw: &DrawValues<'_>,
+    ) {
+        let Kind::Graphics { desc, states, .. } = &pipeline.inner.kind else {
+            return;
+        };
+        let states: Vec<vk::DynamicState> = states
+            .iter()
+            .copied()
+            .filter(|s| only.contains(s))
+            .collect();
+        // SAFETY: the caller's word.
+        unsafe { self.record_states(cmd, desc, &states, draw) };
+    }
+
+    /// # Safety
+    /// As [`Engine::record_dynamic`]; `states` are of a pipeline of `desc`.
+    unsafe fn record_states(
+        &self,
+        cmd: vk::CommandBuffer,
+        desc: &GraphicsDesc,
+        states: &[vk::DynamicState],
+        draw: &DrawValues<'_>,
+    ) {
         let s = &self.shared;
         let caps = s.device.caps();
         let f = Functions {

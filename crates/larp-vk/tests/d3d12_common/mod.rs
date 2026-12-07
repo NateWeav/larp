@@ -11,6 +11,7 @@
 
 #![allow(dead_code)]
 
+pub mod draws;
 pub mod pipelines;
 pub mod spirv;
 

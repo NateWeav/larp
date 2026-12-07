@@ -25,6 +25,7 @@
 //! | [`root::RootSignature`] | `ID3D12RootSignature` |
 //! | [`pso::PipelineState`] | `ID3D12PipelineState` |
 //! | [`query::QueryHeap`] | `ID3D12QueryHeap` |
+//! | [`indirect::CommandSignature`] | `ID3D12CommandSignature` |
 //! | [`swapchain::SwapChain`] | `IDXGISwapChain` .. `IDXGISwapChain4` ([`create_swap_chain`]) |
 //!
 //! Every one has `ID3D12Object` from [`object::Base`] (name, private
@@ -56,9 +57,11 @@ mod convert24;
 pub mod core;
 pub mod descriptor;
 pub mod device;
+pub mod draw;
 pub mod features;
 pub mod fence;
 pub mod foreign;
+pub mod indirect;
 pub mod layout;
 pub mod list;
 pub mod memory;
