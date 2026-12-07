@@ -46,7 +46,7 @@ use ash::vk;
 use ash::vk::Handle;
 use larp_bind::Stage;
 
-use super::desc::{ComputeDesc, Geometry, GraphicsDesc, Shader, StaticSampler};
+use super::desc::{ComputeDesc, Geometry, GraphicsDesc, LineMode, Shader, StaticSampler};
 use super::dynamic::{DrawValues, Functions, record};
 use super::layout::{DescriptorMode, HeapCapacity, Heaps, PipelineLayout, StaticSet};
 use super::split::{Dynamics, Flavour, Hasher, Key, Part, Parts, dynamic_states, split};
@@ -643,11 +643,19 @@ impl Engine {
             return;
         };
         let s = &self.shared;
+        let caps = s.device.caps();
         let f = Functions {
             device: s.device.raw(),
             eds3: s.eds3.as_ref(),
             vertex_input: s.vertex_input.as_ref(),
-            depth_bounds: s.device.caps().depth_bounds,
+            depth_bounds: caps.depth_bounds,
+            wide_lines: caps.wide_lines,
+            viewports: if caps.multi_viewport {
+                caps.max_viewports.max(1)
+            } else {
+                1
+            },
+            null_descriptor: caps.null_descriptor,
         };
         // SAFETY: the caller's word; the engine has every function a state
         // it declares needs.
@@ -832,56 +840,7 @@ fn optimiser(shared: Arc<Shared>) {
 
 impl Shared {
     fn check(&self, desc: &GraphicsDesc) -> Result<()> {
-        let caps = self.device.caps();
-        let first = desc.geometry.shader();
-        match &desc.geometry {
-            Geometry::Vertex { geometry, .. } => {
-                ensure!(
-                    first.stage == Stage::Vertex,
-                    "a vertex slot holding a {:?} shader",
-                    first.stage
-                );
-                if let Some(gs) = geometry {
-                    ensure!(
-                        caps.geometry_shader,
-                        "a geometry stage on a device without geometryShader"
-                    );
-                    ensure!(
-                        gs.stage == Stage::Geometry,
-                        "a geometry slot holding a {:?} shader",
-                        gs.stage
-                    );
-                }
-            }
-            Geometry::Mesh { .. } => {
-                ensure!(
-                    caps.mesh_shader,
-                    "a mesh pipeline on a device without VK_EXT_mesh_shader"
-                );
-                ensure!(
-                    first.stage == Stage::Mesh,
-                    "a mesh slot holding a {:?} shader",
-                    first.stage
-                );
-            }
-        }
-        if let Some(ps) = &desc.pixel {
-            ensure!(
-                ps.stage == Stage::Pixel,
-                "a pixel slot holding a {:?} shader",
-                ps.stage
-            );
-        }
-        ensure!(
-            !desc.raster.conservative || caps.conservative_rasterization,
-            "conservative rasterisation on a device without VK_EXT_conservative_rasterization"
-        );
-        ensure!(
-            desc.multisample.samples.as_raw().is_power_of_two(),
-            "a sample count of {}",
-            desc.multisample.samples.as_raw()
-        );
-        Ok(())
+        check(desc, self.device.caps())
     }
 
     fn static_set(
@@ -1224,6 +1183,26 @@ impl Shared {
             Geometry::Mesh { .. } => vk::PrimitiveTopology::TRIANGLE_LIST,
         };
         let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default().topology(topology);
+        // Step rates other than 1 (checked against the device in `check`).
+        let divisors: Vec<vk::VertexInputBindingDivisorDescriptionKHR> = match &desc.geometry {
+            Geometry::Vertex { input, .. } if !d.vertex_input => input
+                .bindings
+                .iter()
+                .filter(|b| b.divisor != 1)
+                .map(|b| vk::VertexInputBindingDivisorDescriptionKHR {
+                    binding: b.binding,
+                    divisor: b.divisor,
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        let mut divisor_state = vk::PipelineVertexInputDivisorStateCreateInfoKHR::default()
+            .vertex_binding_divisors(&divisors);
+        let vertex_input = if divisors.is_empty() {
+            vertex_input
+        } else {
+            vertex_input.push_next(&mut divisor_state)
+        };
 
         // Pre-rasterisation: counts of zero with dynamic counts
         // (VUID-VkPipelineViewportStateCreateInfo-viewportCount-04135,
@@ -1231,9 +1210,25 @@ impl Shared {
         let viewport = vk::PipelineViewportStateCreateInfo::default();
         let mut conservative = vk::PipelineRasterizationConservativeStateCreateInfoEXT::default()
             .conservative_rasterization_mode(vk::ConservativeRasterizationModeEXT::OVERESTIMATE);
+        let caps = self.device.caps();
+        // A line mode the device has; the driver's default otherwise
+        // (`Raster::line`).
+        let line = desc
+            .raster
+            .line
+            .filter(|l| line_mode_allowed(*l, desc))
+            .filter(|l| match l {
+                LineMode::Aliased => caps.bresenham_lines,
+                LineMode::AlphaAntialiased => caps.smooth_lines,
+                LineMode::Quadrilateral { .. } => caps.rectangular_lines,
+            });
+        let mut line_state = vk::PipelineRasterizationLineStateCreateInfoKHR::default()
+            .line_rasterization_mode(
+                line.map_or(vk::LineRasterizationModeKHR::DEFAULT, LineMode::vk),
+            );
         let mut raster = vk::PipelineRasterizationStateCreateInfo::default()
             .depth_clamp_enable(!d.depth_clamp && !desc.raster.depth_clip)
-            .polygon_mode(vk::PolygonMode::FILL)
+            .polygon_mode(desc.raster.polygon_mode)
             .cull_mode(vk::CullModeFlags::NONE)
             .front_face(vk::FrontFace::CLOCKWISE)
             .line_width(1.0);
@@ -1242,6 +1237,9 @@ impl Shared {
         // (VUID-VkGraphicsPipelineCreateInfo-pDynamicState-09639).
         if d.conservative || desc.raster.conservative {
             raster = raster.push_next(&mut conservative);
+        }
+        if line.is_some() {
+            raster = raster.push_next(&mut line_state);
         }
 
         // Fragment: all of it dynamic, but the structure is read where the
@@ -1319,7 +1317,10 @@ impl Shared {
                     s
                 })
                 .collect();
-        let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&attachments);
+        let blend = vk::PipelineColorBlendStateCreateInfo::default()
+            .attachments(&attachments)
+            .logic_op_enable(desc.blend.logic_op.is_some())
+            .logic_op(desc.blend.logic_op.unwrap_or(vk::LogicOp::COPY));
 
         // `viewMask` 0 in every part that reads it (VUID-...-flags-06626,
         // -pLibraries-06627); the formats in the output part.
@@ -1682,6 +1683,107 @@ impl Pipeline {
     }
 }
 
+/// Whether line mode `l` may be drawn with the rest of `desc`: Bresenham
+/// and smooth lines not with alpha to coverage or sample shading
+/// (VUID-VkGraphicsPipelineCreateInfo-lineRasterizationMode-02766), where
+/// D3D12 allows them; those draw the driver's default lines instead.
+pub(crate) fn line_mode_allowed(l: LineMode, desc: &GraphicsDesc) -> bool {
+    !matches!(l, LineMode::Aliased | LineMode::AlphaAntialiased)
+        || !(desc.blend.alpha_to_coverage || desc.multisample.sample_shading)
+}
+
+/// Why a device with `caps` cannot make a pipeline of `desc`, if it
+/// cannot: a stage of the wrong kind, or a state the device lacks the
+/// feature for (each refusal names it).
+pub fn check(desc: &GraphicsDesc, caps: &crate::Caps) -> Result<()> {
+    let first = desc.geometry.shader();
+    match &desc.geometry {
+        Geometry::Vertex { geometry, .. } => {
+            ensure!(
+                first.stage == Stage::Vertex,
+                "a vertex slot holding a {:?} shader",
+                first.stage
+            );
+            if let Some(gs) = geometry {
+                ensure!(
+                    caps.geometry_shader,
+                    "a geometry stage on a device without geometryShader"
+                );
+                ensure!(
+                    gs.stage == Stage::Geometry,
+                    "a geometry slot holding a {:?} shader",
+                    gs.stage
+                );
+            }
+        }
+        Geometry::Mesh { .. } => {
+            ensure!(
+                caps.mesh_shader,
+                "a mesh pipeline on a device without VK_EXT_mesh_shader"
+            );
+            ensure!(
+                first.stage == Stage::Mesh,
+                "a mesh slot holding a {:?} shader",
+                first.stage
+            );
+        }
+    }
+    if let Some(ps) = &desc.pixel {
+        ensure!(
+            ps.stage == Stage::Pixel,
+            "a pixel slot holding a {:?} shader",
+            ps.stage
+        );
+    }
+    ensure!(
+        !desc.raster.conservative || caps.conservative_rasterization,
+        "conservative rasterisation on a device without VK_EXT_conservative_rasterization"
+    );
+    // VUID-VkPipelineRasterizationStateCreateInfo-polygonMode-01507.
+    ensure!(
+        desc.raster.polygon_mode == vk::PolygonMode::FILL || caps.fill_mode_non_solid,
+        "wireframe on a device without fillModeNonSolid"
+    );
+    // VUID-VkPipelineColorBlendStateCreateInfo-logicOpEnable-00606.
+    ensure!(
+        desc.blend.logic_op.is_none() || caps.logic_op,
+        "a logic op on a device without logicOp"
+    );
+    if let Geometry::Vertex { input, .. } = &desc.geometry {
+        for b in input.bindings.iter().filter(|b| b.divisor != 1) {
+            // VUID-VkVertexInputBindingDivisorDescription-inputRate-01871,
+            // -vertexAttributeInstanceRateDivisor-02229,
+            // -vertexAttributeInstanceRateZeroDivisor-02228, -divisor-01870.
+            ensure!(
+                b.rate == vk::VertexInputRate::INSTANCE,
+                "a step rate of {} on per-vertex data",
+                b.divisor
+            );
+            ensure!(
+                caps.vertex_attribute_divisor.is_some(),
+                "an instance step rate of {} on a device without VK_KHR_vertex_attribute_divisor",
+                b.divisor
+            );
+            ensure!(
+                b.divisor != 0 || caps.vertex_attribute_zero_divisor,
+                "an instance step rate of 0 on a device without vertexAttributeInstanceRateZeroDivisor"
+            );
+            ensure!(
+                b.divisor <= caps.max_vertex_attrib_divisor,
+                "an instance step rate of {} past the device's {}",
+                b.divisor,
+                caps.max_vertex_attrib_divisor
+            );
+        }
+    }
+    ensure!(
+        desc.multisample.samples.as_raw().is_power_of_two(),
+        "a sample count of {}",
+        desc.multisample.samples.as_raw()
+    );
+    Ok(())
+}
+
 /// A fragment shader that does nothing: `void main() {}`, SPIR-V 1.0.
 fn empty_fragment_shader() -> Vec<u32> {
     vec![
@@ -1733,6 +1835,95 @@ fn empty_fragment_shader() -> Vec<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::caps::Source;
+    use crate::pipeline::desc::{VertexAttribute, VertexBinding, VertexInput};
+
+    /// A pipeline drawing triangles from one per-instance buffer of step
+    /// rate `divisor`, on a device with nothing optional.
+    fn desc(divisor: u32) -> GraphicsDesc {
+        let shader = |stage| {
+            Arc::new(Shader::new(
+                stage,
+                vec![0u32; 5],
+                larp_bind::block(stage, &[]),
+            ))
+        };
+        GraphicsDesc::new(
+            Geometry::Vertex {
+                shader: shader(Stage::Vertex),
+                input: VertexInput {
+                    bindings: vec![VertexBinding {
+                        binding: 0,
+                        rate: vk::VertexInputRate::INSTANCE,
+                        divisor,
+                    }],
+                    attributes: vec![VertexAttribute {
+                        location: 0,
+                        binding: 0,
+                        format: vk::Format::R32_SFLOAT,
+                        offset: 0,
+                    }],
+                },
+                primitive: super::super::desc::PrimitiveClass::Triangle,
+                geometry: None,
+            },
+            Some(shader(Stage::Pixel)),
+        )
+    }
+
+    #[test]
+    fn wireframe_and_logic_ops_are_refused_without_their_features_and_made_with_them() {
+        let none = crate::Caps::default();
+        let mut wire = desc(1);
+        wire.raster.polygon_mode = vk::PolygonMode::LINE;
+        let e = check(&wire, &none).unwrap_err().to_string();
+        assert!(e.contains("fillModeNonSolid"), "{e}");
+        let with = crate::Caps {
+            fill_mode_non_solid: true,
+            logic_op: true,
+            ..none
+        };
+        check(&wire, &with).unwrap();
+        let mut logic = desc(1);
+        logic.blend.logic_op = Some(vk::LogicOp::XOR);
+        let e = check(&logic, &none).unwrap_err().to_string();
+        assert!(e.contains("logicOp"), "{e}");
+        check(&logic, &with).unwrap();
+        // A line mode is never refused: one the device lacks is drawn as
+        // the driver's default.
+        let mut lines = desc(1);
+        lines.raster.line = Some(LineMode::AlphaAntialiased);
+        check(&lines, &none).unwrap();
+    }
+
+    #[test]
+    fn instance_step_rates_need_the_divisor_extension_its_zero_divisor_and_its_limit() {
+        let none = crate::Caps::default();
+        check(&desc(1), &none).unwrap();
+        let e = check(&desc(3), &none).unwrap_err().to_string();
+        assert!(e.contains("vertex_attribute_divisor"), "{e}");
+        let divisor = crate::Caps {
+            vertex_attribute_divisor: Source::Khr,
+            max_vertex_attrib_divisor: 4,
+            ..none
+        };
+        check(&desc(3), &divisor).unwrap();
+        let e = check(&desc(5), &divisor).unwrap_err().to_string();
+        assert!(e.contains("past the device's 4"), "{e}");
+        let e = check(&desc(0), &divisor).unwrap_err().to_string();
+        assert!(e.contains("ZeroDivisor"), "{e}");
+        let zero = crate::Caps {
+            vertex_attribute_zero_divisor: true,
+            ..divisor
+        };
+        check(&desc(0), &zero).unwrap();
+        // A step rate on per-vertex data is refused anywhere.
+        let mut per_vertex = desc(2);
+        if let Geometry::Vertex { input, .. } = &mut per_vertex.geometry {
+            input.bindings[0].rate = vk::VertexInputRate::VERTEX;
+        }
+        assert!(check(&per_vertex, &zero).is_err());
+    }
 
     #[test]
     fn the_empty_fragment_shader_is_a_whole_module() {

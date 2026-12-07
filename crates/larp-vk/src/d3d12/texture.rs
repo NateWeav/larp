@@ -111,7 +111,7 @@ impl Shared {
         let single = v13.uniform_texel_buffer_offset_single_texel_alignment == vk::TRUE
             && v13.storage_texel_buffer_offset_single_texel_alignment == vk::TRUE;
         let limits = Limits {
-            min_storage_buffer_alignment: l.min_storage_buffer_offset_alignment.max(1),
+            min_storage_buffer_alignment: caps.min_storage_buffer_offset_alignment.max(1),
             min_uniform_buffer_alignment: l.min_uniform_buffer_offset_alignment.max(1),
             texel_buffer_alignment: if single {
                 1
@@ -125,27 +125,17 @@ impl Shared {
             max_texel_buffer_elements: u64::from(l.max_texel_buffer_elements),
             max_storage_buffer_range: u64::from(l.max_storage_buffer_range),
             max_uniform_buffer_range: u64::from(l.max_uniform_buffer_range),
-            max_samplers: l.max_sampler_allocation_count,
+            max_samplers: caps.max_sampler_allocation_count,
             max_anisotropy: l.max_sampler_anisotropy,
             max_lod_bias: l.max_sampler_lod_bias,
             depth_resolve_modes: v12.supported_depth_resolve_modes,
             stencil_resolve_modes: v12.supported_stencil_resolve_modes,
             sampler_descriptor_size: dbuf.sampler_descriptor_size,
         };
-        let mut three = vk::FormatProperties3::default();
-        let mut props = vk::FormatProperties2::default().push_next(&mut three);
-        // SAFETY: as above.
-        unsafe {
-            instance.get_physical_device_format_properties2(
-                physical,
-                vk::Format::D24_UNORM_S8_UINT,
-                &mut props,
-            )
-        };
-        use vk::FormatFeatureFlags2 as F;
-        let d24 = three.optimal_tiling_features.contains(
-            F::DEPTH_STENCIL_ATTACHMENT | F::SAMPLED_IMAGE | F::TRANSFER_SRC | F::TRANSFER_DST,
-        );
+        // The stand-in for `D24_UNORM_S8_UINT` is decided where pipelines
+        // decide their depth formats, so images and pipelines agree.
+        let d24 = crate::d3d12::pso::attachment_format(core, DXGI_FORMAT_D24_UNORM_S8_UINT)
+            .is_ok_and(|f| f == vk::Format::D24_UNORM_S8_UINT);
         tracing::debug!(
             d24,
             separate_planes = caps.separate_depth_stencil_layouts,

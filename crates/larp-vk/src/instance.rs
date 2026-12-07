@@ -6,26 +6,31 @@
 //! what is compiled for one identity is never given to another
 //! ([`Identity::scope`]).
 
-use std::ffi::CStr;
+use std::ffi::{CStr, CString};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, bail};
 use ash::vk;
 
-use crate::caps::{Caps, DynamicState3};
+use crate::caps::{Caps, DynamicState3, Source};
+use crate::vendor::Requirements;
 
 /// The instance, alive as long as anything made from it.
 pub struct Instance {
     // Kept for the loader's library, which the instance's functions are in.
-    _entry: ash::Entry,
+    entry: ash::Entry,
     raw: ash::Instance,
     /// The instance extensions enabled.
     pub surface: bool,
     pub win32_surface: bool,
     pub swapchain_colorspace: bool,
     pub debug_utils: bool,
-    /// Where the validation layer's reports go, with validation on.
+    /// The vendor instance extensions enabled
+    /// ([`crate::vendor::Requirements::instance_extensions`]).
+    pub granted_extensions: Vec<CString>,
+    /// Where the validation layer's reports go, and the reports of
+    /// addresses bound ([`crate::device::bindings`]), where either is on.
     messenger: Option<(ash::ext::debug_utils::Instance, vk::DebugUtilsMessengerEXT)>,
 }
 
@@ -51,10 +56,21 @@ pub fn validation_messages() -> Vec<String> {
 /// errors counted.
 unsafe extern "system" fn report(
     severity: vk::DebugUtilsMessageSeverityFlagsEXT,
-    _kind: vk::DebugUtilsMessageTypeFlagsEXT,
+    kind: vk::DebugUtilsMessageTypeFlagsEXT,
     data: *const vk::DebugUtilsMessengerCallbackDataEXT<'_>,
     _user: *mut std::ffi::c_void,
 ) -> vk::Bool32 {
+    if kind.contains(vk::DebugUtilsMessageTypeFlagsEXT::DEVICE_ADDRESS_BINDING) {
+        // SAFETY: the driver's report of a binding, alive for the call.
+        unsafe { crate::device::bindings::heard(data) };
+        return vk::FALSE;
+    }
+    if !severity.intersects(
+        vk::DebugUtilsMessageSeverityFlagsEXT::ERROR
+            | vk::DebugUtilsMessageSeverityFlagsEXT::WARNING,
+    ) {
+        return vk::FALSE;
+    }
     // SAFETY: the layer passes its report, alive for the call.
     let text = unsafe { data.as_ref() }
         // SAFETY: as above; the message is a null-terminated string.
@@ -168,6 +184,12 @@ impl Instance {
     /// program. `validation` asks for the Khronos validation layer and is
     /// an error where the layer is not installed.
     pub fn new(validation: bool) -> Result<Self> {
+        Self::with_requirements(validation, &Requirements::default())
+    }
+
+    /// [`Instance::new`], with the instance extensions vendor SDKs ask
+    /// for, each where the loader offers it ([`Instance::granted_extensions`]).
+    pub fn with_requirements(validation: bool, requirements: &Requirements) -> Result<Self> {
         // SAFETY: loading the system's Vulkan loader; its initialisers are
         // the loader's own.
         let entry = unsafe { ash::Entry::load() }.context("no Vulkan loader on this system")?;
@@ -192,7 +214,7 @@ impl Instance {
         let win32_surface = has(ash::khr::win32_surface::NAME);
         let swapchain_colorspace = has(ash::ext::swapchain_colorspace::NAME);
         let debug_utils = has(ash::ext::debug_utils::NAME);
-        let mut extensions = Vec::new();
+        let mut names: Vec<&CStr> = Vec::new();
         for (on, name) in [
             (surface, ash::khr::surface::NAME),
             (win32_surface, ash::khr::win32_surface::NAME),
@@ -200,9 +222,21 @@ impl Instance {
             (debug_utils, ash::ext::debug_utils::NAME),
         ] {
             if on {
-                extensions.push(name.as_ptr());
+                names.push(name);
             }
         }
+        let mut granted_extensions = Vec::new();
+        for &name in &requirements.instance_extensions {
+            if !has(name) {
+                tracing::debug!(extension = ?name, "vulkan: a vendor instance extension is not offered");
+            } else if !names.contains(&name) {
+                names.push(name);
+                granted_extensions.push(name.to_owned());
+            } else {
+                granted_extensions.push(name.to_owned());
+            }
+        }
+        let extensions: Vec<*const std::ffi::c_char> = names.iter().map(|n| n.as_ptr()).collect();
         const VALIDATION: &CStr = c"VK_LAYER_KHRONOS_validation";
         let mut layers = Vec::new();
         if validation {
@@ -227,18 +261,25 @@ impl Instance {
         // SAFETY: `info` and all it points to live across the call.
         let raw =
             unsafe { entry.create_instance(&info, None) }.context("vkCreateInstance failed")?;
-        let messenger = (validation && debug_utils).then(|| {
+        // One messenger: the validation layer's errors and warnings where
+        // it is on, and always the addresses bound, which a device made
+        // with `VK_EXT_device_address_binding_report` reports at the
+        // information level (and nothing else does at that level of that
+        // type).
+        let messenger = debug_utils.then(|| {
             let utils = ash::ext::debug_utils::Instance::new(&entry, &raw);
+            let mut severity = vk::DebugUtilsMessageSeverityFlagsEXT::INFO;
+            let mut kinds = vk::DebugUtilsMessageTypeFlagsEXT::DEVICE_ADDRESS_BINDING;
+            if validation {
+                severity |= vk::DebugUtilsMessageSeverityFlagsEXT::ERROR
+                    | vk::DebugUtilsMessageSeverityFlagsEXT::WARNING;
+                kinds |= vk::DebugUtilsMessageTypeFlagsEXT::GENERAL
+                    | vk::DebugUtilsMessageTypeFlagsEXT::VALIDATION
+                    | vk::DebugUtilsMessageTypeFlagsEXT::PERFORMANCE;
+            }
             let info = vk::DebugUtilsMessengerCreateInfoEXT::default()
-                .message_severity(
-                    vk::DebugUtilsMessageSeverityFlagsEXT::ERROR
-                        | vk::DebugUtilsMessageSeverityFlagsEXT::WARNING,
-                )
-                .message_type(
-                    vk::DebugUtilsMessageTypeFlagsEXT::GENERAL
-                        | vk::DebugUtilsMessageTypeFlagsEXT::VALIDATION
-                        | vk::DebugUtilsMessageTypeFlagsEXT::PERFORMANCE,
-                )
+                .message_severity(severity)
+                .message_type(kinds)
                 .pfn_user_callback(Some(report));
             // SAFETY: a live instance with the extension enabled.
             unsafe { utils.create_debug_utils_messenger(&info, None) }
@@ -246,14 +287,20 @@ impl Instance {
                 .map(|m| (utils, m))
         });
         Ok(Self {
-            _entry: entry,
+            entry,
             raw,
             surface,
             win32_surface,
             swapchain_colorspace,
             debug_utils,
+            granted_extensions,
             messenger: messenger.flatten(),
         })
+    }
+
+    /// The loader's entry points.
+    pub fn entry(&self) -> &ash::Entry {
+        &self.entry
     }
 
     /// The instance's functions.
@@ -295,22 +342,67 @@ impl Instance {
                 .any(|e| e.extension_name_as_c_str().is_ok_and(|n| n == name))
         };
 
+        // Extension structures go into the queries only where the
+        // extension is offered: a driver may answer a structure it knows
+        // for an extension it does not list, which is not to be enabled.
         let mut v11p = vk::PhysicalDeviceVulkan11Properties::default();
         let mut v12p = vk::PhysicalDeviceVulkan12Properties::default();
         let mut v13p = vk::PhysicalDeviceVulkan13Properties::default();
         let mut gplp = vk::PhysicalDeviceGraphicsPipelineLibraryPropertiesEXT::default();
         let mut hostp = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
+        let mut eds3p = vk::PhysicalDeviceExtendedDynamicState3PropertiesEXT::default();
+        let mut consp = vk::PhysicalDeviceConservativeRasterizationPropertiesEXT::default();
+        let mut divp_khr = vk::PhysicalDeviceVertexAttributeDivisorPropertiesKHR::default();
+        let mut divp_ext = vk::PhysicalDeviceVertexAttributeDivisorPropertiesEXT::default();
+        let mut dbufp = vk::PhysicalDeviceDescriptorBufferPropertiesEXT::default();
+        let mut meshp = vk::PhysicalDeviceMeshShaderPropertiesEXT::default();
+        let divisor = if has(ash::khr::vertex_attribute_divisor::NAME) {
+            Source::Khr
+        } else if has(ash::ext::vertex_attribute_divisor::NAME) {
+            Source::Ext
+        } else {
+            Source::None
+        };
         let mut props = vk::PhysicalDeviceProperties2::default()
             .push_next(&mut v11p)
             .push_next(&mut v12p)
-            .push_next(&mut v13p)
-            .push_next(&mut gplp)
-            .push_next(&mut hostp);
-        // SAFETY: a chain of live structures; a driver skips those it
-        // does not know and leaves them zeroed.
+            .push_next(&mut v13p);
+        if has(ash::ext::graphics_pipeline_library::NAME) {
+            props = props.push_next(&mut gplp);
+        }
+        if has(ash::ext::external_memory_host::NAME) {
+            props = props.push_next(&mut hostp);
+        }
+        if has(ash::ext::extended_dynamic_state3::NAME) {
+            props = props.push_next(&mut eds3p);
+        }
+        if has(ash::ext::conservative_rasterization::NAME) {
+            props = props.push_next(&mut consp);
+        }
+        match divisor {
+            Source::Khr => props = props.push_next(&mut divp_khr),
+            Source::Ext => props = props.push_next(&mut divp_ext),
+            Source::None => {}
+        }
+        if has(ash::ext::descriptor_buffer::NAME) {
+            props = props.push_next(&mut dbufp);
+        }
+        if has(ash::ext::mesh_shader::NAME) {
+            props = props.push_next(&mut meshp);
+        }
+        // SAFETY: a chain of live structures, each of an extension the
+        // device offers.
         unsafe { instance.get_physical_device_properties2(physical, &mut props) };
         let core = props.properties;
+        let limits = core.limits;
 
+        let line = if has(ash::khr::line_rasterization::NAME) {
+            Source::Khr
+        } else if has(ash::ext::line_rasterization::NAME) {
+            Source::Ext
+        } else {
+            Source::None
+        };
         let mut v11 = vk::PhysicalDeviceVulkan11Features::default();
         let mut v12 = vk::PhysicalDeviceVulkan12Features::default();
         let mut v13 = vk::PhysicalDeviceVulkan13Features::default();
@@ -326,31 +418,58 @@ impl Instance {
         let mut vrs = vk::PhysicalDeviceFragmentShadingRateFeaturesKHR::default();
         let mut border = vk::PhysicalDeviceCustomBorderColorFeaturesEXT::default();
         let mut clip = vk::PhysicalDeviceDepthClipEnableFeaturesEXT::default();
-        let mut robust2 = vk::PhysicalDeviceRobustness2FeaturesEXT::default();
+        // `KHR` and `EXT` share these two structures.
+        let mut lines = vk::PhysicalDeviceLineRasterizationFeaturesKHR::default();
+        let mut div = vk::PhysicalDeviceVertexAttributeDivisorFeaturesKHR::default();
+        let mut bias = vk::PhysicalDeviceDepthBiasControlFeaturesEXT::default();
+        let mut robust = vk::PhysicalDeviceRobustness2FeaturesEXT::default();
+        let mut m5 = vk::PhysicalDeviceMaintenance5FeaturesKHR::default();
+        let mut m6 = vk::PhysicalDeviceMaintenance6FeaturesKHR::default();
+        let mut bary = vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR::default();
+        let mut interlock = vk::PhysicalDeviceFragmentShaderInterlockFeaturesEXT::default();
+        let mut image64 = vk::PhysicalDeviceShaderImageAtomicInt64FeaturesEXT::default();
+        let mut fault = vk::PhysicalDeviceFaultFeaturesEXT::default();
+        let mut binding = vk::PhysicalDeviceAddressBindingReportFeaturesEXT::default();
         let mut features = vk::PhysicalDeviceFeatures2::default()
             .push_next(&mut v11)
             .push_next(&mut v12)
-            .push_next(&mut v13)
-            .push_next(&mut gpl)
-            .push_next(&mut eds2)
-            .push_next(&mut eds3)
-            .push_next(&mut vids)
-            .push_next(&mut dbuf)
-            .push_next(&mut mutable)
-            .push_next(&mut mesh)
-            .push_next(&mut accel)
-            .push_next(&mut rayq)
-            .push_next(&mut vrs)
-            .push_next(&mut border)
-            .push_next(&mut clip)
-            .push_next(&mut robust2);
+            .push_next(&mut v13);
+        macro_rules! chain {
+            ($($on:expr => $s:expr),* $(,)?) => {
+                $(if $on { features = features.push_next($s); })*
+            };
+        }
+        chain!(
+            has(ash::ext::graphics_pipeline_library::NAME) => &mut gpl,
+            has(ash::ext::extended_dynamic_state2::NAME) => &mut eds2,
+            has(ash::ext::extended_dynamic_state3::NAME) => &mut eds3,
+            has(ash::ext::vertex_input_dynamic_state::NAME) => &mut vids,
+            has(ash::ext::descriptor_buffer::NAME) => &mut dbuf,
+            has(ash::ext::mutable_descriptor_type::NAME) => &mut mutable,
+            has(ash::ext::mesh_shader::NAME) => &mut mesh,
+            has(ash::khr::acceleration_structure::NAME) => &mut accel,
+            has(ash::khr::ray_query::NAME) => &mut rayq,
+            has(ash::khr::fragment_shading_rate::NAME) => &mut vrs,
+            has(ash::ext::custom_border_color::NAME) => &mut border,
+            has(ash::ext::depth_clip_enable::NAME) => &mut clip,
+            line.is_some() => &mut lines,
+            divisor.is_some() => &mut div,
+            has(ash::ext::depth_bias_control::NAME) => &mut bias,
+            has(ash::ext::robustness2::NAME) => &mut robust,
+            has(ash::khr::maintenance5::NAME) => &mut m5,
+            has(ash::khr::maintenance6::NAME) => &mut m6,
+            has(ash::khr::fragment_shader_barycentric::NAME) => &mut bary,
+            has(ash::ext::fragment_shader_interlock::NAME) => &mut interlock,
+            has(ash::ext::shader_image_atomic_int64::NAME) => &mut image64,
+            has(ash::ext::device_fault::NAME) => &mut fault,
+            has(ash::ext::device_address_binding_report::NAME) => &mut binding,
+        );
         // SAFETY: as for the properties.
         unsafe { instance.get_physical_device_features2(physical, &mut features) };
         let f = features.features;
 
-        // A feature counts with its extension only: a structure a driver
-        // does not know stays zeroed, and one it knows for an extension it
-        // does not list is not to be enabled.
+        // A feature counts with its extension only (and its structure was
+        // queried only then: a structure not asked for stays zeroed).
         let on = |ext: &CStr, feature: vk::Bool32| has(ext) && feature == vk::TRUE;
         let t = |feature: vk::Bool32| feature == vk::TRUE;
         let has_eds3 = has(ash::ext::extended_dynamic_state3::NAME);
@@ -365,6 +484,8 @@ impl Instance {
             && t(v12.descriptor_binding_uniform_buffer_update_after_bind)
             && t(v12.shader_sampled_image_array_non_uniform_indexing)
             && t(v12.shader_storage_buffer_array_non_uniform_indexing);
+        let calibrated = self.calibration_source(physical, &has);
+        let conservative = has(ash::ext::conservative_rasterization::NAME);
         let caps = Caps {
             api_version: core.api_version,
             dynamic_rendering: t(v13.dynamic_rendering),
@@ -391,6 +512,19 @@ impl Instance {
             geometry_shader: t(f.geometry_shader),
             tessellation_shader: t(f.tessellation_shader),
             fragment_stores_and_atomics: t(f.fragment_stores_and_atomics),
+            shader_demote_to_helper: t(v13.shader_demote_to_helper_invocation),
+            host_query_reset: t(v12.host_query_reset),
+
+            max_push_constants_size: limits.max_push_constants_size,
+            max_bound_descriptor_sets: limits.max_bound_descriptor_sets,
+            max_color_attachments: limits.max_color_attachments,
+            max_vertex_input_bindings: limits.max_vertex_input_bindings,
+            max_vertex_input_attributes: limits.max_vertex_input_attributes,
+            max_viewports: limits.max_viewports,
+            max_sampler_allocation_count: limits.max_sampler_allocation_count,
+            min_texel_buffer_offset_alignment: limits.min_texel_buffer_offset_alignment,
+            min_storage_buffer_offset_alignment: limits.min_storage_buffer_offset_alignment,
+
             graphics_pipeline_library: has(ash::khr::pipeline_library::NAME)
                 && on(
                     ash::ext::graphics_pipeline_library::NAME,
@@ -425,23 +559,137 @@ impl Instance {
                 ),
                 line_rasterization_mode: d3(eds3.extended_dynamic_state3_line_rasterization_mode),
             },
+            dynamic_topology_unrestricted: has_eds3
+                && t(eds3p.dynamic_primitive_topology_unrestricted),
             vertex_input_dynamic_state: on(
                 ash::ext::vertex_input_dynamic_state::NAME,
                 vids.vertex_input_dynamic_state,
             ),
+
+            fill_mode_non_solid: t(f.fill_mode_non_solid),
+            logic_op: t(f.logic_op),
+            multi_viewport: t(f.multi_viewport),
+            wide_lines: t(f.wide_lines),
+            line_rasterization: line,
+            rectangular_lines: line.is_some() && t(lines.rectangular_lines),
+            bresenham_lines: line.is_some() && t(lines.bresenham_lines),
+            smooth_lines: line.is_some() && t(lines.smooth_lines),
+            vertex_attribute_divisor: if divisor.is_some()
+                && t(div.vertex_attribute_instance_rate_divisor)
+            {
+                divisor
+            } else {
+                Source::None
+            },
+            vertex_attribute_zero_divisor: divisor.is_some()
+                && t(div.vertex_attribute_instance_rate_divisor)
+                && t(div.vertex_attribute_instance_rate_zero_divisor),
+            max_vertex_attrib_divisor: match divisor {
+                Source::Khr => divp_khr.max_vertex_attrib_divisor,
+                Source::Ext => divp_ext.max_vertex_attrib_divisor,
+                Source::None => 0,
+            },
+            depth_bias_control: on(ash::ext::depth_bias_control::NAME, bias.depth_bias_control),
+            depth_bias_exact: on(ash::ext::depth_bias_control::NAME, bias.depth_bias_control)
+                && t(bias.depth_bias_exact),
+            depth_clip_enable: on(ash::ext::depth_clip_enable::NAME, clip.depth_clip_enable),
+            conservative_rasterization: conservative,
+            conservative_tier: crate::caps::conservative_tier(
+                conservative,
+                consp.primitive_overestimation_size,
+                t(consp.degenerate_triangles_rasterized),
+                t(consp.fully_covered_fragment_shader_input_variable),
+            ),
+            multiview: t(v11.multiview),
+            maintenance5: on(ash::khr::maintenance5::NAME, m5.maintenance5),
+            maintenance6: on(ash::khr::maintenance6::NAME, m6.maintenance6),
+
+            sampler_mirror_clamp_to_edge: t(v12.sampler_mirror_clamp_to_edge),
+            separate_depth_stencil_layouts: t(v12.separate_depth_stencil_layouts),
+            sampler_filter_minmax: t(v12.sampler_filter_minmax),
+            custom_border_color: on(
+                ash::ext::custom_border_color::NAME,
+                border.custom_border_colors,
+            ),
+            custom_border_color_without_format: on(
+                ash::ext::custom_border_color::NAME,
+                border.custom_border_colors,
+            ) && t(border.custom_border_color_without_format),
+            null_descriptor: on(ash::ext::robustness2::NAME, robust.null_descriptor),
+            texel_buffer_update_after_bind: t(
+                v12.descriptor_binding_uniform_texel_buffer_update_after_bind
+            ) && t(
+                v12.descriptor_binding_storage_texel_buffer_update_after_bind
+            ),
+            acceleration_structure_update_after_bind: has(ash::khr::acceleration_structure::NAME)
+                && t(accel.descriptor_binding_acceleration_structure_update_after_bind),
+            variable_descriptor_count: t(v12.descriptor_binding_variable_descriptor_count),
+            non_uniform_indexing_all: t(v12.shader_uniform_texel_buffer_array_non_uniform_indexing)
+                && t(v12.shader_storage_texel_buffer_array_non_uniform_indexing)
+                && t(v12.shader_storage_image_array_non_uniform_indexing)
+                && t(v12.shader_uniform_buffer_array_non_uniform_indexing),
             descriptor_buffer: on(ash::ext::descriptor_buffer::NAME, dbuf.descriptor_buffer),
             mutable_descriptor_type: on(
                 ash::ext::mutable_descriptor_type::NAME,
                 mutable.mutable_descriptor_type,
             ),
+            max_descriptor_buffer_bindings: dbufp.max_descriptor_buffer_bindings,
+            max_resource_descriptor_buffer_bindings: dbufp.max_resource_descriptor_buffer_bindings,
+            max_sampler_descriptor_buffer_bindings: dbufp.max_sampler_descriptor_buffer_bindings,
+
+            shader_draw_parameters: t(v11.shader_draw_parameters),
+            subgroup_operations: v11p.subgroup_supported_operations.as_raw(),
+            subgroup_stages: v11p.subgroup_supported_stages.as_raw(),
+            subgroup_quad_all_stages: t(v11p.subgroup_quad_operations_in_all_stages),
+            shader_int8: t(v12.shader_int8),
+            shader_float64: t(f.shader_float64),
+            storage_image_extended_formats: t(f.shader_storage_image_extended_formats),
+            storage_image_read_without_format: t(f.shader_storage_image_read_without_format),
+            storage_image_write_without_format: t(f.shader_storage_image_write_without_format),
+            storage_image_multisample: t(f.shader_storage_image_multisample),
+            image_gather_extended: t(f.shader_image_gather_extended),
+            clip_distance: t(f.shader_clip_distance),
+            cull_distance: t(f.shader_cull_distance),
+            buffer_int64_atomics: t(v12.shader_buffer_int64_atomics),
+            shared_int64_atomics: t(v12.shader_shared_int64_atomics),
+            image_int64_atomics: on(
+                ash::ext::shader_image_atomic_int64::NAME,
+                image64.shader_image_int64_atomics,
+            ),
+            fragment_shader_barycentric: on(
+                ash::khr::fragment_shader_barycentric::NAME,
+                bary.fragment_shader_barycentric,
+            ),
+            fragment_shader_interlock: on(
+                ash::ext::fragment_shader_interlock::NAME,
+                interlock.fragment_shader_pixel_interlock,
+            ),
+            shader_stencil_export: has(ash::ext::shader_stencil_export::NAME),
+            shader_output_layer: t(v12.shader_output_layer),
+            shader_output_viewport_index: t(v12.shader_output_viewport_index),
+            occlusion_query_precise: t(f.occlusion_query_precise),
+            pipeline_statistics_query: t(f.pipeline_statistics_query),
+
             mesh_shader: on(ash::ext::mesh_shader::NAME, mesh.mesh_shader),
             task_shader: on(ash::ext::mesh_shader::NAME, mesh.task_shader),
+            mesh_primitive_shading_rate: on(
+                ash::ext::mesh_shader::NAME,
+                mesh.primitive_fragment_shading_rate_mesh_shader,
+            ),
+            mesh_multiview: on(ash::ext::mesh_shader::NAME, mesh.multiview_mesh_shader),
+            max_mesh_output_vertices: meshp.max_mesh_output_vertices,
+            max_mesh_output_primitives: meshp.max_mesh_output_primitives,
+            max_mesh_work_group_invocations: meshp.max_mesh_work_group_invocations,
+            max_task_work_group_invocations: meshp.max_task_work_group_invocations,
+            max_task_payload_size: meshp.max_task_payload_size,
+            max_mesh_shared_memory_size: meshp.max_mesh_shared_memory_size,
             acceleration_structure: has(ash::khr::deferred_host_operations::NAME)
                 && on(
                     ash::khr::acceleration_structure::NAME,
                     accel.acceleration_structure,
                 ),
             ray_query: on(ash::khr::ray_query::NAME, rayq.ray_query),
+
             external_memory_host: has(ash::ext::external_memory_host::NAME),
             host_pointer_alignment: hostp.min_imported_host_pointer_alignment,
             sparse_binding: t(f.sparse_binding),
@@ -451,21 +699,25 @@ impl Instance {
             sparse_residency_aliased: t(f.sparse_residency_aliased),
             min_subgroup_size: v13p.min_subgroup_size,
             max_subgroup_size: v13p.max_subgroup_size,
+
+            calibrated_timestamps: calibrated,
+            device_fault: on(ash::ext::device_fault::NAME, fault.device_fault),
+            device_fault_vendor_binary: on(ash::ext::device_fault::NAME, fault.device_fault)
+                && t(fault.device_fault_vendor_binary),
+            // It reports through the debug messenger, which needs
+            // `VK_EXT_debug_utils` on the instance.
+            address_binding_report: self.debug_utils
+                && on(
+                    ash::ext::device_address_binding_report::NAME,
+                    binding.report_address_binding,
+                ),
+            buffer_marker: has(ash::amd::buffer_marker::NAME),
+
             fragment_shading_rate: on(
                 ash::khr::fragment_shading_rate::NAME,
                 vrs.pipeline_fragment_shading_rate,
             ),
-            custom_border_color: on(
-                ash::ext::custom_border_color::NAME,
-                border.custom_border_colors,
-            ),
-            depth_clip_enable: on(ash::ext::depth_clip_enable::NAME, clip.depth_clip_enable),
-            conservative_rasterization: has(ash::ext::conservative_rasterization::NAME),
             swapchain: has(ash::khr::swapchain::NAME),
-            separate_depth_stencil_layouts: t(v12.separate_depth_stencil_layouts),
-            null_descriptor: on(ash::ext::robustness2::NAME, robust2.null_descriptor),
-            sampler_mirror_clamp_to_edge: t(v12.sampler_mirror_clamp_to_edge),
-            sampler_filter_minmax: t(v12.sampler_filter_minmax),
         };
 
         // SAFETY: `physical` came from this instance.
@@ -508,6 +760,42 @@ impl Instance {
             luid: (v11p.device_luid_valid == vk::TRUE).then_some(v11p.device_luid),
             timestamp_period: core.limits.timestamp_period,
         })
+    }
+
+    /// The extension `ID3D12CommandQueue::GetClockCalibration` is made
+    /// of, where the device offers one whose time domains include both
+    /// the device's own and the CPU's performance counter (Windows'
+    /// `QueryPerformanceCounter`, D3D12's CPU clock).
+    fn calibration_source(
+        &self,
+        physical: vk::PhysicalDevice,
+        has: &dyn Fn(&CStr) -> bool,
+    ) -> Source {
+        let domains = if has(ash::khr::calibrated_timestamps::NAME) {
+            let f = ash::khr::calibrated_timestamps::Instance::new(&self.entry, &self.raw);
+            // SAFETY: `physical` came from this instance, which offers the
+            // command with the device extension (an instance-level one).
+            (Source::Khr, unsafe {
+                f.get_physical_device_calibrateable_time_domains(physical)
+            })
+        } else if has(ash::ext::calibrated_timestamps::NAME) {
+            let f = ash::ext::calibrated_timestamps::Instance::new(&self.entry, &self.raw);
+            // SAFETY: as above.
+            (Source::Ext, unsafe {
+                f.get_physical_device_calibrateable_time_domains(physical)
+            })
+        } else {
+            return Source::None;
+        };
+        match domains {
+            (source, Ok(d))
+                if d.contains(&vk::TimeDomainKHR::DEVICE)
+                    && d.contains(&vk::TimeDomainKHR::QUERY_PERFORMANCE_COUNTER) =>
+            {
+                source
+            }
+            _ => Source::None,
+        }
     }
 }
 
@@ -570,6 +858,11 @@ mod tests {
             image_cube_array: true,
             texture_compression_bc: true,
             fragment_stores_and_atomics: true,
+            shader_demote_to_helper: true,
+            host_query_reset: true,
+            max_push_constants_size: crate::caps::PUSH_BYTES,
+            max_bound_descriptor_sets: crate::caps::SET_COUNT,
+            max_color_attachments: crate::caps::COLOR_TARGETS,
             swapchain: true,
             ..Caps::default()
         };

@@ -165,11 +165,19 @@ impl Resource {
         ptr: *mut u8,
         place: Place,
     ) -> Self {
+        let address = device.core.address(buffer);
+        crate::d3d12::query::addresses::note(&device.core.vk, address, desc.Width, buffer);
+        let base = Base::default();
+        base.show_as(
+            &device.core.vk,
+            vk::ObjectType::BUFFER,
+            vk::Handle::as_raw(buffer),
+        );
         Self {
-            base: Base::default(),
+            base,
             device: device.clone(),
             desc: normal(desc),
-            address: device.core.address(buffer),
+            address,
             buffer,
             ptr,
             place,
@@ -187,8 +195,14 @@ impl Resource {
         place: Place,
     ) -> Self {
         let separate = device.textures.separate_planes;
+        let base = Base::default();
+        base.show_as(
+            &device.core.vk,
+            vk::ObjectType::IMAGE,
+            vk::Handle::as_raw(image),
+        );
         Self {
-            base: Base::default(),
+            base,
             device: device.clone(),
             desc: plan.desc,
             buffer: vk::Buffer::null(),
@@ -599,6 +613,7 @@ impl Drop for Resource {
             ),
             None => (vk::Image::null(), Vec::new()),
         };
+        crate::d3d12::query::addresses::forget(&core.vk, self.address, buffer);
         let (memory, heaps) = match &mut self.place {
             Place::Committed { memory, .. } => (memory.take(), Vec::new()),
             Place::Placed { heap } => (None, vec![heap.clone()]),

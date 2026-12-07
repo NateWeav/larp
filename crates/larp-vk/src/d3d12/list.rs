@@ -38,6 +38,7 @@ use crate::d3d12::device::Device;
 use crate::d3d12::object::{Base, device_child, stub};
 use crate::d3d12::resource::Resource;
 use crate::d3d12::texwork::Textures;
+use crate::d3d12::transient::Transient;
 
 /// An allocator's command pool and the command buffers made from it.
 pub struct Pool {
@@ -46,6 +47,9 @@ pub struct Pool {
     /// Whether the family runs graphics work (not only copies).
     pub graphics: bool,
     state: Mutex<PoolState>,
+    /// Memory the lists recorded on it read when they run
+    /// ([`crate::d3d12::transient`]).
+    pub transient: Mutex<Transient>,
 }
 
 struct PoolState {
@@ -78,6 +82,7 @@ impl Pool {
                 used: Vec::new(),
                 recording: 0,
             }),
+            transient: Mutex::default(),
         })
     }
 
@@ -141,12 +146,20 @@ impl Pool {
         .map_err(|r| self.core.failed(r))?;
         let used = std::mem::take(&mut s.used);
         s.free.extend(used);
+        self.transient
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reset();
         Ok(())
     }
 }
 
 impl Drop for Pool {
     fn drop(&mut self) {
+        self.transient
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .release(&self.core);
         let raw = self.lock().raw;
         self.core.retire(move |device| {
             // SAFETY: none of its command buffers runs any more.
@@ -222,6 +235,11 @@ pub struct List {
     pub device: ComObject<Device>,
     pub kind: D3D12_COMMAND_LIST_TYPE,
     state: Mutex<ListState>,
+    /// Pipeline, root signatures and arguments, heaps, draw state
+    /// ([`crate::d3d12::bind`]).
+    pub(super) binder: Mutex<crate::d3d12::bind::Binder>,
+    /// Queries and labels ([`crate::d3d12::query`]).
+    pub queries: crate::d3d12::query::ListQueries,
 }
 
 /// A barrier from all work and its writes to all later work, and to the
@@ -387,6 +405,8 @@ impl List {
                 error: None,
                 textures: Textures::default(),
             }),
+            binder: Mutex::default(),
+            queries: Default::default(),
         })
     }
 
@@ -431,7 +451,7 @@ impl List {
     /// Records with the open command buffer: nothing where the list is not
     /// open (D3D12 removes the device then; here the call is dropped and
     /// `Close` says so).
-    fn record(&self, f: impl FnOnce(&ash::Device, vk::CommandBuffer, &Pool)) {
+    pub(crate) fn record(&self, f: impl FnOnce(&ash::Device, vk::CommandBuffer, &Pool)) {
         let mut s = self.lock();
         if !s.open {
             s.error.get_or_insert(E_FAIL);
@@ -450,7 +470,7 @@ impl List {
     fn reset(
         &self,
         allocator: Ref<ID3D12CommandAllocator>,
-        _state: Ref<ID3D12PipelineState>,
+        state: Ref<ID3D12PipelineState>,
     ) -> windows_core::Result<()> {
         let allocator = allocator
             .ok()?
@@ -471,6 +491,10 @@ impl List {
         s.open = true;
         s.error = None;
         s.textures.reset();
+        let initial = state.as_ref().and_then(crate::d3d12::pso::of);
+        *self.binder.lock().unwrap_or_else(|e| e.into_inner()) =
+            crate::d3d12::bind::Binder::new(initial);
+        self.queries.reset();
         Ok(())
     }
 
@@ -485,6 +509,7 @@ impl List {
         s.textures.close();
         let r = s.current.as_ref().expect("an open list records");
         let device = self.device.core.vk.raw();
+        self.queries.close(&self.device.core.vk, r.command);
         full_barrier(device, r.command, true);
         // SAFETY: recording, its pool held by this list's recording.
         let ended = unsafe { device.end_command_buffer(r.command) };
@@ -697,8 +722,8 @@ impl ID3D12GraphicsCommandList_Impl for List_Impl {
     ) -> windows_core::Result<()> {
         self.reset(pallocator, pinitialstate)
     }
-    fn ClearState(&self, _ppipelinestate: windows_core::Ref<ID3D12PipelineState>) {
-        stub!("ID3D12GraphicsCommandList::ClearState")
+    fn ClearState(&self, ppipelinestate: windows_core::Ref<ID3D12PipelineState>) {
+        self.clear_state(ppipelinestate)
     }
     fn DrawInstanced(
         &self,
@@ -719,8 +744,8 @@ impl ID3D12GraphicsCommandList_Impl for List_Impl {
     ) {
         stub!("ID3D12GraphicsCommandList::DrawIndexedInstanced")
     }
-    fn Dispatch(&self, _threadgroupcountx: u32, _threadgroupcounty: u32, _threadgroupcountz: u32) {
-        stub!("ID3D12GraphicsCommandList::Dispatch")
+    fn Dispatch(&self, threadgroupcountx: u32, threadgroupcounty: u32, threadgroupcountz: u32) {
+        self.dispatch(threadgroupcountx, threadgroupcounty, threadgroupcountz)
     }
     fn CopyBufferRegion(
         &self,
@@ -780,23 +805,26 @@ impl ID3D12GraphicsCommandList_Impl for List_Impl {
             D3D12_RESOLVE_MODE_AVERAGE,
         )
     }
-    fn IASetPrimitiveTopology(&self, _primitivetopology: Direct3D::D3D_PRIMITIVE_TOPOLOGY) {
-        stub!("ID3D12GraphicsCommandList::IASetPrimitiveTopology")
+    fn IASetPrimitiveTopology(&self, primitivetopology: Direct3D::D3D_PRIMITIVE_TOPOLOGY) {
+        self.set_topology(primitivetopology)
     }
-    fn RSSetViewports(&self, _numviewports: u32, _pviewports: *const D3D12_VIEWPORT) {
-        stub!("ID3D12GraphicsCommandList::RSSetViewports")
+    fn RSSetViewports(&self, numviewports: u32, pviewports: *const D3D12_VIEWPORT) {
+        self.set_viewports(numviewports, pviewports)
     }
-    fn RSSetScissorRects(&self, _numrects: u32, _prects: *const Foundation::RECT) {
-        stub!("ID3D12GraphicsCommandList::RSSetScissorRects")
+    fn RSSetScissorRects(&self, numrects: u32, prects: *const Foundation::RECT) {
+        self.set_scissors(numrects, prects)
     }
-    fn OMSetBlendFactor(&self, _blendfactor: *const f32) {
-        stub!("ID3D12GraphicsCommandList::OMSetBlendFactor")
+    fn OMSetBlendFactor(&self, blendfactor: *const f32) {
+        self.set_blend_factor(blendfactor)
     }
-    fn OMSetStencilRef(&self, _stencilref: u32) {
-        stub!("ID3D12GraphicsCommandList::OMSetStencilRef")
+    fn OMSetStencilRef(&self, stencilref: u32) {
+        self.draw_state(|d| {
+            d.stencil_reference = [stencilref; 2];
+            Ok(())
+        })
     }
-    fn SetPipelineState(&self, _ppipelinestate: windows_core::Ref<ID3D12PipelineState>) {
-        stub!("ID3D12GraphicsCommandList::SetPipelineState")
+    fn SetPipelineState(&self, ppipelinestate: windows_core::Ref<ID3D12PipelineState>) {
+        self.set_pipeline_state(ppipelinestate)
     }
     fn ResourceBarrier(&self, numbarriers: u32, pbarriers: *const D3D12_RESOURCE_BARRIER) {
         self.resource_barrier(numbarriers, pbarriers)
@@ -806,93 +834,117 @@ impl ID3D12GraphicsCommandList_Impl for List_Impl {
     }
     fn SetDescriptorHeaps(
         &self,
-        _numdescriptorheaps: u32,
-        _ppdescriptorheaps: *const Option<ID3D12DescriptorHeap>,
+        numdescriptorheaps: u32,
+        ppdescriptorheaps: *const Option<ID3D12DescriptorHeap>,
     ) {
-        stub!("ID3D12GraphicsCommandList::SetDescriptorHeaps")
+        self.set_descriptor_heaps(numdescriptorheaps, ppdescriptorheaps)
     }
-    fn SetComputeRootSignature(&self, _prootsignature: windows_core::Ref<ID3D12RootSignature>) {
-        stub!("ID3D12GraphicsCommandList::SetComputeRootSignature")
+    fn SetComputeRootSignature(&self, prootsignature: windows_core::Ref<ID3D12RootSignature>) {
+        self.set_root_signature(false, prootsignature)
     }
-    fn SetGraphicsRootSignature(&self, _prootsignature: windows_core::Ref<ID3D12RootSignature>) {
-        stub!("ID3D12GraphicsCommandList::SetGraphicsRootSignature")
+    fn SetGraphicsRootSignature(&self, prootsignature: windows_core::Ref<ID3D12RootSignature>) {
+        self.set_root_signature(true, prootsignature)
     }
     fn SetComputeRootDescriptorTable(
         &self,
-        _rootparameterindex: u32,
-        _basedescriptor: &D3D12_GPU_DESCRIPTOR_HANDLE,
+        rootparameterindex: u32,
+        basedescriptor: &D3D12_GPU_DESCRIPTOR_HANDLE,
     ) {
-        stub!("ID3D12GraphicsCommandList::SetComputeRootDescriptorTable")
+        self.set_root_table(false, rootparameterindex, *basedescriptor)
     }
     fn SetGraphicsRootDescriptorTable(
         &self,
-        _rootparameterindex: u32,
-        _basedescriptor: &D3D12_GPU_DESCRIPTOR_HANDLE,
+        rootparameterindex: u32,
+        basedescriptor: &D3D12_GPU_DESCRIPTOR_HANDLE,
     ) {
-        stub!("ID3D12GraphicsCommandList::SetGraphicsRootDescriptorTable")
+        self.set_root_table(true, rootparameterindex, *basedescriptor)
     }
     fn SetComputeRoot32BitConstant(
         &self,
-        _rootparameterindex: u32,
-        _srcdata: u32,
-        _destoffsetin32bitvalues: u32,
+        rootparameterindex: u32,
+        srcdata: u32,
+        destoffsetin32bitvalues: u32,
     ) {
-        stub!("ID3D12GraphicsCommandList::SetComputeRoot32BitConstant")
+        self.set_root_constants(
+            false,
+            rootparameterindex,
+            1,
+            std::ptr::from_ref(&srcdata).cast(),
+            destoffsetin32bitvalues,
+        )
     }
     fn SetGraphicsRoot32BitConstant(
         &self,
-        _rootparameterindex: u32,
-        _srcdata: u32,
-        _destoffsetin32bitvalues: u32,
+        rootparameterindex: u32,
+        srcdata: u32,
+        destoffsetin32bitvalues: u32,
     ) {
-        stub!("ID3D12GraphicsCommandList::SetGraphicsRoot32BitConstant")
+        self.set_root_constants(
+            true,
+            rootparameterindex,
+            1,
+            std::ptr::from_ref(&srcdata).cast(),
+            destoffsetin32bitvalues,
+        )
     }
     fn SetComputeRoot32BitConstants(
         &self,
-        _rootparameterindex: u32,
-        _num32bitvaluestoset: u32,
-        _psrcdata: *const core::ffi::c_void,
-        _destoffsetin32bitvalues: u32,
+        rootparameterindex: u32,
+        num32bitvaluestoset: u32,
+        psrcdata: *const core::ffi::c_void,
+        destoffsetin32bitvalues: u32,
     ) {
-        stub!("ID3D12GraphicsCommandList::SetComputeRoot32BitConstants")
+        self.set_root_constants(
+            false,
+            rootparameterindex,
+            num32bitvaluestoset,
+            psrcdata,
+            destoffsetin32bitvalues,
+        )
     }
     fn SetGraphicsRoot32BitConstants(
         &self,
-        _rootparameterindex: u32,
-        _num32bitvaluestoset: u32,
-        _psrcdata: *const core::ffi::c_void,
-        _destoffsetin32bitvalues: u32,
+        rootparameterindex: u32,
+        num32bitvaluestoset: u32,
+        psrcdata: *const core::ffi::c_void,
+        destoffsetin32bitvalues: u32,
     ) {
-        stub!("ID3D12GraphicsCommandList::SetGraphicsRoot32BitConstants")
+        self.set_root_constants(
+            true,
+            rootparameterindex,
+            num32bitvaluestoset,
+            psrcdata,
+            destoffsetin32bitvalues,
+        )
     }
-    fn SetComputeRootConstantBufferView(&self, _rootparameterindex: u32, _bufferlocation: u64) {
-        stub!("ID3D12GraphicsCommandList::SetComputeRootConstantBufferView")
+    fn SetComputeRootConstantBufferView(&self, rootparameterindex: u32, bufferlocation: u64) {
+        self.set_root_view(false, rootparameterindex, bufferlocation)
     }
-    fn SetGraphicsRootConstantBufferView(&self, _rootparameterindex: u32, _bufferlocation: u64) {
-        stub!("ID3D12GraphicsCommandList::SetGraphicsRootConstantBufferView")
+    fn SetGraphicsRootConstantBufferView(&self, rootparameterindex: u32, bufferlocation: u64) {
+        self.set_root_view(true, rootparameterindex, bufferlocation)
     }
-    fn SetComputeRootShaderResourceView(&self, _rootparameterindex: u32, _bufferlocation: u64) {
-        stub!("ID3D12GraphicsCommandList::SetComputeRootShaderResourceView")
+    fn SetComputeRootShaderResourceView(&self, rootparameterindex: u32, bufferlocation: u64) {
+        self.set_root_view(false, rootparameterindex, bufferlocation)
     }
-    fn SetGraphicsRootShaderResourceView(&self, _rootparameterindex: u32, _bufferlocation: u64) {
-        stub!("ID3D12GraphicsCommandList::SetGraphicsRootShaderResourceView")
+    fn SetGraphicsRootShaderResourceView(&self, rootparameterindex: u32, bufferlocation: u64) {
+        self.set_root_view(true, rootparameterindex, bufferlocation)
     }
-    fn SetComputeRootUnorderedAccessView(&self, _rootparameterindex: u32, _bufferlocation: u64) {
-        stub!("ID3D12GraphicsCommandList::SetComputeRootUnorderedAccessView")
+    fn SetComputeRootUnorderedAccessView(&self, rootparameterindex: u32, bufferlocation: u64) {
+        self.set_root_view(false, rootparameterindex, bufferlocation)
     }
-    fn SetGraphicsRootUnorderedAccessView(&self, _rootparameterindex: u32, _bufferlocation: u64) {
-        stub!("ID3D12GraphicsCommandList::SetGraphicsRootUnorderedAccessView")
+    fn SetGraphicsRootUnorderedAccessView(&self, rootparameterindex: u32, bufferlocation: u64) {
+        self.set_root_view(true, rootparameterindex, bufferlocation)
     }
-    fn IASetIndexBuffer(&self, _pview: *const D3D12_INDEX_BUFFER_VIEW) {
-        stub!("ID3D12GraphicsCommandList::IASetIndexBuffer")
+    fn IASetIndexBuffer(&self, pview: *const D3D12_INDEX_BUFFER_VIEW) {
+        self.set_index_buffer(pview)
     }
     fn IASetVertexBuffers(
         &self,
-        _startslot: u32,
-        _numviews: u32,
-        _pviews: *const D3D12_VERTEX_BUFFER_VIEW,
+        startslot: u32,
+        numviews: u32,
+        pviews: *const D3D12_VERTEX_BUFFER_VIEW,
     ) {
-        stub!("ID3D12GraphicsCommandList::IASetVertexBuffers")
+        self.set_vertex_buffers(startslot, numviews, pviews)
     }
     fn SOSetTargets(
         &self,
@@ -974,30 +1026,37 @@ impl ID3D12GraphicsCommandList_Impl for List_Impl {
     }
     fn BeginQuery(
         &self,
-        _pqueryheap: windows_core::Ref<ID3D12QueryHeap>,
-        _kind: D3D12_QUERY_TYPE,
-        _index: u32,
+        pqueryheap: windows_core::Ref<ID3D12QueryHeap>,
+        kind: D3D12_QUERY_TYPE,
+        index: u32,
     ) {
-        stub!("ID3D12GraphicsCommandList::BeginQuery")
+        self.begin_query(pqueryheap, kind, index)
     }
     fn EndQuery(
         &self,
-        _pqueryheap: windows_core::Ref<ID3D12QueryHeap>,
-        _kind: D3D12_QUERY_TYPE,
-        _index: u32,
+        pqueryheap: windows_core::Ref<ID3D12QueryHeap>,
+        kind: D3D12_QUERY_TYPE,
+        index: u32,
     ) {
-        stub!("ID3D12GraphicsCommandList::EndQuery")
+        self.end_query(pqueryheap, kind, index)
     }
     fn ResolveQueryData(
         &self,
-        _pqueryheap: windows_core::Ref<ID3D12QueryHeap>,
-        _kind: D3D12_QUERY_TYPE,
-        _startindex: u32,
-        _numqueries: u32,
-        _pdestinationbuffer: windows_core::Ref<ID3D12Resource>,
-        _aligneddestinationbufferoffset: u64,
+        pqueryheap: windows_core::Ref<ID3D12QueryHeap>,
+        kind: D3D12_QUERY_TYPE,
+        startindex: u32,
+        numqueries: u32,
+        pdestinationbuffer: windows_core::Ref<ID3D12Resource>,
+        aligneddestinationbufferoffset: u64,
     ) {
-        stub!("ID3D12GraphicsCommandList::ResolveQueryData")
+        self.resolve_query_data(
+            pqueryheap,
+            kind,
+            startindex,
+            numqueries,
+            pdestinationbuffer,
+            aligneddestinationbufferoffset,
+        )
     }
     fn SetPredication(
         &self,
@@ -1007,14 +1066,14 @@ impl ID3D12GraphicsCommandList_Impl for List_Impl {
     ) {
         stub!("ID3D12GraphicsCommandList::SetPredication")
     }
-    fn SetMarker(&self, _metadata: u32, _pdata: *const core::ffi::c_void, _size: u32) {
-        stub!("ID3D12GraphicsCommandList::SetMarker")
+    fn SetMarker(&self, metadata: u32, pdata: *const core::ffi::c_void, size: u32) {
+        self.set_marker(metadata, pdata, size)
     }
-    fn BeginEvent(&self, _metadata: u32, _pdata: *const core::ffi::c_void, _size: u32) {
-        stub!("ID3D12GraphicsCommandList::BeginEvent")
+    fn BeginEvent(&self, metadata: u32, pdata: *const core::ffi::c_void, size: u32) {
+        self.begin_event(metadata, pdata, size)
     }
     fn EndEvent(&self) {
-        stub!("ID3D12GraphicsCommandList::EndEvent")
+        self.end_event()
     }
     fn ExecuteIndirect(
         &self,
@@ -1054,8 +1113,11 @@ impl ID3D12GraphicsCommandList1_Impl for List_Impl {
     ) {
         stub!("ID3D12GraphicsCommandList1::AtomicCopyBufferUINT64")
     }
-    fn OMSetDepthBounds(&self, _min: f32, _max: f32) {
-        stub!("ID3D12GraphicsCommandList1::OMSetDepthBounds")
+    fn OMSetDepthBounds(&self, min: f32, max: f32) {
+        self.draw_state(|d| {
+            d.depth_bounds = [min, max];
+            Ok(())
+        })
     }
     fn SetSamplePositions(
         &self,
@@ -1096,11 +1158,11 @@ impl ID3D12GraphicsCommandList1_Impl for List_Impl {
 impl ID3D12GraphicsCommandList2_Impl for List_Impl {
     fn WriteBufferImmediate(
         &self,
-        _count: u32,
-        _pparams: *const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER,
-        _pmodes: *const D3D12_WRITEBUFFERIMMEDIATE_MODE,
+        count: u32,
+        pparams: *const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER,
+        pmodes: *const D3D12_WRITEBUFFERIMMEDIATE_MODE,
     ) {
-        stub!("ID3D12GraphicsCommandList2::WriteBufferImmediate")
+        self.write_buffer_immediate(count, pparams, pmodes)
     }
 }
 
@@ -1205,8 +1267,11 @@ impl ID3D12GraphicsCommandList7_Impl for List_Impl {
 }
 
 impl ID3D12GraphicsCommandList8_Impl for List_Impl {
-    fn OMSetFrontAndBackStencilRef(&self, _frontstencilref: u32, _backstencilref: u32) {
-        stub!("ID3D12GraphicsCommandList8::OMSetFrontAndBackStencilRef")
+    fn OMSetFrontAndBackStencilRef(&self, frontstencilref: u32, backstencilref: u32) {
+        self.draw_state(|d| {
+            d.stencil_reference = [frontstencilref, backstencilref];
+            Ok(())
+        })
     }
 }
 
@@ -1214,8 +1279,11 @@ impl ID3D12GraphicsCommandList9_Impl for List_Impl {
     fn RSSetDepthBias(&self, _depthbias: f32, _depthbiasclamp: f32, _slopescaleddepthbias: f32) {
         stub!("ID3D12GraphicsCommandList9::RSSetDepthBias")
     }
-    fn IASetIndexBufferStripCutValue(&self, _ibstripcutvalue: D3D12_INDEX_BUFFER_STRIP_CUT_VALUE) {
-        stub!("ID3D12GraphicsCommandList9::IASetIndexBufferStripCutValue")
+    fn IASetIndexBufferStripCutValue(&self, ibstripcutvalue: D3D12_INDEX_BUFFER_STRIP_CUT_VALUE) {
+        self.draw_state(|d| {
+            d.strip_cut = ibstripcutvalue;
+            Ok(())
+        })
     }
 }
 

@@ -23,6 +23,7 @@ pub mod d3d12;
 pub mod device;
 pub mod instance;
 pub mod pipeline;
+pub mod vendor;
 
 pub use ash;
 pub use caps::{Caps, LinkMode};

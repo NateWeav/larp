@@ -887,19 +887,19 @@ impl ID3D12Device_Impl for Device_Impl {
     }
     fn CreateGraphicsPipelineState(
         &self,
-        _pdesc: *const D3D12_GRAPHICS_PIPELINE_STATE_DESC,
-        _riid: *const windows_core::GUID,
-        _pppipelinestate: *mut *mut core::ffi::c_void,
+        pdesc: *const D3D12_GRAPHICS_PIPELINE_STATE_DESC,
+        riid: *const windows_core::GUID,
+        pppipelinestate: *mut *mut core::ffi::c_void,
     ) -> windows_core::Result<()> {
-        stub!("ID3D12Device::CreateGraphicsPipelineState")
+        self.create_graphics_pipeline_state(pdesc, riid, pppipelinestate)
     }
     fn CreateComputePipelineState(
         &self,
-        _pdesc: *const D3D12_COMPUTE_PIPELINE_STATE_DESC,
-        _riid: *const windows_core::GUID,
-        _pppipelinestate: *mut *mut core::ffi::c_void,
+        pdesc: *const D3D12_COMPUTE_PIPELINE_STATE_DESC,
+        riid: *const windows_core::GUID,
+        pppipelinestate: *mut *mut core::ffi::c_void,
     ) -> windows_core::Result<()> {
-        stub!("ID3D12Device::CreateComputePipelineState")
+        self.create_compute_pipeline_state(pdesc, riid, pppipelinestate)
     }
     fn CreateCommandList(
         &self,
@@ -944,12 +944,17 @@ impl ID3D12Device_Impl for Device_Impl {
     fn CreateRootSignature(
         &self,
         _nodemask: u32,
-        _pblobwithrootsignature: *const core::ffi::c_void,
-        _bloblengthinbytes: usize,
-        _riid: *const windows_core::GUID,
-        _ppvrootsignature: *mut *mut core::ffi::c_void,
+        pblobwithrootsignature: *const core::ffi::c_void,
+        bloblengthinbytes: usize,
+        riid: *const windows_core::GUID,
+        ppvrootsignature: *mut *mut core::ffi::c_void,
     ) -> windows_core::Result<()> {
-        stub!("ID3D12Device::CreateRootSignature")
+        self.create_root_signature(
+            pblobwithrootsignature,
+            bloblengthinbytes,
+            riid,
+            ppvrootsignature,
+        )
     }
     fn CreateConstantBufferView(
         &self,
@@ -1179,11 +1184,11 @@ impl ID3D12Device_Impl for Device_Impl {
     }
     fn CreateQueryHeap(
         &self,
-        _pdesc: *const D3D12_QUERY_HEAP_DESC,
-        _riid: *const windows_core::GUID,
-        _ppvheap: *mut *mut core::ffi::c_void,
+        pdesc: *const D3D12_QUERY_HEAP_DESC,
+        riid: *const windows_core::GUID,
+        ppvheap: *mut *mut core::ffi::c_void,
     ) -> windows_core::Result<()> {
-        stub!("ID3D12Device::CreateQueryHeap")
+        self.create_query_heap(pdesc, riid, ppvheap)
     }
     fn SetStablePowerState(&self, _enable: windows_core::BOOL) -> windows_core::Result<()> {
         stub!("ID3D12Device::SetStablePowerState")
@@ -1247,11 +1252,11 @@ impl ID3D12Device1_Impl for Device_Impl {
 impl ID3D12Device2_Impl for Device_Impl {
     fn CreatePipelineState(
         &self,
-        _pdesc: *const D3D12_PIPELINE_STATE_STREAM_DESC,
-        _riid: *const windows_core::GUID,
-        _pppipelinestate: *mut *mut core::ffi::c_void,
+        pdesc: *const D3D12_PIPELINE_STATE_STREAM_DESC,
+        riid: *const windows_core::GUID,
+        pppipelinestate: *mut *mut core::ffi::c_void,
     ) -> windows_core::Result<()> {
-        stub!("ID3D12Device2::CreatePipelineState")
+        self.create_pipeline_state(pdesc, riid, pppipelinestate)
     }
 }
 

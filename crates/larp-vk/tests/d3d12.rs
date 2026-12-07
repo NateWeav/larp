@@ -406,13 +406,7 @@ fn map_is_counted_and_gives_the_same_pointer_each_time() {
             TILE,
             D3D12_RESOURCE_STATE_GENERIC_READ,
         );
-        let card = committed(
-            device,
-            D3D12_HEAP_TYPE_DEFAULT,
-            TILE,
-            D3D12_RESOURCE_STATE_COMMON,
-        );
-        // SAFETY: live buffers; pointers used only while mapped.
+        // SAFETY: a live buffer; pointers used only while mapped.
         unsafe {
             let mut p1 = std::ptr::null_mut();
             let mut p2 = std::ptr::null_mut();
@@ -430,18 +424,31 @@ fn map_is_counted_and_gives_the_same_pointer_each_time() {
             upload.Unmap(0, None);
             let no_pointer = upload.Map(0, None, None).is_ok();
             upload.Unmap(0, None);
-            let mut p = std::ptr::null_mut();
-            let card_refused =
-                card.Map(0, None, Some(&mut p)).map_err(|e| e.code()) == Err(E_INVALIDARG);
-            (same_pointer, still, kept, no_pointer, card_refused)
+            (same_pointer, still, kept, no_pointer)
         }
     });
-    if let Some(r) = same(
-        "(same pointer, still mapped, kept, null pointer, card refused)",
-        &results,
-    ) {
-        assert_eq!(r, (true, true, true, true, true));
+    if let Some(r) = same("(same pointer, still mapped, kept, null pointer)", &results) {
+        assert_eq!(r, (true, true, true, true));
     }
+}
+
+#[test]
+fn a_buffer_in_the_cards_memory_is_not_mapped() {
+    // Vulkan alone: D3D12 answers the same, and its debug layer counts
+    // the attempt as an error of the caller's.
+    on_vulkan_alone(|device| {
+        let card = committed(
+            &device,
+            D3D12_HEAP_TYPE_DEFAULT,
+            TILE,
+            D3D12_RESOURCE_STATE_COMMON,
+        );
+        let mut p = std::ptr::null_mut();
+        // SAFETY: a live buffer; the pointer is not used.
+        let refused = unsafe { card.Map(0, None, Some(&mut p)) }.map_err(|e| e.code());
+        assert_eq!(refused, Err(E_INVALIDARG));
+        assert!(p.is_null());
+    });
 }
 
 #[test]
@@ -699,14 +706,21 @@ fn a_reserved_buffer_reads_the_heap_tiles_mapped_to_it() {
         // SAFETY: live buffers; the reserved one's first two tiles mapped.
         unsafe {
             l.CopyBufferRegion(&reserved, 0, &upload, 0, 2 * TILE);
+            // Written as a copy's destination, read as the next one's
+            // source.
             let mut barrier = D3D12_RESOURCE_BARRIER {
-                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
                 ..Default::default()
             };
-            barrier.Anonymous.UAV = std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                pResource: std::mem::ManuallyDrop::new(None),
-            });
-            l.ResourceBarrier(&[barrier]);
+            barrier.Anonymous.Transition =
+                std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                    pResource: std::mem::ManuallyDrop::new(Some(reserved.clone())),
+                    Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    StateBefore: D3D12_RESOURCE_STATE_COPY_DEST,
+                    StateAfter: D3D12_RESOURCE_STATE_COPY_SOURCE,
+                });
+            l.ResourceBarrier(&[barrier.clone()]);
+            std::mem::ManuallyDrop::drop(&mut (*barrier.Anonymous.Transition).pResource);
             l.CopyBufferRegion(&back, 0, &whole, 0, 3 * TILE);
             l.CopyBufferRegion(&back2, 0, &reserved, 0, 2 * TILE);
         }
@@ -939,20 +953,24 @@ fn a_closed_list_executed_twice_runs_twice() {
         let q = queue(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
         let f = fence(device, 0);
         let (_allocator, l) = list(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+        let lists = [Some(l.cast::<ID3D12CommandList>().unwrap())];
         // SAFETY: live buffers; the list is closed before it runs.
         unsafe {
             l.CopyBufferRegion(&back, 0, &upload, 0, n);
             l.Close().unwrap();
-            let lists = [Some(l.cast::<ID3D12CommandList>().unwrap())];
             q.ExecuteCommandLists(&lists);
             q.Signal(&f, 1).unwrap();
-            q.ExecuteCommandLists(&lists);
-            q.Signal(&f, 2).unwrap();
         }
+        // D3D12 runs a list again only once its earlier run has ended.
         wait(&f, 1);
         // What the second run copies is what the CPU wrote after the
         // first finished.
         write(&upload, 0, &data);
+        // SAFETY: as above; the list's first run is over.
+        unsafe {
+            q.ExecuteCommandLists(&lists);
+            q.Signal(&f, 2).unwrap();
+        }
         wait(&f, 2);
         read(&back, 0, 16)
     });

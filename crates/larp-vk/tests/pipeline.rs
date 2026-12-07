@@ -65,6 +65,7 @@ fn vertex_geometry(shader: Arc<Shader>) -> Geometry {
             bindings: vec![VertexBinding {
                 binding: 0,
                 rate: vk::VertexInputRate::VERTEX,
+                divisor: 1,
             }],
             attributes: vec![VertexAttribute {
                 location: 0,

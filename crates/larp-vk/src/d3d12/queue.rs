@@ -375,14 +375,14 @@ impl ID3D12CommandQueue_Impl for Queue_Impl {
     ) {
         self.execute_command_lists(numcommandlists, ppcommandlists)
     }
-    fn SetMarker(&self, _metadata: u32, _pdata: *const core::ffi::c_void, _size: u32) {
-        stub!("ID3D12CommandQueue::SetMarker")
+    fn SetMarker(&self, metadata: u32, pdata: *const core::ffi::c_void, size: u32) {
+        self.set_marker(metadata, pdata, size)
     }
-    fn BeginEvent(&self, _metadata: u32, _pdata: *const core::ffi::c_void, _size: u32) {
-        stub!("ID3D12CommandQueue::BeginEvent")
+    fn BeginEvent(&self, metadata: u32, pdata: *const core::ffi::c_void, size: u32) {
+        self.begin_event(metadata, pdata, size)
     }
     fn EndEvent(&self) {
-        stub!("ID3D12CommandQueue::EndEvent")
+        self.end_event()
     }
     fn Signal(&self, pfence: Ref<ID3D12Fence>, value: u64) -> windows_core::Result<()> {
         self.signal(pfence, value)
@@ -395,10 +395,10 @@ impl ID3D12CommandQueue_Impl for Queue_Impl {
     }
     fn GetClockCalibration(
         &self,
-        _pgputimestamp: *mut u64,
-        _pcputimestamp: *mut u64,
+        pgputimestamp: *mut u64,
+        pcputimestamp: *mut u64,
     ) -> windows_core::Result<()> {
-        stub!("ID3D12CommandQueue::GetClockCalibration")
+        self.get_clock_calibration(pgputimestamp, pcputimestamp)
     }
     fn GetDesc(&self) -> D3D12_COMMAND_QUEUE_DESC {
         self.get_desc()

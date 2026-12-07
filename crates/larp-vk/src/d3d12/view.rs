@@ -678,13 +678,17 @@ pub fn cbv(shared: &Shared, desc: Option<&D3D12_CONSTANT_BUFFER_VIEW_DESC>) -> D
     let alignment = shared.limits.min_uniform_buffer_alignment;
     let shift = d.BufferLocation % alignment;
     let range = (u64::from(d.SizeInBytes) + shift).min(shared.limits.max_uniform_buffer_range);
+    let address = d.BufferLocation - shift;
+    // The buffer and offset, which descriptor sets want (classic mode).
+    let (buffer, offset) = crate::d3d12::query::addresses::find(&shared.core.vk, address, range)
+        .unwrap_or((vk::Buffer::null(), 0));
     Desc::Buffer {
         kind: HeapKind::UniformBuffer,
-        address: d.BufferLocation - shift,
+        address,
         range,
         format: vk::Format::UNDEFINED,
-        buffer: vk::Buffer::null(),
-        offset: 0,
+        buffer,
+        offset,
         texel_view: vk::BufferView::null(),
     }
 }

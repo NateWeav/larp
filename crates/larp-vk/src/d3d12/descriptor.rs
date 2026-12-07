@@ -22,12 +22,13 @@
 //! cannot make one refuses it, and `larp-gpu` then asks for less.
 //! Without descriptor buffers (classic mode): a descriptor set per heap
 //! set from a pool of the heap's own, each slot written in the set of its
-//! view's kind. What classic mode does not do: constant buffer views and
-//! views of acceleration structures (they need a buffer or structure
-//! object by address: they are written null, said once), and texel
-//! buffers and structures are not updated after bind (the device does not
-//! allow it for them), so writing one of those slots while a list that
-//! bound the heap is pending is invalid there.
+//! view's kind; a constant buffer view finds its buffer by address
+//! (`query::addresses`). What classic mode does not do: views of
+//! acceleration structures (they need a structure object: not written,
+//! said once), and texel buffers and structures are updated after bind
+//! only where the device allows it, so writing one of those slots while a
+//! list that bound the heap is pending may be invalid there. Classic mode
+//! is not exercised by the tests (the device here has descriptor buffers).
 //!
 //! **CPU-only heaps** (and every render target and depth-stencil heap)
 //! keep what each slot holds ([`Desc`]), and in buffer mode the descriptor
@@ -382,10 +383,11 @@ impl Slots {
                         larp_bind::HEAP_BINDING,
                     )
                 };
-                slots.gpu = Some(gpu_buffer(core, set_size, usage, base, stride)?);
-                if !sampler && accel_size > 0 {
-                    let at = HeapKind::AccelerationStructure.set() as usize;
-                    let layout = heaps.set_layouts[at];
+                // Acceleration structures in a set of their own lie in
+                // the same buffer after the views' set, at an offset the
+                // binding allows ([`crate::d3d12::bind::HeapPlace`]).
+                let accel = if !sampler && accel_size > 0 {
+                    let layout = heaps.set_layouts[HeapKind::AccelerationStructure.set() as usize];
                     // SAFETY: as above.
                     let (size, base) = unsafe {
                         (
@@ -396,14 +398,29 @@ impl Slots {
                             ),
                         )
                     };
-                    slots.gpu_accel = Some(gpu_buffer(
-                        core,
+                    Some((
+                        set_size.next_multiple_of(heaps.offset_alignment.max(1)),
                         size,
-                        vk::BufferUsageFlags::RESOURCE_DESCRIPTOR_BUFFER_EXT,
                         base,
-                        accel_size,
-                    )?);
+                    ))
+                } else {
+                    None
+                };
+                let total = accel.map_or(set_size, |(at, size, _)| at + size);
+                let g = gpu_buffer(core, total, usage, base, stride)?;
+                if let Some((at, _, base)) = accel {
+                    slots.gpu_accel = Some(GpuBuffer {
+                        buffer: vk::Buffer::null(),
+                        memory: None,
+                        // SAFETY: inside the mapped buffer (`total` bytes).
+                        ptr: unsafe { g.ptr.add(at as usize) },
+                        address: g.address + at,
+                        usage: g.usage,
+                        base,
+                        stride: accel_size,
+                    });
                 }
+                slots.gpu = Some(g);
             }
             DescriptorMode::Classic => {
                 slots.classic = Some(classic_sets(core, sampler, capacity)?);
@@ -510,7 +527,7 @@ impl Slots {
                     static SAID: std::sync::Once = std::sync::Once::new();
                     SAID.call_once(|| {
                         tracing::warn!(
-                            "d3d12 on vulkan: a constant buffer view in classic descriptor mode: written null (said once)"
+                            "d3d12 on vulkan: a constant buffer view of no buffer of this device in classic                              descriptor mode: written null (said once)"
                         )
                     });
                     buffer[0] = buffer[0].range(vk::WHOLE_SIZE);
@@ -639,6 +656,7 @@ impl Drop for Slots {
         let gpu: Vec<(vk::Buffer, Option<Memory>)> = [self.gpu.take(), self.gpu_accel.take()]
             .into_iter()
             .flatten()
+            .filter(|g| g.buffer != vk::Buffer::null())
             .map(|mut g| (g.buffer, g.memory.take()))
             .collect();
         let pool = self.classic.take().map(|c| c.pool);
@@ -789,17 +807,6 @@ pub struct DescriptorHeap {
     pub slots: Arc<Slots>,
 }
 
-/// What the pipeline part binds a shader-visible heap with in buffer
-/// mode: the buffer's address and usage (`VkDescriptorBufferBindingInfoEXT`)
-/// and where slot 0 is; and the acceleration structures' buffer, where
-/// they lie apart.
-#[derive(Clone, Copy)]
-pub struct Binding {
-    pub address: u64,
-    pub usage: vk::BufferUsageFlags,
-    pub accel: Option<(u64, vk::BufferUsageFlags)>,
-}
-
 impl DescriptorHeap {
     pub fn new(
         device: &ComObject<Device>,
@@ -849,8 +856,16 @@ impl DescriptorHeap {
             shared.heaps.remove(slots.id);
             return Err(e.into());
         }
+        let base = Base::default();
+        if let Some(g) = &slots.gpu {
+            base.show_as(
+                &device.core.vk,
+                vk::ObjectType::BUFFER,
+                vk::Handle::as_raw(g.buffer),
+            );
+        }
         Ok(Self {
-            base: Base::default(),
+            base,
             device: device.clone(),
             desc: D3D12_DESCRIPTOR_HEAP_DESC {
                 NodeMask: if desc.NodeMask == 0 { 1 } else { desc.NodeMask },
@@ -862,16 +877,6 @@ impl DescriptorHeap {
 
     fn start(&self) -> u64 {
         u64::from(self.slots.id) << 32
-    }
-
-    /// Buffer mode: what the heap is bound with.
-    pub fn binding(&self) -> Option<Binding> {
-        let g = self.slots.gpu.as_ref()?;
-        Some(Binding {
-            address: g.address,
-            usage: g.usage,
-            accel: self.slots.gpu_accel.as_ref().map(|a| (a.address, a.usage)),
-        })
     }
 
     /// Buffer mode: the descriptor bytes slot `slot` holds now (and the
@@ -908,6 +913,37 @@ impl DescriptorHeap {
         let inc = u64::from(self.slots.increment);
         (offset.is_multiple_of(inc) && offset / inc < u64::from(self.slots.count))
             .then_some((offset / inc) as u32)
+    }
+}
+
+impl crate::d3d12::bind::ShaderVisibleHeap for DescriptorHeap {
+    /// The heap as a list binds it: its descriptor buffer (with the
+    /// acceleration structures' array in it, where they lie apart), or its
+    /// descriptor sets in classic mode.
+    fn binding(&self) -> crate::d3d12::bind::HeapBinding {
+        use crate::d3d12::bind::{HeapBinding, HeapPlace};
+        let s = &self.slots;
+        let samplers = s.ty == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
+        let place = match (&s.gpu, &s.classic) {
+            (Some(g), _) => HeapPlace::Buffer {
+                address: g.address,
+                usage: g.usage,
+                offset: 0,
+                acceleration: s.gpu_accel.as_ref().map(|a| a.address - g.address),
+            },
+            (None, Some(c)) if samplers => {
+                HeapPlace::Sets(vec![c.sets[larp_bind::SAMPLER_SET as usize]])
+            }
+            (None, Some(c)) => HeapPlace::Sets(c.sets[..7].to_vec()),
+            (None, None) => HeapPlace::Sets(Vec::new()),
+        };
+        HeapBinding {
+            samplers,
+            gpu_start: if s.visible { self.start() } else { 0 },
+            increment: u64::from(s.increment),
+            count: s.count,
+            place,
+        }
     }
 }
 
