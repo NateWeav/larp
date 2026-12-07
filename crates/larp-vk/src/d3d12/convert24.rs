@@ -99,13 +99,13 @@ impl Converter {
 /// A list's scratch buffer, given back once nothing submitted uses it.
 pub struct Scratch {
     core: Arc<Core>,
-    buffer: vk::Buffer,
+    pub(crate) buffer: vk::Buffer,
     memory: Option<Memory>,
     address: u64,
 }
 
 impl Scratch {
-    fn new(core: &Arc<Core>, size: u64) -> Option<Self> {
+    pub(crate) fn new(core: &Arc<Core>, size: u64) -> Option<Self> {
         let (buffer, needs) = core.make_buffer(size, false).ok()?;
         let device = core.vk.raw();
         let memory = match core.allocate(needs.size, Kind::Card, needs.memory_type_bits, false) {

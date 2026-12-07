@@ -23,9 +23,14 @@
 //! the image stands in as `D32_SFLOAT_S8_UINT` are converted
 //! ([`crate::d3d12::convert24`]).
 //!
-//! What is not done: copies between a depth and a colour texture
-//! (Vulkan copies images of one aspect kind) and resolves of integer
-//! formats or of depth to another place are refused (said at error level).
+//! Copies between a depth and a colour texture of one texel size (D3D12
+//! copies between `R16_TYPELESS` or `R32_TYPELESS` made as depth and as
+//! colour) go through a scratch buffer: Vulkan copies images of one
+//! aspect kind only ([`Textures::scratch`] keeps the buffer).
+//!
+//! What is not done: such copies of the `D24_UNORM_S8_UINT` stand-in or of
+//! texels of two sizes, and resolves of integer formats or of depth to
+//! another place, are refused (said at error level).
 
 use std::sync::Arc;
 
@@ -712,9 +717,6 @@ impl List {
         if dsub >= dst.subresources() || ssub >= src.subresources() {
             return self.fail_texture("a subresource past the texture's");
         }
-        if dst.is_depth() != src.is_depth() {
-            return self.fail_texture("a copy between a depth and a colour texture");
-        }
         let (dm, dl, dp) = dst.split(dsub);
         let (sm, sl, sp) = src.split(ssub);
         let se = src.mip_extent(sm);
@@ -784,6 +786,9 @@ impl List {
         sunits: &[u32],
         regions: &[vk::ImageCopy],
     ) {
+        if dst.is_depth() != src.is_depth() {
+            return self.copy_images_through_buffer(dst, dunits, src, sunits, regions);
+        }
         let same = Arc::ptr_eq(dst, src);
         self.with_textures(End::Copy, |device, command, _, t| {
             let (sl, sb, sa) = t.tracker.ensure(src, sunits, Use::CopySource);
@@ -809,17 +814,124 @@ impl List {
         });
     }
 
+    /// [`Textures::copy_images`] between a depth and a colour texture: each
+    /// region from the source into a scratch buffer, packed, then from
+    /// there into the destination. The aspects' texels must be of one size
+    /// (a depth plane of 2 or 4 bytes and colour of as many), and the
+    /// `D24_UNORM_S8_UINT` stand-in is refused: its depth is floats in the
+    /// image and 24-bit integers in D3D12's bytes.
+    fn copy_images_through_buffer(
+        &self,
+        dst: &Arc<Image>,
+        dunits: &[u32],
+        src: &Arc<Image>,
+        sunits: &[u32],
+        regions: &[vk::ImageCopy],
+    ) {
+        if dst.stand_in || src.stand_in {
+            return self.fail_texture("a copy between a D24 depth texture and a colour texture");
+        }
+        let texel = |i: &Image, aspect: vk::ImageAspectFlags| {
+            let plane = u32::from(aspect == vk::ImageAspectFlags::STENCIL);
+            format::plane_bytes(i.dxgi, plane).map(|(bytes, _)| bytes)
+        };
+        let mut to_buffer = Vec::with_capacity(regions.len());
+        let mut to_image = Vec::with_capacity(regions.len());
+        let mut size = 0u64;
+        for r in regions {
+            let bytes = texel(src, r.src_subresource.aspect_mask);
+            if bytes.is_none() || bytes != texel(dst, r.dst_subresource.aspect_mask) {
+                return self.fail_texture(
+                    "a copy between a depth and a colour texture of texels of two sizes",
+                );
+            }
+            let e = r.extent;
+            let at = size.next_multiple_of(16);
+            size = at
+                + u64::from(e.width)
+                    * u64::from(e.height)
+                    * u64::from(e.depth)
+                    * u64::from(r.src_subresource.layer_count)
+                    * u64::from(bytes.unwrap_or(0));
+            to_buffer.push(
+                vk::BufferImageCopy::default()
+                    .buffer_offset(at)
+                    .image_subresource(r.src_subresource)
+                    .image_offset(r.src_offset)
+                    .image_extent(e),
+            );
+            to_image.push(
+                vk::BufferImageCopy::default()
+                    .buffer_offset(at)
+                    .image_subresource(r.dst_subresource)
+                    .image_offset(r.dst_offset)
+                    .image_extent(e),
+            );
+        }
+        if size == 0 {
+            return;
+        }
+        let Some(scratch) = crate::d3d12::convert24::Scratch::new(&self.device.textures.core, size)
+        else {
+            return self
+                .fail_texture("no scratch buffer for a copy between a depth and a colour texture");
+        };
+        self.with_textures(End::Copy, |device, command, _, t| {
+            let (sl, sb, sa) = t.tracker.ensure(src, sunits, Use::CopySource);
+            layout::record_moves(device, command, src, &sb);
+            // SAFETY: recording; the image and the scratch buffer are live,
+            // the regions inside both (clamped by the caller; the buffer
+            // sized for them), the image in `sl`.
+            unsafe {
+                device.cmd_copy_image_to_buffer(command, src.raw, sl, scratch.buffer, &to_buffer)
+            };
+            layout::record_moves(device, command, src, &sa);
+            let written = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
+                .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
+                .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)];
+            // SAFETY: recording.
+            unsafe {
+                device.cmd_pipeline_barrier2(
+                    command,
+                    &vk::DependencyInfo::default().memory_barriers(&written),
+                )
+            };
+            let (dl, db, da) = t.tracker.ensure(dst, dunits, Use::CopyDest);
+            layout::record_moves(device, command, dst, &db);
+            // SAFETY: as above, from the scratch buffer into `dst` in `dl`.
+            unsafe {
+                device.cmd_copy_buffer_to_image(command, scratch.buffer, dst.raw, dl, &to_image)
+            };
+            layout::record_moves(device, command, dst, &da);
+            t.tracker.wrote(dst, dunits, &da);
+            t.scratch.push(scratch);
+        });
+    }
+
     /// `CopyResource` of two textures: every subresource.
     pub(crate) fn copy_texture_resource(&self, dst: &Resource, src: &Resource) {
         let (Some(d), Some(s)) = (&dst.image, &src.image) else {
             return self.fail_texture("CopyResource between a texture and a buffer");
         };
-        if d.mips != s.mips
-            || d.layers != s.layers
-            || d.extent != s.extent
-            || d.is_depth() != s.is_depth()
-        {
-            return self.fail_texture("CopyResource of textures of different shapes");
+        if d.mips != s.mips || d.layers != s.layers || d.extent != s.extent {
+            let shape = |i: &Image| {
+                [
+                    i.extent.width,
+                    i.extent.height,
+                    i.extent.depth,
+                    i.mips,
+                    i.layers,
+                ]
+            };
+            tracing::error!(
+                dst = ?shape(d),
+                src = ?shape(s),
+                "d3d12 on vulkan: a texture command dropped: CopyResource of textures of different shapes \
+                 (width, height, depth, mips, layers)"
+            );
+            return self.fail(windows::Win32::Foundation::E_INVALIDARG);
         }
         let mut regions = Vec::new();
         for plane in 0..s.planes {
