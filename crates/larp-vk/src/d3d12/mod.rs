@@ -21,6 +21,7 @@
 //! | [`list::List`] | `ID3D12CommandList`, `ID3D12GraphicsCommandList` .. `10` |
 //! | [`memory::Heap`] | `ID3D12Heap`, `ID3D12Heap1` |
 //! | [`resource::Resource`] | `ID3D12Resource` .. `ID3D12Resource2` |
+//! | [`descriptor::DescriptorHeap`] | `ID3D12DescriptorHeap` |
 //!
 //! Every one has `ID3D12Object` from [`object::Base`] (name, private
 //! data) and, but the device, `ID3D12DeviceChild` from
@@ -46,16 +47,21 @@
 //! as stubs, and a `Drop` that hands what it owns of Vulkan to
 //! `Core::retire` with its private data (`Base::take`) behind it.
 
+mod convert24;
 pub mod core;
+pub mod descriptor;
 pub mod device;
 pub mod features;
 pub mod fence;
-mod format;
+pub mod layout;
 pub mod list;
 pub mod memory;
 pub mod object;
 pub mod queue;
 pub mod resource;
+pub mod texture;
+pub mod texwork;
+pub mod view;
 
 use std::sync::Arc;
 

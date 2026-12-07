@@ -20,7 +20,9 @@
 //! (transition, aliasing, unordered access) is a barrier from all work to
 //! all work, and `Barrier`'s global and buffer barriers are barriers
 //! between the stages D3D12's sync bits name ([`stages`]), with all
-//! writes made visible ([`accesses`]).
+//! writes made visible ([`accesses`]). Textures' barriers and the work on
+//! textures are [`crate::d3d12::texwork`]'s, which keeps its state in the
+//! list's [`Textures`].
 
 use std::sync::{Arc, Mutex};
 
@@ -35,6 +37,7 @@ use crate::d3d12::core::Core;
 use crate::d3d12::device::Device;
 use crate::d3d12::object::{Base, device_child, stub};
 use crate::d3d12::resource::Resource;
+use crate::d3d12::texwork::Textures;
 
 /// An allocator's command pool and the command buffers made from it.
 pub struct Pool {
@@ -208,6 +211,8 @@ struct ListState {
     open: bool,
     /// The first error of the recording, which `Close` answers.
     error: Option<HRESULT>,
+    /// Textures: the layouts the recording moves, the render targets.
+    textures: Textures,
 }
 
 /// `ID3D12GraphicsCommandList`.
@@ -380,6 +385,7 @@ impl List {
                 current: None,
                 open: false,
                 error: None,
+                textures: Textures::default(),
             }),
         })
     }
@@ -398,6 +404,30 @@ impl List {
         s.current.as_ref().map(|r| (r.command, r.pool.family))
     }
 
+    /// The closed recording's texture layouts ([`crate::d3d12::layout`]),
+    /// which a submission joins.
+    pub fn texture_summary(&self) -> Option<Arc<crate::d3d12::layout::Summary>> {
+        self.lock().textures.summary.clone()
+    }
+
+    /// Runs `f` with the open command buffer, its pool and the list's
+    /// texture state; nothing where the list is not open (as [`List::record`]).
+    pub fn with_textures(
+        &self,
+        f: impl FnOnce(&ash::Device, vk::CommandBuffer, &Pool, &mut Textures),
+    ) {
+        let mut s = self.lock();
+        if !s.open {
+            s.error.get_or_insert(E_FAIL);
+            return;
+        }
+        let ListState {
+            current, textures, ..
+        } = &mut *s;
+        let r = current.as_ref().expect("an open list records");
+        f(self.device.core.vk.raw(), r.command, &r.pool, textures);
+    }
+
     /// Records with the open command buffer: nothing where the list is not
     /// open (D3D12 removes the device then; here the call is dropped and
     /// `Close` says so).
@@ -411,7 +441,7 @@ impl List {
         f(self.device.core.vk.raw(), r.command, &r.pool);
     }
 
-    fn fail(&self, e: HRESULT) {
+    pub(crate) fn fail(&self, e: HRESULT) {
         self.lock().error.get_or_insert(e);
     }
 
@@ -440,6 +470,7 @@ impl List {
         });
         s.open = true;
         s.error = None;
+        s.textures.reset();
         Ok(())
     }
 
@@ -451,6 +482,7 @@ impl List {
             return Err(E_FAIL.into());
         }
         s.open = false;
+        s.textures.close();
         let r = s.current.as_ref().expect("an open list records");
         let device = self.device.core.vk.raw();
         full_barrier(device, r.command, true);
@@ -513,8 +545,7 @@ impl List {
         if d.desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER
             || s.desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER
         {
-            let () = stub!("ID3D12GraphicsCommandList::CopyResource of a texture");
-            return;
+            return self.copy_texture_resource(d, s);
         }
         if d.desc.Width != s.desc.Width {
             return self.fail(E_INVALIDARG);
@@ -545,10 +576,10 @@ impl List {
                 .and_then(|r| r.cast_object_ref::<Resource>().ok())
                 .is_some_and(|r| r.desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
         });
-        if textures {
-            let () = stub!("ID3D12GraphicsCommandList::ResourceBarrier on a texture");
-        }
         self.record(|device, command, _| full_barrier(device, command, false));
+        if textures {
+            self.texture_transitions(barriers);
+        }
     }
 
     /// `ID3D12GraphicsCommandList7::Barrier`: global and buffer barriers
@@ -561,6 +592,7 @@ impl List {
         // SAFETY: the caller passes `count` groups.
         let groups = unsafe { std::slice::from_raw_parts(groups, count as usize) };
         let caps = *self.device.core.vk.caps();
+        let mut textures: Vec<&[D3D12_TEXTURE_BARRIER]> = Vec::new();
         self.record(|device, command, pool| {
             let mut memory = Vec::new();
             let mut add = |sync_before, sync_after, access_before, access_after| {
@@ -596,9 +628,13 @@ impl List {
                             add(b.SyncBefore, b.SyncAfter, b.AccessBefore, b.AccessAfter);
                         }
                     }
-                    _ => {
-                        let () = stub!("ID3D12GraphicsCommandList7::Barrier on a texture");
+                    D3D12_BARRIER_TYPE_TEXTURE => {
+                        // SAFETY: as above.
+                        textures.push(unsafe {
+                            std::slice::from_raw_parts(g.Anonymous.pTextureBarriers, n)
+                        });
                     }
+                    _ => {}
                 }
             }
             if !memory.is_empty() {
@@ -612,6 +648,9 @@ impl List {
                 };
             }
         });
+        for list in textures {
+            self.texture_barriers(list);
+        }
     }
 }
 
@@ -695,14 +734,14 @@ impl ID3D12GraphicsCommandList_Impl for List_Impl {
     }
     fn CopyTextureRegion(
         &self,
-        _pdst: *const D3D12_TEXTURE_COPY_LOCATION,
-        _dstx: u32,
-        _dsty: u32,
-        _dstz: u32,
-        _psrc: *const D3D12_TEXTURE_COPY_LOCATION,
-        _psrcbox: *const D3D12_BOX,
+        pdst: *const D3D12_TEXTURE_COPY_LOCATION,
+        dstx: u32,
+        dsty: u32,
+        dstz: u32,
+        psrc: *const D3D12_TEXTURE_COPY_LOCATION,
+        psrcbox: *const D3D12_BOX,
     ) {
-        stub!("ID3D12GraphicsCommandList::CopyTextureRegion")
+        self.copy_texture_region_raw(pdst, dstx, dsty, dstz, psrc, psrcbox)
     }
     fn CopyResource(
         &self,
@@ -724,13 +763,22 @@ impl ID3D12GraphicsCommandList_Impl for List_Impl {
     }
     fn ResolveSubresource(
         &self,
-        _pdstresource: windows_core::Ref<ID3D12Resource>,
-        _dstsubresource: u32,
-        _psrcresource: windows_core::Ref<ID3D12Resource>,
-        _srcsubresource: u32,
-        _format: Dxgi::Common::DXGI_FORMAT,
+        pdstresource: windows_core::Ref<ID3D12Resource>,
+        dstsubresource: u32,
+        psrcresource: windows_core::Ref<ID3D12Resource>,
+        srcsubresource: u32,
+        format: Dxgi::Common::DXGI_FORMAT,
     ) {
-        stub!("ID3D12GraphicsCommandList::ResolveSubresource")
+        self.resolve(
+            pdstresource,
+            dstsubresource,
+            (0, 0),
+            psrcresource,
+            srcsubresource,
+            None,
+            format,
+            D3D12_RESOLVE_MODE_AVERAGE,
+        )
     }
     fn IASetPrimitiveTopology(&self, _primitivetopology: Direct3D::D3D_PRIMITIVE_TOPOLOGY) {
         stub!("ID3D12GraphicsCommandList::IASetPrimitiveTopology")
@@ -856,32 +904,44 @@ impl ID3D12GraphicsCommandList_Impl for List_Impl {
     }
     fn OMSetRenderTargets(
         &self,
-        _numrendertargetdescriptors: u32,
-        _prendertargetdescriptors: *const D3D12_CPU_DESCRIPTOR_HANDLE,
-        _rtssinglehandletodescriptorrange: windows_core::BOOL,
-        _pdepthstencildescriptor: *const D3D12_CPU_DESCRIPTOR_HANDLE,
+        numrendertargetdescriptors: u32,
+        prendertargetdescriptors: *const D3D12_CPU_DESCRIPTOR_HANDLE,
+        rtssinglehandletodescriptorrange: windows_core::BOOL,
+        pdepthstencildescriptor: *const D3D12_CPU_DESCRIPTOR_HANDLE,
     ) {
-        stub!("ID3D12GraphicsCommandList::OMSetRenderTargets")
+        self.om_set_render_targets(
+            numrendertargetdescriptors,
+            prendertargetdescriptors,
+            rtssinglehandletodescriptorrange.as_bool(),
+            pdepthstencildescriptor,
+        )
     }
     fn ClearDepthStencilView(
         &self,
-        _depthstencilview: &D3D12_CPU_DESCRIPTOR_HANDLE,
-        _clearflags: D3D12_CLEAR_FLAGS,
-        _depth: f32,
-        _stencil: u8,
-        _numrects: u32,
-        _prects: *const Foundation::RECT,
+        depthstencilview: &D3D12_CPU_DESCRIPTOR_HANDLE,
+        clearflags: D3D12_CLEAR_FLAGS,
+        depth: f32,
+        stencil: u8,
+        numrects: u32,
+        prects: *const Foundation::RECT,
     ) {
-        stub!("ID3D12GraphicsCommandList::ClearDepthStencilView")
+        self.clear_depth_stencil_view(
+            depthstencilview,
+            clearflags,
+            depth,
+            stencil,
+            numrects,
+            prects,
+        )
     }
     fn ClearRenderTargetView(
         &self,
-        _rendertargetview: &D3D12_CPU_DESCRIPTOR_HANDLE,
-        _colorrgba: *const f32,
-        _numrects: u32,
-        _prects: *const Foundation::RECT,
+        rendertargetview: &D3D12_CPU_DESCRIPTOR_HANDLE,
+        colorrgba: *const f32,
+        numrects: u32,
+        prects: *const Foundation::RECT,
     ) {
-        stub!("ID3D12GraphicsCommandList::ClearRenderTargetView")
+        self.clear_render_target_view(rendertargetview, colorrgba, numrects, prects)
     }
     fn ClearUnorderedAccessViewUint(
         &self,
@@ -910,7 +970,7 @@ impl ID3D12GraphicsCommandList_Impl for List_Impl {
         _presource: windows_core::Ref<ID3D12Resource>,
         _pregion: *const D3D12_DISCARD_REGION,
     ) {
-        stub!("ID3D12GraphicsCommandList::DiscardResource")
+        // Contents D3D12 may lose are kept: nothing to do.
     }
     fn BeginQuery(
         &self,
@@ -1007,17 +1067,26 @@ impl ID3D12GraphicsCommandList1_Impl for List_Impl {
     }
     fn ResolveSubresourceRegion(
         &self,
-        _pdstresource: windows_core::Ref<ID3D12Resource>,
-        _dstsubresource: u32,
-        _dstx: u32,
-        _dsty: u32,
-        _psrcresource: windows_core::Ref<ID3D12Resource>,
-        _srcsubresource: u32,
-        _psrcrect: *const Foundation::RECT,
-        _format: Dxgi::Common::DXGI_FORMAT,
-        _resolvemode: D3D12_RESOLVE_MODE,
+        pdstresource: windows_core::Ref<ID3D12Resource>,
+        dstsubresource: u32,
+        dstx: u32,
+        dsty: u32,
+        psrcresource: windows_core::Ref<ID3D12Resource>,
+        srcsubresource: u32,
+        psrcrect: *const Foundation::RECT,
+        format: Dxgi::Common::DXGI_FORMAT,
+        resolvemode: D3D12_RESOLVE_MODE,
     ) {
-        stub!("ID3D12GraphicsCommandList1::ResolveSubresourceRegion")
+        self.resolve_region_raw(
+            pdstresource,
+            dstsubresource,
+            (dstx, dsty),
+            psrcresource,
+            srcsubresource,
+            psrcrect,
+            format,
+            resolvemode,
+        )
     }
     fn SetViewInstanceMask(&self, _mask: u32) {
         stub!("ID3D12GraphicsCommandList1::SetViewInstanceMask")

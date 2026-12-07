@@ -28,6 +28,9 @@ pub struct Queue {
     pub device: ComObject<Device>,
     pub desc: D3D12_COMMAND_QUEUE_DESC,
     pub slot: usize,
+    /// The texture layout moves recorded ahead of lists at submission
+    /// ([`crate::d3d12::layout`]).
+    preambles: crate::d3d12::layout::Preambles,
 }
 
 impl Queue {
@@ -36,7 +39,9 @@ impl Queue {
         desc: &D3D12_COMMAND_QUEUE_DESC,
     ) -> windows_core::Result<Self> {
         let slot = device.slot_for(desc.Type)?;
+        let preambles = crate::d3d12::layout::Preambles::new(&device.core, slot)?;
         Ok(Self {
+            preambles,
             base: Base::default(),
             device: device.clone(),
             desc: D3D12_COMMAND_QUEUE_DESC {
@@ -65,8 +70,12 @@ impl Queue {
                 .and_then(|l| l.cast_object_ref::<List>().ok())
                 .filter(|l| l.kind == self.desc.Type)
                 .and_then(|l| l.submission());
+            let summary = list
+                .as_ref()
+                .and_then(|l| l.cast_object_ref::<List>().ok())
+                .and_then(|l| l.texture_summary());
             match ok {
-                Some((command, f)) if f == family => commands.push(command),
+                Some((command, f)) if f == family => commands.push((command, summary)),
                 _ => {
                     tracing::error!(
                         queue = ?self.desc.Type,
@@ -77,8 +86,20 @@ impl Queue {
                 }
             }
         }
-        if let Err(e) = core.submit(self.slot, &[], &commands, &[]) {
-            tracing::error!(error = ?e, "d3d12 on vulkan: a submission failed");
+        // The lists with the moves their textures need ahead of each.
+        let commands = match self.preambles.interleave(&commands) {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::error!(error = ?e, "d3d12 on vulkan: a submission failed");
+                return;
+            }
+        };
+        match core.submit(self.slot, &[], &commands, &[]) {
+            Ok(value) => self.preambles.submitted(Some(value)),
+            Err(e) => {
+                self.preambles.submitted(None);
+                tracing::error!(error = ?e, "d3d12 on vulkan: a submission failed");
+            }
         }
     }
 

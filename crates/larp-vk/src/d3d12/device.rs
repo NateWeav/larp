@@ -21,19 +21,15 @@ use windows::Win32::Security;
 use windows_core::{GUID, IUnknownImpl, Ref, implement};
 
 use crate::d3d12::core::Core;
+use crate::d3d12::descriptor::DescriptorHeap;
 use crate::d3d12::features::{self, Facts};
 use crate::d3d12::fence::Fence;
-use crate::d3d12::format;
 use crate::d3d12::list::{Allocator, List};
 use crate::d3d12::memory::{self, Heap};
 use crate::d3d12::object::{Base, arg, check_out, hand_out, stub};
 use crate::d3d12::queue::Queue;
 use crate::d3d12::resource::{self, Resource};
-
-/// The size of a descriptor handle's step, for every heap type: the
-/// descriptor heaps part sets what a slot holds; until then a handle is
-/// counted in steps of this.
-pub const DESCRIPTOR_SIZE: u32 = 32;
+use crate::d3d12::texture;
 
 /// `ID3D12Device`.
 #[implement(ID3D12Device14)]
@@ -43,6 +39,8 @@ pub struct Device {
     facts: Facts,
     /// Queues made on the graphics family, which take its slots in turn.
     graphics_queues: AtomicUsize,
+    /// Textures, views, samplers and descriptor heaps.
+    pub textures: texture::Shared,
 }
 
 impl Device {
@@ -67,6 +65,7 @@ impl Device {
             base: Base::default(),
             facts,
             graphics_queues: AtomicUsize::new(0),
+            textures: texture::Shared::new(&core),
             core,
         }
     }
@@ -99,7 +98,9 @@ impl Device {
         }
     }
 
-    /// What a format supports on this device ([`format::support`]).
+    /// What a format supports on this device ([`features::support`]): its
+    /// Vulkan format's features (the stand-in's for `D24_UNORM_S8_UINT`
+    /// where the driver lacks it).
     fn format_support(
         &self,
         f: DXGI_FORMAT,
@@ -108,7 +109,11 @@ impl Device {
             // What D3D12 answers for the format of buffers and raw views.
             return Some((D3D12_FORMAT_SUPPORT1_BUFFER, D3D12_FORMAT_SUPPORT2(0)));
         }
-        let v = format::vk_format(f)?;
+        let info = crate::convert::format::info(f);
+        if !info.supported() {
+            return None;
+        }
+        let v = self.textures.vk_format(info.vk);
         let mut three = vk::FormatProperties3::default();
         let mut props = vk::FormatProperties2::default().push_next(&mut three);
         // SAFETY: the physical device came from this instance (1.3 core).
@@ -123,7 +128,7 @@ impl Device {
                     &mut props,
                 )
         };
-        Some(format::support(
+        Some(features::support(
             three.optimal_tiling_features,
             three.buffer_features,
             f,
@@ -150,8 +155,8 @@ impl Device {
         1
     }
 
-    fn get_descriptor_handle_increment_size(&self, _kind: D3D12_DESCRIPTOR_HEAP_TYPE) -> u32 {
-        DESCRIPTOR_SIZE
+    fn get_descriptor_handle_increment_size(&self, kind: D3D12_DESCRIPTOR_HEAP_TYPE) -> u32 {
+        self.textures.increment(kind)
     }
 
     fn check_feature_support(
@@ -174,21 +179,26 @@ impl Device {
         memory::custom_properties(kind, self.core.memory.uma)
     }
 
-    /// `GetResourceAllocationInfo` of several descriptions: one after
-    /// another, each at its alignment, and the largest alignment.
+    /// `GetResourceAllocationInfo` of several descriptions (each with its
+    /// castable formats): one after another, each at its alignment, and
+    /// the largest alignment. A texture's is the driver's
+    /// ([`texture::allocation_info`]).
     fn allocation_info(
         &self,
-        descs: impl Iterator<Item = D3D12_RESOURCE_DESC1>,
+        descs: impl Iterator<Item = (D3D12_RESOURCE_DESC1, Vec<DXGI_FORMAT>)>,
         mut each: impl FnMut(usize, D3D12_RESOURCE_ALLOCATION_INFO1),
     ) -> D3D12_RESOURCE_ALLOCATION_INFO {
         let mut total = D3D12_RESOURCE_ALLOCATION_INFO {
             SizeInBytes: 0,
             Alignment: 0,
         };
-        for (i, d) in descs.enumerate() {
-            let one = resource::allocation_info(&d);
+        for (i, (d, castable)) in descs.enumerate() {
+            let one = if texture::is_texture(&d) {
+                texture::allocation_info(&self.textures, &d, &castable)
+            } else {
+                resource::allocation_info(&d)
+            };
             if one.SizeInBytes == u64::MAX {
-                let () = stub!("ID3D12Device::GetResourceAllocationInfo of a texture");
                 total.SizeInBytes = u64::MAX;
             }
             let offset = total.SizeInBytes.next_multiple_of(one.Alignment.max(1));
@@ -216,7 +226,10 @@ impl Device {
     ) -> D3D12_RESOURCE_ALLOCATION_INFO {
         // SAFETY: the caller passes `n` descriptions.
         let descs = unsafe { slice(descs, n) };
-        self.allocation_info(descs.iter().map(resource::desc1), |_, _| {})
+        self.allocation_info(
+            descs.iter().map(|d| (resource::desc1(d), Vec::new())),
+            |_, _| {},
+        )
     }
 
     fn get_resource_allocation_info1(
@@ -228,9 +241,10 @@ impl Device {
     ) -> D3D12_RESOURCE_ALLOCATION_INFO {
         // SAFETY: as above.
         let descs = unsafe { slice(descs, n) };
-        self.allocation_info(descs.iter().map(resource::desc1), |i, info| {
-            put(infos, i, info)
-        })
+        self.allocation_info(
+            descs.iter().map(|d| (resource::desc1(d), Vec::new())),
+            |i, info| put(infos, i, info),
+        )
     }
 
     fn get_resource_allocation_info2(
@@ -242,7 +256,9 @@ impl Device {
     ) -> D3D12_RESOURCE_ALLOCATION_INFO {
         // SAFETY: as above.
         let descs = unsafe { slice(descs, n) };
-        self.allocation_info(descs.iter().copied(), |i, info| put(infos, i, info))
+        self.allocation_info(descs.iter().map(|d| (*d, Vec::new())), |i, info| {
+            put(infos, i, info)
+        })
     }
 
     fn get_resource_allocation_info3(
@@ -250,17 +266,36 @@ impl Device {
         _mask: u32,
         n: u32,
         descs: *const D3D12_RESOURCE_DESC1,
-        _castable_counts: *const u32,
-        _castable: *const *const DXGI_FORMAT,
+        castable_counts: *const u32,
+        castable: *const *const DXGI_FORMAT,
         infos: *mut D3D12_RESOURCE_ALLOCATION_INFO1,
     ) -> D3D12_RESOURCE_ALLOCATION_INFO {
-        // SAFETY: as above.
-        let descs = unsafe { slice(descs, n) };
-        self.allocation_info(descs.iter().copied(), |i, info| put(infos, i, info))
+        // SAFETY: as above; the castable arrays are null or hold `n`
+        // entries, each list as many formats as its count.
+        let (descs, counts, lists) = unsafe {
+            (
+                slice(descs, n),
+                slice(castable_counts, n),
+                slice(castable, n),
+            )
+        };
+        let formats = |i: usize| -> Vec<DXGI_FORMAT> {
+            match (counts.get(i), lists.get(i)) {
+                // SAFETY: as above.
+                (Some(&c), Some(&p)) => unsafe { slice(p, c) }.to_vec(),
+                _ => Vec::new(),
+            }
+        };
+        self.allocation_info(
+            descs.iter().enumerate().map(|(i, d)| (*d, formats(i))),
+            |i, info| put(infos, i, info),
+        )
     }
 
-    /// `GetCopyableFootprints` of a buffer: one row of its width, at
-    /// `base`. Textures are the footprints part's.
+    /// `GetCopyableFootprints`: a buffer is one row of its width, at
+    /// `base`; a texture's subresources as D3D12 lays them out
+    /// ([`crate::convert::footprint::copyable_footprints`]). A description
+    /// D3D12 refuses gives all ones, in each output.
     #[allow(clippy::too_many_arguments)]
     fn footprints(
         &self,
@@ -273,11 +308,60 @@ impl Device {
         row_bytes: *mut u64,
         total: *mut u64,
     ) {
+        if texture::is_texture(desc) {
+            match crate::convert::footprint::copyable_footprints(
+                &texture::desc0(desc),
+                first,
+                n,
+                base,
+            ) {
+                Ok(f) => {
+                    for (i, p) in f.placed.iter().enumerate() {
+                        put(
+                            layouts,
+                            i,
+                            D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                                Offset: p.offset,
+                                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                    Format: DXGI_FORMAT(p.format as i32),
+                                    Width: p.width,
+                                    Height: p.height,
+                                    Depth: p.depth,
+                                    RowPitch: p.row_pitch,
+                                },
+                            },
+                        );
+                        put(rows, i, p.rows);
+                        put(row_bytes, i, p.row_bytes);
+                    }
+                    put(total, 0, f.total);
+                }
+                Err(_) => {
+                    for i in 0..n as usize {
+                        put(
+                            layouts,
+                            i,
+                            D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                                Offset: u64::MAX,
+                                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                    Format: DXGI_FORMAT(-1),
+                                    Width: u32::MAX,
+                                    Height: u32::MAX,
+                                    Depth: u32::MAX,
+                                    RowPitch: u32::MAX,
+                                },
+                            },
+                        );
+                        put(rows, i, u32::MAX);
+                        put(row_bytes, i, u64::MAX);
+                    }
+                    put(total, 0, u64::MAX);
+                }
+            }
+            return;
+        }
         let buffer = desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && first == 0 && n == 1;
         if !buffer {
-            if desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER {
-                let () = stub!("ID3D12Device::GetCopyableFootprints of a texture");
-            }
             put(total, 0, u64::MAX);
             return;
         }
@@ -576,15 +660,24 @@ impl Device_Impl {
         _layout: D3D12_BARRIER_LAYOUT,
         _clear: *const D3D12_CLEAR_VALUE,
         session: Ref<ID3D12ProtectedResourceSession>,
-        _castable_count: u32,
-        _castable: *const DXGI_FORMAT,
+        castable_count: u32,
+        castable: *const DXGI_FORMAT,
         riid: *const GUID,
         out: *mut *mut core::ffi::c_void,
     ) -> windows_core::Result<()> {
         no_session(&session)?;
         // SAFETY: as above.
         let desc = unsafe { arg(desc) }?;
-        self.committed(props, flags, desc, riid, out)
+        if !texture::is_texture(desc) {
+            return self.committed(props, flags, desc, riid, out);
+        }
+        // SAFETY: the caller passes heap properties or null, and as many
+        // castable formats as it says.
+        let (props, castable) = unsafe { (arg(props)?, slice(castable, castable_count)) };
+        check_out(riid, out)?;
+        let made: ID3D12Resource2 =
+            Resource::committed_texture(&self.to_object(), props, flags, desc, castable)?.into();
+        hand_out(&made, riid, out)
     }
 
     /// Every `CreatePlacedResource*` comes here.
@@ -644,14 +737,38 @@ impl Device_Impl {
         desc: *const D3D12_RESOURCE_DESC1,
         _layout: D3D12_BARRIER_LAYOUT,
         _clear: *const D3D12_CLEAR_VALUE,
-        _castable_count: u32,
-        _castable: *const DXGI_FORMAT,
+        castable_count: u32,
+        castable: *const DXGI_FORMAT,
         riid: *const GUID,
         out: *mut *mut core::ffi::c_void,
     ) -> windows_core::Result<()> {
         // SAFETY: as above.
         let desc = unsafe { arg(desc) }?;
-        self.placed(heap, offset, desc, riid, out)
+        if !texture::is_texture(desc) {
+            return self.placed(heap, offset, desc, riid, out);
+        }
+        let heap = heap
+            .ok()
+            .map_err(|_| windows_core::Error::from(E_INVALIDARG))?;
+        // SAFETY: as many castable formats as the caller says.
+        let castable = unsafe { slice(castable, castable_count) };
+        check_out(riid, out)?;
+        let made: ID3D12Resource2 =
+            Resource::placed_texture(&self.to_object(), heap, offset, desc, castable)?.into();
+        hand_out(&made, riid, out)
+    }
+
+    fn create_descriptor_heap(
+        &self,
+        desc: *const D3D12_DESCRIPTOR_HEAP_DESC,
+        riid: *const GUID,
+        out: *mut *mut core::ffi::c_void,
+    ) -> windows_core::Result<()> {
+        // SAFETY: the caller passes a description or null.
+        let desc = unsafe { arg(desc) }?;
+        check_out(riid, out)?;
+        let heap: ID3D12DescriptorHeap = DescriptorHeap::new(&self.to_object(), desc)?.into();
+        hand_out(&heap, riid, out)
     }
 
     /// Every `CreateReservedResource*` comes here.
@@ -812,11 +929,11 @@ impl ID3D12Device_Impl for Device_Impl {
     }
     fn CreateDescriptorHeap(
         &self,
-        _pdescriptorheapdesc: *const D3D12_DESCRIPTOR_HEAP_DESC,
-        _riid: *const windows_core::GUID,
-        _ppvheap: *mut *mut core::ffi::c_void,
+        pdescriptorheapdesc: *const D3D12_DESCRIPTOR_HEAP_DESC,
+        riid: *const windows_core::GUID,
+        ppvheap: *mut *mut core::ffi::c_void,
     ) -> windows_core::Result<()> {
-        stub!("ID3D12Device::CreateDescriptorHeap")
+        self.create_descriptor_heap(pdescriptorheapdesc, riid, ppvheap)
     }
     fn GetDescriptorHandleIncrementSize(
         &self,
@@ -836,71 +953,84 @@ impl ID3D12Device_Impl for Device_Impl {
     }
     fn CreateConstantBufferView(
         &self,
-        _pdesc: *const D3D12_CONSTANT_BUFFER_VIEW_DESC,
-        _destdescriptor: &D3D12_CPU_DESCRIPTOR_HANDLE,
+        pdesc: *const D3D12_CONSTANT_BUFFER_VIEW_DESC,
+        destdescriptor: &D3D12_CPU_DESCRIPTOR_HANDLE,
     ) {
-        stub!("ID3D12Device::CreateConstantBufferView")
+        self.create_constant_buffer_view(pdesc, destdescriptor)
     }
     fn CreateShaderResourceView(
         &self,
-        _presource: windows_core::Ref<ID3D12Resource>,
-        _pdesc: *const D3D12_SHADER_RESOURCE_VIEW_DESC,
-        _destdescriptor: &D3D12_CPU_DESCRIPTOR_HANDLE,
+        presource: windows_core::Ref<ID3D12Resource>,
+        pdesc: *const D3D12_SHADER_RESOURCE_VIEW_DESC,
+        destdescriptor: &D3D12_CPU_DESCRIPTOR_HANDLE,
     ) {
-        stub!("ID3D12Device::CreateShaderResourceView")
+        self.create_shader_resource_view(presource, pdesc, destdescriptor)
     }
     fn CreateUnorderedAccessView(
         &self,
-        _presource: windows_core::Ref<ID3D12Resource>,
-        _pcounterresource: windows_core::Ref<ID3D12Resource>,
-        _pdesc: *const D3D12_UNORDERED_ACCESS_VIEW_DESC,
-        _destdescriptor: &D3D12_CPU_DESCRIPTOR_HANDLE,
+        presource: windows_core::Ref<ID3D12Resource>,
+        pcounterresource: windows_core::Ref<ID3D12Resource>,
+        pdesc: *const D3D12_UNORDERED_ACCESS_VIEW_DESC,
+        destdescriptor: &D3D12_CPU_DESCRIPTOR_HANDLE,
     ) {
-        stub!("ID3D12Device::CreateUnorderedAccessView")
+        self.create_unordered_access_view(presource, pcounterresource, pdesc, destdescriptor)
     }
     fn CreateRenderTargetView(
         &self,
-        _presource: windows_core::Ref<ID3D12Resource>,
-        _pdesc: *const D3D12_RENDER_TARGET_VIEW_DESC,
-        _destdescriptor: &D3D12_CPU_DESCRIPTOR_HANDLE,
+        presource: windows_core::Ref<ID3D12Resource>,
+        pdesc: *const D3D12_RENDER_TARGET_VIEW_DESC,
+        destdescriptor: &D3D12_CPU_DESCRIPTOR_HANDLE,
     ) {
-        stub!("ID3D12Device::CreateRenderTargetView")
+        self.create_render_target_view(presource, pdesc, destdescriptor)
     }
     fn CreateDepthStencilView(
         &self,
-        _presource: windows_core::Ref<ID3D12Resource>,
-        _pdesc: *const D3D12_DEPTH_STENCIL_VIEW_DESC,
-        _destdescriptor: &D3D12_CPU_DESCRIPTOR_HANDLE,
+        presource: windows_core::Ref<ID3D12Resource>,
+        pdesc: *const D3D12_DEPTH_STENCIL_VIEW_DESC,
+        destdescriptor: &D3D12_CPU_DESCRIPTOR_HANDLE,
     ) {
-        stub!("ID3D12Device::CreateDepthStencilView")
+        self.create_depth_stencil_view(presource, pdesc, destdescriptor)
     }
     fn CreateSampler(
         &self,
-        _pdesc: *const D3D12_SAMPLER_DESC,
-        _destdescriptor: &D3D12_CPU_DESCRIPTOR_HANDLE,
+        pdesc: *const D3D12_SAMPLER_DESC,
+        destdescriptor: &D3D12_CPU_DESCRIPTOR_HANDLE,
     ) {
-        stub!("ID3D12Device::CreateSampler")
+        self.create_sampler_raw(pdesc, destdescriptor)
     }
     fn CopyDescriptors(
         &self,
-        _numdestdescriptorranges: u32,
-        _pdestdescriptorrangestarts: *const D3D12_CPU_DESCRIPTOR_HANDLE,
-        _pdestdescriptorrangesizes: *const u32,
-        _numsrcdescriptorranges: u32,
-        _psrcdescriptorrangestarts: *const D3D12_CPU_DESCRIPTOR_HANDLE,
-        _psrcdescriptorrangesizes: *const u32,
-        _descriptorheapstype: D3D12_DESCRIPTOR_HEAP_TYPE,
+        numdestdescriptorranges: u32,
+        pdestdescriptorrangestarts: *const D3D12_CPU_DESCRIPTOR_HANDLE,
+        pdestdescriptorrangesizes: *const u32,
+        numsrcdescriptorranges: u32,
+        psrcdescriptorrangestarts: *const D3D12_CPU_DESCRIPTOR_HANDLE,
+        psrcdescriptorrangesizes: *const u32,
+        descriptorheapstype: D3D12_DESCRIPTOR_HEAP_TYPE,
     ) {
-        stub!("ID3D12Device::CopyDescriptors")
+        self.copy_descriptors(
+            numdestdescriptorranges,
+            pdestdescriptorrangestarts,
+            pdestdescriptorrangesizes,
+            numsrcdescriptorranges,
+            psrcdescriptorrangestarts,
+            psrcdescriptorrangesizes,
+            descriptorheapstype,
+        )
     }
     fn CopyDescriptorsSimple(
         &self,
-        _numdescriptors: u32,
-        _destdescriptorrangestart: &D3D12_CPU_DESCRIPTOR_HANDLE,
-        _srcdescriptorrangestart: &D3D12_CPU_DESCRIPTOR_HANDLE,
-        _descriptorheapstype: D3D12_DESCRIPTOR_HEAP_TYPE,
+        numdescriptors: u32,
+        destdescriptorrangestart: &D3D12_CPU_DESCRIPTOR_HANDLE,
+        srcdescriptorrangestart: &D3D12_CPU_DESCRIPTOR_HANDLE,
+        descriptorheapstype: D3D12_DESCRIPTOR_HEAP_TYPE,
     ) {
-        stub!("ID3D12Device::CopyDescriptorsSimple")
+        self.copy_descriptors_simple(
+            numdescriptors,
+            destdescriptorrangestart,
+            srcdescriptorrangestart,
+            descriptorheapstype,
+        )
     }
     fn GetResourceAllocationInfo(
         &self,
@@ -1528,10 +1658,10 @@ impl ID3D12Device10_Impl for Device_Impl {
 impl ID3D12Device11_Impl for Device_Impl {
     fn CreateSampler2(
         &self,
-        _pdesc: *const D3D12_SAMPLER_DESC2,
-        _destdescriptor: &D3D12_CPU_DESCRIPTOR_HANDLE,
+        pdesc: *const D3D12_SAMPLER_DESC2,
+        destdescriptor: &D3D12_CPU_DESCRIPTOR_HANDLE,
     ) {
-        stub!("ID3D12Device11::CreateSampler2")
+        self.create_sampler_raw(pdesc, destdescriptor)
     }
 }
 

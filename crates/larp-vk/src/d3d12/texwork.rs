@@ -1,0 +1,1238 @@
+//! Texture work on lists: barriers on textures, copies, clears, resolves
+//! and the render targets a list is given.
+//!
+//! Every command asks the list's [`Tracker`] for the layout its
+//! subresources are in ([`crate::d3d12::layout`]) and records the moves
+//! it needs around itself. Commands that render (clears of targets,
+//! resolves through a render pass) begin and end a rendering scope of
+//! their own: the pipeline part ends any scope it has open before them.
+//!
+//! **For the other parts.** [`Textures`] is the list's texture state
+//! (`List::with_textures` gives it, with the command buffer, under the
+//! list's lock):
+//! * [`Textures::targets`]: the render targets `OMSetRenderTargets` set,
+//!   and [`Textures::begin_targets`], which readies them for rendering and
+//!   gives the views, layouts, formats, extent, layers and samples to
+//!   begin dynamic rendering with;
+//! * [`Tracker::current`] and [`Tracker::ensure`]: the layout a
+//!   subresource is in at this point of the list, and moving it into one a
+//!   use allows (shader reads, storage, presentation, an SDK's use);
+//!   [`Tracker::moved`]: telling the list commands of someone else's left
+//!   it in another.
+//!
+//! What is not done: `D24_UNORM_S8_UINT` copies of the depth plane through
+//! a buffer where the image stands in as `D32_SFLOAT_S8_UINT` are
+//! converted (`convert24`); copies between a depth and a colour texture
+//! (Vulkan copies images of one aspect kind) and resolves of integer
+//! formats or of depth to another place are refused (said at error level).
+
+use std::sync::Arc;
+
+use ash::vk;
+use windows::Win32::Foundation::RECT;
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_UNKNOWN};
+use windows_core::{Interface, Ref};
+
+use crate::convert::format::{self, Sample};
+use crate::d3d12::layout::{self, Summary, Tracker, Use};
+use crate::d3d12::list::{List, accesses, stages};
+use crate::d3d12::resource::Resource;
+use crate::d3d12::texture::{Image, Shared};
+use crate::d3d12::view::{self, Desc, ImageViewKey, Target};
+
+/// The render targets of a list (`OMSetRenderTargets`).
+#[derive(Clone, Default)]
+pub struct Targets {
+    pub colors: Vec<Option<Arc<Target>>>,
+    pub depth: Option<Arc<Target>>,
+}
+
+/// One attachment readied for rendering.
+#[derive(Clone)]
+pub struct Attachment {
+    pub target: Arc<Target>,
+    pub view: vk::ImageView,
+    pub layout: vk::ImageLayout,
+    pub format: vk::Format,
+}
+
+/// What [`Textures::begin_targets`] gives: dynamic rendering's
+/// attachments (colour by slot), the area and layers every target has,
+/// and the sample count.
+#[derive(Clone, Default)]
+pub struct Rendering {
+    pub colors: Vec<Option<Attachment>>,
+    pub depth: Option<Attachment>,
+    pub stencil: Option<Attachment>,
+    pub extent: vk::Extent2D,
+    pub layers: u32,
+    pub samples: vk::SampleCountFlags,
+}
+
+/// A list's texture state.
+#[derive(Default)]
+pub struct Textures {
+    pub tracker: Tracker,
+    pub targets: Targets,
+    /// What the last closed recording leaves ([`layout::join`]).
+    pub(crate) summary: Option<Arc<Summary>>,
+}
+
+impl Textures {
+    /// The list is reset: nothing tracked, no targets.
+    pub(crate) fn reset(&mut self) {
+        self.tracker.clear();
+        self.targets = Targets::default();
+        self.summary = None;
+    }
+
+    /// The list is closed: its summary for the submissions.
+    pub(crate) fn close(&mut self) {
+        self.summary = Some(Arc::new(self.tracker.finish()));
+    }
+
+    /// Readies the render targets for rendering (moves where a target is
+    /// not in an attachment layout, which D3D12's barriers normally put it
+    /// in) and gives what dynamic rendering is begun with. `depth_write`:
+    /// whether the pipeline writes depth or stencil (a read-only depth view
+    /// is read either way).
+    pub fn begin_targets(
+        &mut self,
+        device: &ash::Device,
+        command: vk::CommandBuffer,
+        depth_write: bool,
+    ) -> Rendering {
+        let mut r = Rendering {
+            layers: u32::MAX,
+            extent: vk::Extent2D {
+                width: u32::MAX,
+                height: u32::MAX,
+            },
+            ..Default::default()
+        };
+        let mut fit = |t: &Target| {
+            r.extent.width = r.extent.width.min(t.extent.width);
+            r.extent.height = r.extent.height.min(t.extent.height);
+            r.layers = r.layers.min(t.layers);
+            r.samples = t.samples;
+        };
+        let targets = self.targets.clone();
+        for t in &targets.colors {
+            let a = t.as_ref().map(|t| {
+                fit(t);
+                let units = t.units(vk::ImageAspectFlags::COLOR);
+                let (layout, before, _) =
+                    self.tracker.ensure(&t.image, &units, Use::ColorAttachment);
+                layout::record_moves(device, command, &t.image, &before);
+                Attachment {
+                    target: t.clone(),
+                    view: t.view,
+                    layout,
+                    format: t.format,
+                }
+            });
+            r.colors.push(a);
+        }
+        if let Some(t) = &targets.depth {
+            fit(t);
+            for aspect in [vk::ImageAspectFlags::DEPTH, vk::ImageAspectFlags::STENCIL] {
+                if !t.aspects.contains(aspect) {
+                    continue;
+                }
+                let read_only = if aspect == vk::ImageAspectFlags::DEPTH {
+                    t.read_only_depth
+                } else {
+                    t.read_only_stencil
+                };
+                let units = t.units(aspect);
+                let (layout, before, _) = self.tracker.ensure(
+                    &t.image,
+                    &units,
+                    Use::DepthStencil {
+                        write: depth_write && !read_only,
+                    },
+                );
+                layout::record_moves(device, command, &t.image, &before);
+                let a = Attachment {
+                    target: t.clone(),
+                    view: t.view,
+                    layout,
+                    format: t.format,
+                };
+                if aspect == vk::ImageAspectFlags::DEPTH {
+                    r.depth = Some(a);
+                } else {
+                    r.stencil = Some(a);
+                }
+            }
+        }
+        if r.layers == u32::MAX {
+            r.layers = 1;
+            r.extent = vk::Extent2D::default();
+        }
+        r
+    }
+}
+
+/// The resource `r` is, where it is one of ours.
+fn ours<'a>(r: &'a Ref<'_, ID3D12Resource>) -> Option<&'a Resource> {
+    let r = r.as_ref()?.cast_object_ref::<Resource>().ok()?;
+    Some(&**r)
+}
+
+/// The resource of a copy location or barrier, where it is one of ours.
+fn ours_md(r: &std::mem::ManuallyDrop<Option<ID3D12Resource>>) -> Option<&Resource> {
+    let r = (**r).as_ref()?.cast_object_ref::<Resource>().ok()?;
+    Some(&**r)
+}
+
+/// The tracked subresources of a D3D12 subresource index (all of them for
+/// `D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES`).
+fn units_of_index(image: &Image, index: u32) -> Vec<u32> {
+    if index == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES {
+        (0..image.units()).collect()
+    } else if index < image.subresources() {
+        vec![image.unit(index)]
+    } else {
+        Vec::new()
+    }
+}
+
+/// The tracked subresources of an enhanced barrier's range.
+fn units_of_range(image: &Image, r: &D3D12_BARRIER_SUBRESOURCE_RANGE) -> Vec<u32> {
+    if r.NumMipLevels == 0 {
+        return units_of_index(image, r.IndexOrFirstMipLevel);
+    }
+    let clamp =
+        |first: u32, n: u32, total: u32| first.min(total)..first.saturating_add(n).min(total);
+    let mut out = Vec::new();
+    for plane in clamp(r.FirstPlane, r.NumPlanes.max(1), image.planes) {
+        for layer in clamp(r.FirstArraySlice, r.NumArraySlices.max(1), image.layers) {
+            for mip in clamp(r.IndexOrFirstMipLevel, r.NumMipLevels, image.mips) {
+                out.push(image.unit_of(mip, layer, plane));
+            }
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+impl List {
+    /// The textures of a legacy `ResourceBarrier` call: transitions (the
+    /// end half of a split one, or a whole one) and unordered access
+    /// barriers on textures. Buffers' are the caller's.
+    pub(crate) fn texture_transitions(&self, barriers: &[D3D12_RESOURCE_BARRIER]) {
+        self.with_textures(|device, command, pool, t| {
+            let mut out = Vec::new();
+            for b in barriers {
+                if b.Flags.0 & D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY.0 != 0 {
+                    continue;
+                }
+                if b.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION {
+                    continue;
+                }
+                // SAFETY: the member the barrier's type names.
+                let tr = unsafe { &b.Anonymous.Transition };
+                let Some(image) = ours_md(&tr.pResource).and_then(|r| r.image.clone()) else {
+                    continue;
+                };
+                let units = units_of_index(&image, tr.Subresource);
+                let before = tr.StateBefore;
+                let after = tr.StateAfter;
+                let moves = t.tracker.barrier(
+                    &image,
+                    units,
+                    |u| image.of_state(image.unit_split(u).2, before),
+                    |u| image.of_state(image.unit_split(u).2, after),
+                    false,
+                );
+                let src = crate::convert::state::legacy(before);
+                let dst = crate::convert::state::legacy(after);
+                let scope = |stages: vk::PipelineStageFlags2, access| {
+                    if pool.graphics {
+                        layout::Scope { stages, access }
+                    } else {
+                        layout::Scope {
+                            stages: vk::PipelineStageFlags2::ALL_COMMANDS,
+                            access,
+                        }
+                    }
+                };
+                let (src_access, dst_access) = (
+                    vk::AccessFlags2::MEMORY_WRITE,
+                    vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
+                );
+                out.extend(layout::barriers(
+                    &image,
+                    &moves,
+                    scope(
+                        src.stages | vk::PipelineStageFlags2::ALL_COMMANDS,
+                        src_access,
+                    ),
+                    scope(
+                        dst.stages | vk::PipelineStageFlags2::ALL_COMMANDS,
+                        dst_access,
+                    ),
+                ));
+            }
+            if !out.is_empty() {
+                // SAFETY: recording; the images are live (the title's
+                // promise until the list has run).
+                unsafe {
+                    device.cmd_pipeline_barrier2(
+                        command,
+                        &vk::DependencyInfo::default().image_memory_barriers(&out),
+                    )
+                };
+            }
+        });
+    }
+
+    /// The texture groups of an enhanced `Barrier` call.
+    pub(crate) fn texture_barriers(&self, list: &[D3D12_TEXTURE_BARRIER]) {
+        let caps = *self.device.core.vk.caps();
+        self.with_textures(|device, command, pool, t| {
+            let mut out = Vec::new();
+            for b in list {
+                // The begin half of a split barrier: nothing yet.
+                if b.SyncAfter.0 & D3D12_BARRIER_SYNC_SPLIT.0 != 0 {
+                    continue;
+                }
+                let Some(image) = ours_md(&b.pResource).and_then(|r| r.image.clone()) else {
+                    continue;
+                };
+                let units = units_of_range(&image, &b.Subresources);
+                let discard = b.Flags.0 & D3D12_TEXTURE_BARRIER_FLAG_DISCARD.0 != 0
+                    || b.LayoutBefore == D3D12_BARRIER_LAYOUT_UNDEFINED;
+                let (lb, la) = (b.LayoutBefore, b.LayoutAfter);
+                let moves = t.tracker.barrier(
+                    &image,
+                    units,
+                    |u| image.of_layout(image.unit_split(u).2, lb),
+                    |u| image.of_layout(image.unit_split(u).2, la),
+                    discard,
+                );
+                let (src_access, dst_access) = accesses(b.AccessBefore, b.AccessAfter);
+                let mut src_stages = stages(b.SyncBefore, pool.graphics, &caps);
+                let mut dst_stages = stages(b.SyncAfter, pool.graphics, &caps);
+                // A layout move with no stage on a side still has to be
+                // ordered with the work that used the old layout here
+                // (the list's own moves) and the work after.
+                if moves.iter().any(|m| m.old != m.new) {
+                    if src_stages == vk::PipelineStageFlags2::NONE {
+                        src_stages = vk::PipelineStageFlags2::ALL_COMMANDS;
+                    }
+                    if dst_stages == vk::PipelineStageFlags2::NONE {
+                        dst_stages = vk::PipelineStageFlags2::ALL_COMMANDS;
+                    }
+                }
+                let src_access = if src_stages == vk::PipelineStageFlags2::NONE {
+                    vk::AccessFlags2::NONE
+                } else {
+                    src_access
+                };
+                let dst_access = if dst_stages == vk::PipelineStageFlags2::NONE {
+                    vk::AccessFlags2::NONE
+                } else {
+                    dst_access
+                };
+                out.extend(layout::barriers(
+                    &image,
+                    &moves,
+                    layout::Scope {
+                        stages: src_stages,
+                        access: src_access,
+                    },
+                    layout::Scope {
+                        stages: dst_stages,
+                        access: dst_access,
+                    },
+                ));
+            }
+            if !out.is_empty() {
+                // SAFETY: recording; the images are live.
+                unsafe {
+                    device.cmd_pipeline_barrier2(
+                        command,
+                        &vk::DependencyInfo::default().image_memory_barriers(&out),
+                    )
+                };
+            }
+        });
+    }
+
+    /// `CopyTextureRegion`.
+    pub(crate) fn copy_texture_region(
+        &self,
+        dst: &D3D12_TEXTURE_COPY_LOCATION,
+        x: u32,
+        y: u32,
+        z: u32,
+        src: &D3D12_TEXTURE_COPY_LOCATION,
+        region: Option<&D3D12_BOX>,
+    ) {
+        let (Some(d), Some(s)) = (ours_md(&dst.pResource), ours_md(&src.pResource)) else {
+            return self.fail_texture("CopyTextureRegion of a resource not of this device");
+        };
+        let shared = &self.device.textures;
+        let placed = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        let index = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        match (dst.Type, src.Type, &d.image, &s.image) {
+            (i, p, Some(image), None) if i == index && p == placed => {
+                // SAFETY: the members the types name.
+                let (sub, fp) = unsafe {
+                    (
+                        dst.Anonymous.SubresourceIndex,
+                        src.Anonymous.PlacedFootprint,
+                    )
+                };
+                self.buffer_image(shared, image, sub, s, &fp, (x, y, z), region, true);
+            }
+            (p, i, None, Some(image)) if i == index && p == placed => {
+                // SAFETY: as above.
+                let (sub, fp) = unsafe {
+                    (
+                        src.Anonymous.SubresourceIndex,
+                        dst.Anonymous.PlacedFootprint,
+                    )
+                };
+                self.buffer_image(shared, image, sub, d, &fp, (x, y, z), region, false);
+            }
+            (i1, i2, Some(di), Some(si)) if i1 == index && i2 == index => {
+                // SAFETY: as above.
+                let (dsub, ssub) = unsafe {
+                    (
+                        dst.Anonymous.SubresourceIndex,
+                        src.Anonymous.SubresourceIndex,
+                    )
+                };
+                self.image_image(di, dsub, (x, y, z), si, ssub, region);
+            }
+            _ => self.fail_texture("CopyTextureRegion between locations D3D12 does not copy"),
+        }
+    }
+
+    /// `CopyTextureRegion` as the COM method has it.
+    #[allow(clippy::not_unsafe_ptr_arg_deref)]
+    pub(crate) fn copy_texture_region_raw(
+        &self,
+        dst: *const D3D12_TEXTURE_COPY_LOCATION,
+        x: u32,
+        y: u32,
+        z: u32,
+        src: *const D3D12_TEXTURE_COPY_LOCATION,
+        region: *const D3D12_BOX,
+    ) {
+        // SAFETY: the caller passes two locations and a box or null.
+        let (d, s, b) = unsafe { (dst.as_ref(), src.as_ref(), region.as_ref()) };
+        match (d, s) {
+            (Some(d), Some(s)) => self.copy_texture_region(d, x, y, z, s, b),
+            _ => self.fail_texture("CopyTextureRegion without a location"),
+        }
+    }
+
+    /// `ResolveSubresourceRegion` as the COM method has it.
+    #[allow(clippy::too_many_arguments, clippy::not_unsafe_ptr_arg_deref)]
+    pub(crate) fn resolve_region_raw(
+        &self,
+        dst: Ref<ID3D12Resource>,
+        dsub: u32,
+        at: (u32, u32),
+        src: Ref<ID3D12Resource>,
+        ssub: u32,
+        rect: *const RECT,
+        format: DXGI_FORMAT,
+        mode: D3D12_RESOLVE_MODE,
+    ) {
+        // SAFETY: the caller passes a rect or null.
+        let rect = unsafe { rect.as_ref() };
+        self.resolve(dst, dsub, at, src, ssub, rect, format, mode)
+    }
+
+    fn fail_texture(&self, why: &'static str) {
+        tracing::error!(why, "d3d12 on vulkan: a texture command dropped");
+        self.fail(windows::Win32::Foundation::E_INVALIDARG);
+    }
+
+    /// A copy between a buffer's footprint and a texture's subresource:
+    /// `to_image` from the buffer, else to it. `at` is where in the
+    /// destination the box lands; the box is in the source.
+    #[allow(clippy::too_many_arguments)]
+    fn buffer_image(
+        &self,
+        shared: &Shared,
+        image: &Arc<Image>,
+        sub: u32,
+        buffer: &Resource,
+        fp: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+        at: (u32, u32, u32),
+        region: Option<&D3D12_BOX>,
+        to_image: bool,
+    ) {
+        if sub >= image.subresources() {
+            return self.fail_texture("a subresource past the texture's");
+        }
+        let (mip, layer, plane) = image.split(sub);
+        let aspect = image.plane_aspect(plane);
+        let Some((bytes, _)) = format::plane_bytes(image.dxgi, plane) else {
+            return self.fail_texture("a format without a layout D3D12 copies");
+        };
+        let info = format::info(image.dxgi);
+        let (bw, bh) = (info.block_width, info.block_height);
+        let f = fp.Footprint;
+        let whole = D3D12_BOX {
+            left: 0,
+            top: 0,
+            front: 0,
+            right: f.Width,
+            bottom: f.Height,
+            back: f.Depth,
+        };
+        // The box is the source's: the footprint's from a buffer, the
+        // texture's to one.
+        let b = region.copied().unwrap_or(if to_image {
+            whole
+        } else {
+            let e = image.mip_extent(mip);
+            D3D12_BOX {
+                left: 0,
+                top: 0,
+                front: 0,
+                right: e.width,
+                bottom: e.height,
+                back: e.depth,
+            }
+        });
+        if b.right <= b.left || b.bottom <= b.top || b.back <= b.front {
+            return;
+        }
+        let e = image.mip_extent(mip);
+        // Where in the texture and in the footprint, and how much.
+        let (img_at, fp_at) = if to_image {
+            ((at.0, at.1, at.2), (b.left, b.top, b.front))
+        } else {
+            ((b.left, b.top, b.front), (at.0, at.1, at.2))
+        };
+        let width = (b.right - b.left).min(e.width.saturating_sub(img_at.0));
+        let height = (b.bottom - b.top).min(e.height.saturating_sub(img_at.1));
+        let depth = (b.back - b.front).min(e.depth.saturating_sub(img_at.2));
+        if width == 0 || height == 0 || depth == 0 {
+            return;
+        }
+        let pitch = u64::from(f.RowPitch);
+        let slice_rows = u64::from(f.Height.div_ceil(bh));
+        let base = fp.Offset
+            + u64::from(fp_at.2) * slice_rows * pitch
+            + u64::from(fp_at.1 / bh) * pitch
+            + u64::from(fp_at.0 / bw) * u64::from(bytes);
+        let subresource = vk::ImageSubresourceLayers {
+            aspect_mask: aspect,
+            mip_level: mip,
+            base_array_layer: layer,
+            layer_count: 1,
+        };
+        let mut regions = Vec::new();
+        if pitch % u64::from(bytes) == 0 {
+            regions.push(
+                vk::BufferImageCopy::default()
+                    .buffer_offset(base)
+                    .buffer_row_length((pitch / u64::from(bytes)) as u32 * bw)
+                    .buffer_image_height(slice_rows as u32 * bh)
+                    .image_subresource(subresource)
+                    .image_offset(vk::Offset3D {
+                        x: img_at.0 as i32,
+                        y: img_at.1 as i32,
+                        z: img_at.2 as i32,
+                    })
+                    .image_extent(vk::Extent3D {
+                        width,
+                        height,
+                        depth,
+                    }),
+            );
+        } else {
+            // A row pitch that is not whole texels (12-byte texels): a
+            // region a row.
+            for zz in 0..depth {
+                for row in 0..height.div_ceil(bh) {
+                    let h = bh.min(height - row * bh);
+                    regions.push(
+                        vk::BufferImageCopy::default()
+                            .buffer_offset(
+                                base + u64::from(zz) * slice_rows * pitch + u64::from(row) * pitch,
+                            )
+                            .image_subresource(subresource)
+                            .image_offset(vk::Offset3D {
+                                x: img_at.0 as i32,
+                                y: (img_at.1 + row * bh) as i32,
+                                z: (img_at.2 + zz) as i32,
+                            })
+                            .image_extent(vk::Extent3D {
+                                width,
+                                height: h,
+                                depth: 1,
+                            }),
+                    );
+                }
+            }
+        }
+        let end = regions
+            .iter()
+            .map(|r| {
+                let rows = u64::from(r.image_extent.height.div_ceil(bh));
+                let slices = u64::from(r.image_extent.depth);
+                r.buffer_offset
+                    + (slices - 1) * slice_rows * pitch
+                    + (rows - 1) * pitch
+                    + u64::from(r.image_extent.width.div_ceil(bw)) * u64::from(bytes)
+            })
+            .max()
+            .unwrap_or(0);
+        if end > buffer.desc.Width {
+            return self.fail_texture("a footprint past the buffer's end");
+        }
+        let convert = image.stand_in && aspect == vk::ImageAspectFlags::DEPTH;
+        let unit = image.unit(sub);
+        let use_ = if to_image {
+            Use::CopyDest
+        } else {
+            Use::CopySource
+        };
+        self.with_textures(|device, command, _, t| {
+            let (l, before, after) = t.tracker.ensure(image, &[unit], use_);
+            layout::record_moves(device, command, image, &before);
+            if convert {
+                crate::d3d12::convert24::copy(
+                    shared, device, command, image, l, buffer, &regions, to_image,
+                );
+            } else if to_image {
+                // SAFETY: recording; the buffer and image are live, the
+                // regions inside both (checked above), the image in `l`.
+                unsafe {
+                    device.cmd_copy_buffer_to_image(command, buffer.buffer, image.raw, l, &regions)
+                };
+            } else {
+                // SAFETY: as above.
+                unsafe {
+                    device.cmd_copy_image_to_buffer(command, image.raw, l, buffer.buffer, &regions)
+                };
+            }
+            layout::record_moves(device, command, image, &after);
+            if to_image {
+                t.tracker.wrote(image, &[unit], &after);
+            }
+        });
+    }
+
+    /// A copy between two textures' subresources (`CopyTextureRegion`).
+    fn image_image(
+        &self,
+        dst: &Arc<Image>,
+        dsub: u32,
+        at: (u32, u32, u32),
+        src: &Arc<Image>,
+        ssub: u32,
+        region: Option<&D3D12_BOX>,
+    ) {
+        if dsub >= dst.subresources() || ssub >= src.subresources() {
+            return self.fail_texture("a subresource past the texture's");
+        }
+        if dst.is_depth() != src.is_depth() {
+            return self.fail_texture("a copy between a depth and a colour texture");
+        }
+        let (dm, dl, dp) = dst.split(dsub);
+        let (sm, sl, sp) = src.split(ssub);
+        let se = src.mip_extent(sm);
+        let de = dst.mip_extent(dm);
+        let b = region.copied().unwrap_or(D3D12_BOX {
+            left: 0,
+            top: 0,
+            front: 0,
+            right: se.width,
+            bottom: se.height,
+            back: se.depth,
+        });
+        if b.right <= b.left || b.bottom <= b.top || b.back <= b.front {
+            return;
+        }
+        let width = (b.right - b.left)
+            .min(se.width.saturating_sub(b.left))
+            .min(de.width.saturating_sub(at.0));
+        let height = (b.bottom - b.top)
+            .min(se.height.saturating_sub(b.top))
+            .min(de.height.saturating_sub(at.1));
+        let depth = (b.back - b.front)
+            .min(se.depth.saturating_sub(b.front))
+            .min(de.depth.saturating_sub(at.2));
+        if width == 0 || height == 0 || depth == 0 {
+            return;
+        }
+        let copy = vk::ImageCopy {
+            src_subresource: vk::ImageSubresourceLayers {
+                aspect_mask: src.plane_aspect(sp),
+                mip_level: sm,
+                base_array_layer: sl,
+                layer_count: 1,
+            },
+            src_offset: vk::Offset3D {
+                x: b.left as i32,
+                y: b.top as i32,
+                z: b.front as i32,
+            },
+            dst_subresource: vk::ImageSubresourceLayers {
+                aspect_mask: dst.plane_aspect(dp),
+                mip_level: dm,
+                base_array_layer: dl,
+                layer_count: 1,
+            },
+            dst_offset: vk::Offset3D {
+                x: at.0 as i32,
+                y: at.1 as i32,
+                z: at.2 as i32,
+            },
+            extent: vk::Extent3D {
+                width,
+                height,
+                depth,
+            },
+        };
+        let (su, du) = (src.unit(ssub), dst.unit(dsub));
+        self.copy_images(dst, &[du], src, &[su], &[copy]);
+    }
+
+    /// Records `regions` from `src` to `dst`, each readied for its side.
+    fn copy_images(
+        &self,
+        dst: &Arc<Image>,
+        dunits: &[u32],
+        src: &Arc<Image>,
+        sunits: &[u32],
+        regions: &[vk::ImageCopy],
+    ) {
+        let same = Arc::ptr_eq(dst, src);
+        self.with_textures(|device, command, _, t| {
+            let (sl, sb, sa) = t.tracker.ensure(src, sunits, Use::CopySource);
+            let (dl, db, da) = t.tracker.ensure(dst, dunits, Use::CopyDest);
+            if same {
+                let all: Vec<_> = sb.iter().chain(&db).copied().collect();
+                layout::record_moves(device, command, src, &all);
+            } else {
+                layout::record_moves(device, command, src, &sb);
+                layout::record_moves(device, command, dst, &db);
+            }
+            // SAFETY: recording; both images live, the regions inside both
+            // (clamped), each in the layout named.
+            unsafe { device.cmd_copy_image(command, src.raw, sl, dst.raw, dl, regions) };
+            if same {
+                let all: Vec<_> = sa.iter().chain(&da).copied().collect();
+                layout::record_moves(device, command, src, &all);
+            } else {
+                layout::record_moves(device, command, src, &sa);
+                layout::record_moves(device, command, dst, &da);
+            }
+            t.tracker.wrote(dst, dunits, &da);
+        });
+    }
+
+    /// `CopyResource` of two textures: every subresource.
+    pub(crate) fn copy_texture_resource(&self, dst: &Resource, src: &Resource) {
+        let (Some(d), Some(s)) = (&dst.image, &src.image) else {
+            return self.fail_texture("CopyResource between a texture and a buffer");
+        };
+        if d.mips != s.mips
+            || d.layers != s.layers
+            || d.extent != s.extent
+            || d.is_depth() != s.is_depth()
+        {
+            return self.fail_texture("CopyResource of textures of different shapes");
+        }
+        let mut regions = Vec::new();
+        for plane in 0..s.planes {
+            for mip in 0..s.mips {
+                let e = s.mip_extent(mip);
+                let layers = |i: &Image| vk::ImageSubresourceLayers {
+                    aspect_mask: i.plane_aspect(plane),
+                    mip_level: mip,
+                    base_array_layer: 0,
+                    layer_count: i.layers,
+                };
+                regions.push(vk::ImageCopy {
+                    src_subresource: layers(s),
+                    src_offset: vk::Offset3D::default(),
+                    dst_subresource: layers(d),
+                    dst_offset: vk::Offset3D::default(),
+                    extent: e,
+                });
+            }
+        }
+        let su: Vec<u32> = (0..s.units()).collect();
+        let du: Vec<u32> = (0..d.units()).collect();
+        self.copy_images(d, &du, s, &su, &regions);
+    }
+
+    /// The target a render target or depth-stencil handle holds.
+    fn target_at(
+        &self,
+        handle: &D3D12_CPU_DESCRIPTOR_HANDLE,
+        ty: D3D12_DESCRIPTOR_HEAP_TYPE,
+    ) -> Option<Arc<Target>> {
+        let (slots, slot) = self.device.textures.slot(handle)?;
+        if slots.ty != ty {
+            return None;
+        }
+        match slots.get(slot)? {
+            Desc::Target(t) => t,
+            _ => None,
+        }
+    }
+
+    /// `OMSetRenderTargets`: the list's targets, as the handles hold them
+    /// now (D3D12 reads the descriptors at the call).
+    pub(crate) fn om_set_render_targets(
+        &self,
+        n: u32,
+        rtvs: *const D3D12_CPU_DESCRIPTOR_HANDLE,
+        single: bool,
+        dsv: *const D3D12_CPU_DESCRIPTOR_HANDLE,
+    ) {
+        let inc = self
+            .device
+            .textures
+            .increment(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) as usize;
+        let mut colors = Vec::with_capacity(n as usize);
+        for i in 0..n as usize {
+            if rtvs.is_null() {
+                break;
+            }
+            // SAFETY: the caller passes `n` handles, or one to `n`
+            // consecutive ones.
+            let h = unsafe {
+                if single {
+                    D3D12_CPU_DESCRIPTOR_HANDLE {
+                        ptr: (*rtvs).ptr + i * inc,
+                    }
+                } else {
+                    *rtvs.add(i)
+                }
+            };
+            colors.push(self.target_at(&h, D3D12_DESCRIPTOR_HEAP_TYPE_RTV));
+        }
+        // SAFETY: null or a handle.
+        let depth =
+            unsafe { dsv.as_ref() }.and_then(|h| self.target_at(h, D3D12_DESCRIPTOR_HEAP_TYPE_DSV));
+        self.with_textures(|_, _, _, t| t.targets = Targets { colors, depth });
+    }
+
+    /// `ClearRenderTargetView`: the view's rects (all of it for none)
+    /// cleared to `rgba`, as a render pass's attachment.
+    pub(crate) fn clear_render_target_view(
+        &self,
+        handle: &D3D12_CPU_DESCRIPTOR_HANDLE,
+        rgba: *const f32,
+        n: u32,
+        rects: *const RECT,
+    ) {
+        let Some(target) = self.target_at(handle, D3D12_DESCRIPTOR_HEAP_TYPE_RTV) else {
+            return self.fail_texture("ClearRenderTargetView of no render target view");
+        };
+        if rgba.is_null() {
+            return;
+        }
+        // SAFETY: the caller passes four floats.
+        let c = unsafe { std::slice::from_raw_parts(rgba, 4) };
+        let value = match target.sample {
+            Sample::Uint => vk::ClearColorValue {
+                uint32: std::array::from_fn(|i| c[i] as u32),
+            },
+            Sample::Sint => vk::ClearColorValue {
+                int32: std::array::from_fn(|i| c[i] as i32),
+            },
+            _ => vk::ClearColorValue {
+                float32: [c[0], c[1], c[2], c[3]],
+            },
+        };
+        let rects = clear_rects(&target, n, rects);
+        if rects.is_empty() {
+            return;
+        }
+        self.with_textures(|device, command, _, t| {
+            let units = target.units(vk::ImageAspectFlags::COLOR);
+            let (layout, before, after) =
+                t.tracker
+                    .ensure(&target.image, &units, Use::ColorAttachment);
+            layout::record_moves(device, command, &target.image, &before);
+            let color = [vk::RenderingAttachmentInfo::default()
+                .image_view(target.view)
+                .image_layout(layout)
+                .load_op(vk::AttachmentLoadOp::LOAD)
+                .store_op(vk::AttachmentStoreOp::STORE)];
+            let info = vk::RenderingInfo::default()
+                .render_area(whole(&target))
+                .layer_count(target.layers)
+                .color_attachments(&color);
+            let clear = [vk::ClearAttachment {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                color_attachment: 0,
+                clear_value: vk::ClearValue { color: value },
+            }];
+            // SAFETY: recording outside a rendering scope; the view is of
+            // a live image in `layout`; the rects lie inside the area.
+            unsafe {
+                device.cmd_begin_rendering(command, &info);
+                device.cmd_clear_attachments(command, &clear, &rects);
+                device.cmd_end_rendering(command);
+            }
+            layout::record_moves(device, command, &target.image, &after);
+            t.tracker.wrote(&target.image, &units, &after);
+        });
+    }
+
+    /// `ClearDepthStencilView`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn clear_depth_stencil_view(
+        &self,
+        handle: &D3D12_CPU_DESCRIPTOR_HANDLE,
+        flags: D3D12_CLEAR_FLAGS,
+        depth: f32,
+        stencil: u8,
+        n: u32,
+        rects: *const RECT,
+    ) {
+        let Some(target) = self.target_at(handle, D3D12_DESCRIPTOR_HEAP_TYPE_DSV) else {
+            return self.fail_texture("ClearDepthStencilView of no depth-stencil view");
+        };
+        let mut aspects = vk::ImageAspectFlags::empty();
+        if flags.0 & D3D12_CLEAR_FLAG_DEPTH.0 != 0 {
+            aspects |= vk::ImageAspectFlags::DEPTH;
+        }
+        if flags.0 & D3D12_CLEAR_FLAG_STENCIL.0 != 0 {
+            aspects |= vk::ImageAspectFlags::STENCIL;
+        }
+        aspects &= target.aspects;
+        let rects = clear_rects(&target, n, rects);
+        if aspects.is_empty() || rects.is_empty() {
+            return;
+        }
+        self.with_textures(|device, command, _, t| {
+            let mut after_all = Vec::new();
+            let mut written = Vec::new();
+            let mut layouts = [vk::ImageLayout::UNDEFINED; 2];
+            for (i, aspect) in [vk::ImageAspectFlags::DEPTH, vk::ImageAspectFlags::STENCIL]
+                .into_iter()
+                .enumerate()
+            {
+                if !target.aspects.contains(aspect) {
+                    continue;
+                }
+                let units = target.units(aspect);
+                let (l, before, after) =
+                    t.tracker
+                        .ensure(&target.image, &units, Use::DepthStencil { write: true });
+                layout::record_moves(device, command, &target.image, &before);
+                after_all.extend(after);
+                written.extend(units);
+                layouts[i] = l;
+            }
+            let attachment = |l| {
+                vk::RenderingAttachmentInfo::default()
+                    .image_view(target.view)
+                    .image_layout(l)
+                    .load_op(vk::AttachmentLoadOp::LOAD)
+                    .store_op(vk::AttachmentStoreOp::STORE)
+            };
+            let d = attachment(layouts[0]);
+            let s = attachment(layouts[1]);
+            let mut info = vk::RenderingInfo::default()
+                .render_area(whole(&target))
+                .layer_count(target.layers);
+            if target.aspects.contains(vk::ImageAspectFlags::DEPTH) {
+                info = info.depth_attachment(&d);
+            }
+            if target.aspects.contains(vk::ImageAspectFlags::STENCIL) {
+                info = info.stencil_attachment(&s);
+            }
+            let clear = [vk::ClearAttachment {
+                aspect_mask: aspects,
+                color_attachment: 0,
+                clear_value: vk::ClearValue {
+                    depth_stencil: vk::ClearDepthStencilValue {
+                        depth,
+                        stencil: u32::from(stencil),
+                    },
+                },
+            }];
+            // SAFETY: as for a render target's clear.
+            unsafe {
+                device.cmd_begin_rendering(command, &info);
+                device.cmd_clear_attachments(command, &clear, &rects);
+                device.cmd_end_rendering(command);
+            }
+            layout::record_moves(device, command, &target.image, &after_all);
+            t.tracker.wrote(&target.image, &written, &after_all);
+        });
+    }
+
+    /// `ResolveSubresource` and `ResolveSubresourceRegion`: a colour
+    /// average by `vkCmdResolveImage` where both images have one format,
+    /// else through a render pass's resolve (in place only).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn resolve(
+        &self,
+        dst: Ref<ID3D12Resource>,
+        dsub: u32,
+        at: (u32, u32),
+        src: Ref<ID3D12Resource>,
+        ssub: u32,
+        rect: Option<&RECT>,
+        format: DXGI_FORMAT,
+        mode: D3D12_RESOLVE_MODE,
+    ) {
+        let (Some(d), Some(s)) = (
+            ours(&dst).and_then(|r| r.image.clone()),
+            ours(&src).and_then(|r| r.image.clone()),
+        ) else {
+            return self
+                .fail_texture("a resolve of resources that are not textures of this device");
+        };
+        if dsub >= d.subresources() || ssub >= s.subresources() {
+            return self.fail_texture("a resolve past the textures' subresources");
+        }
+        let (dm, dl, dp) = d.split(dsub);
+        let (sm, sl, sp) = s.split(ssub);
+        let se = s.mip_extent(sm);
+        let r = rect.copied().unwrap_or(RECT {
+            left: 0,
+            top: 0,
+            right: se.width as i32,
+            bottom: se.height as i32,
+        });
+        let de = d.mip_extent(dm);
+        let width = (r.right - r.left).max(0) as u32;
+        let height = (r.bottom - r.top).max(0) as u32;
+        let width = width.min(de.width.saturating_sub(at.0));
+        let height = height.min(de.height.saturating_sub(at.1));
+        if width == 0 || height == 0 {
+            return;
+        }
+        let depth = s.is_depth();
+        let fmt = if format == DXGI_FORMAT_UNKNOWN {
+            s.dxgi
+        } else {
+            format
+        };
+        let integer = matches!(format::info(fmt).sample, Sample::Uint | Sample::Sint);
+        let average = mode == D3D12_RESOLVE_MODE_AVERAGE;
+        if !depth && !integer && average && d.format == s.format {
+            let region = vk::ImageResolve {
+                src_subresource: vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: sm,
+                    base_array_layer: sl,
+                    layer_count: 1,
+                },
+                src_offset: vk::Offset3D {
+                    x: r.left,
+                    y: r.top,
+                    z: 0,
+                },
+                dst_subresource: vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: dm,
+                    base_array_layer: dl,
+                    layer_count: 1,
+                },
+                dst_offset: vk::Offset3D {
+                    x: at.0 as i32,
+                    y: at.1 as i32,
+                    z: 0,
+                },
+                extent: vk::Extent3D {
+                    width,
+                    height,
+                    depth: 1,
+                },
+            };
+            let (su, du) = (s.unit(ssub), d.unit(dsub));
+            self.with_textures(|device, command, _, t| {
+                let (sl, sb, sa) = t.tracker.ensure(&s, &[su], Use::ResolveSource);
+                let (dl, db, da) = t.tracker.ensure(&d, &[du], Use::ResolveDest);
+                layout::record_moves(device, command, &s, &sb);
+                layout::record_moves(device, command, &d, &db);
+                // SAFETY: recording; both images live, of one format, the
+                // region inside both, each in the layout named.
+                unsafe { device.cmd_resolve_image(command, s.raw, sl, d.raw, dl, &[region]) };
+                layout::record_moves(device, command, &s, &sa);
+                layout::record_moves(device, command, &d, &da);
+                t.tracker.wrote(&d, &[du], &da);
+            });
+            return;
+        }
+        // Through a render pass: in place, of the modes the device has.
+        if at != (r.left as u32, r.top as u32) || r.left < 0 || r.top < 0 {
+            return self.fail_texture("a resolve to another place of a depth or integer texture");
+        }
+        let limits = &self.device.textures.limits;
+        let vk_mode = match mode {
+            D3D12_RESOLVE_MODE_MIN => vk::ResolveModeFlags::MIN,
+            D3D12_RESOLVE_MODE_MAX => vk::ResolveModeFlags::MAX,
+            D3D12_RESOLVE_MODE_AVERAGE if depth || integer => vk::ResolveModeFlags::SAMPLE_ZERO,
+            D3D12_RESOLVE_MODE_AVERAGE => vk::ResolveModeFlags::AVERAGE,
+            _ => return self.fail_texture("a resolve mode other than average, min and max"),
+        };
+        let aspect = if depth {
+            s.plane_aspect(sp)
+        } else {
+            vk::ImageAspectFlags::COLOR
+        };
+        if depth {
+            let modes = if aspect == vk::ImageAspectFlags::STENCIL {
+                limits.stencil_resolve_modes
+            } else {
+                limits.depth_resolve_modes
+            };
+            if !modes.contains(vk_mode) {
+                return self.fail_texture("a depth resolve mode the device has not");
+            }
+        } else if integer && vk_mode != vk::ResolveModeFlags::SAMPLE_ZERO {
+            return self.fail_texture("a min or max resolve of an integer colour texture");
+        }
+        let _ = dp;
+        let shared = &self.device.textures;
+        let view = |i: &Arc<Image>, mip: u32, layer: u32| -> Result<vk::ImageView, String> {
+            let v = if depth {
+                format::View {
+                    format: i.format,
+                    aspects: i.aspects(),
+                    swizzle: [vk::ComponentSwizzle::IDENTITY; 4],
+                    sample: Sample::Float,
+                }
+            } else {
+                let mut v = format::view(&i.logical, fmt).map_err(|e| format!("{e:#}"))?;
+                if i.stand_in {
+                    v.format = i.format;
+                }
+                v
+            };
+            let usage = if depth {
+                vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+            } else {
+                vk::ImageUsageFlags::COLOR_ATTACHMENT
+            };
+            if !i.usage.contains(usage) {
+                return Err("a render-pass resolve needs both textures as targets".into());
+            }
+            view::image_view(
+                shared,
+                i,
+                ImageViewKey::new(
+                    vk::ImageViewType::TYPE_2D,
+                    v.format,
+                    v.aspects,
+                    (mip, 1),
+                    (layer, 1),
+                    [vk::ComponentSwizzle::IDENTITY; 4],
+                    usage,
+                ),
+            )
+        };
+        let (sv, dv) = match (view(&s, sm, sl), view(&d, dm, dl)) {
+            (Ok(a), Ok(b)) => (a, b),
+            (Err(e), _) | (_, Err(e)) => {
+                tracing::error!(why = e, "d3d12 on vulkan: a resolve dropped");
+                return self.fail(windows::Win32::Foundation::E_INVALIDARG);
+            }
+        };
+        let plane = u32::from(aspect == vk::ImageAspectFlags::STENCIL);
+        let su = s.unit_of(sm, sl, plane);
+        let du = d.unit_of(dm, dl, plane);
+        let use_ = if depth {
+            Use::DepthStencil { write: true }
+        } else {
+            Use::ColorAttachment
+        };
+        self.with_textures(|device, command, _, t| {
+            let (sl, sb, sa) = t.tracker.ensure(&s, &[su], use_);
+            let (dl, db, da) = t.tracker.ensure(&d, &[du], use_);
+            layout::record_moves(device, command, &s, &sb);
+            layout::record_moves(device, command, &d, &db);
+            let a = vk::RenderingAttachmentInfo::default()
+                .image_view(sv)
+                .image_layout(sl)
+                .load_op(vk::AttachmentLoadOp::LOAD)
+                .store_op(vk::AttachmentStoreOp::STORE)
+                .resolve_mode(vk_mode)
+                .resolve_image_view(dv)
+                .resolve_image_layout(dl);
+            let color = [a];
+            let area = vk::Rect2D {
+                offset: vk::Offset2D {
+                    x: r.left,
+                    y: r.top,
+                },
+                extent: vk::Extent2D { width, height },
+            };
+            let mut info = vk::RenderingInfo::default()
+                .render_area(area)
+                .layer_count(1);
+            if !depth {
+                info = info.color_attachments(&color);
+            } else if aspect == vk::ImageAspectFlags::STENCIL {
+                info = info.stencil_attachment(&color[0]);
+            } else {
+                info = info.depth_attachment(&color[0]);
+            }
+            // SAFETY: recording outside a rendering scope; the views are
+            // of live images in the layouts named; the area inside both.
+            unsafe {
+                device.cmd_begin_rendering(command, &info);
+                device.cmd_end_rendering(command);
+            }
+            layout::record_moves(device, command, &s, &sa);
+            layout::record_moves(device, command, &d, &da);
+            t.tracker.wrote(&d, &[du], &da);
+        });
+    }
+}
+
+/// The whole of a target's area.
+fn whole(t: &Target) -> vk::Rect2D {
+    vk::Rect2D {
+        offset: vk::Offset2D::default(),
+        extent: t.extent,
+    }
+}
+
+/// A clear's rects inside the target, every layer: the whole target for
+/// none.
+fn clear_rects(t: &Target, n: u32, rects: *const RECT) -> Vec<vk::ClearRect> {
+    let rect = |r: vk::Rect2D| vk::ClearRect {
+        rect: r,
+        base_array_layer: 0,
+        layer_count: t.layers,
+    };
+    if n == 0 || rects.is_null() {
+        return vec![rect(whole(t))];
+    }
+    // SAFETY: the caller passes `n` rects.
+    let given = unsafe { std::slice::from_raw_parts(rects, n as usize) };
+    given
+        .iter()
+        .filter_map(|r| {
+            let left = r.left.max(0);
+            let top = r.top.max(0);
+            let right = r.right.min(t.extent.width as i32);
+            let bottom = r.bottom.min(t.extent.height as i32);
+            (right > left && bottom > top).then(|| {
+                rect(vk::Rect2D {
+                    offset: vk::Offset2D { x: left, y: top },
+                    extent: vk::Extent2D {
+                        width: (right - left) as u32,
+                        height: (bottom - top) as u32,
+                    },
+                })
+            })
+        })
+        .collect()
+}

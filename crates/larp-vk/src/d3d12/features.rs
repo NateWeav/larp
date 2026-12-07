@@ -10,6 +10,7 @@
 //! not made with, the answer is no: ray tracing (`OPTIONS5`) needs
 //! ray-tracing pipelines, which are not asked for.
 
+use ash::vk;
 use windows::Win32::Foundation::E_INVALIDARG;
 use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -155,7 +156,7 @@ pub fn answer(
             })
         }
         D3D12_FEATURE_FORMAT_INFO => fill(data, size, |o: &mut D3D12_FEATURE_DATA_FORMAT_INFO| {
-            o.PlaneCount = crate::d3d12::format::plane_count(o.Format).ok_or(E_INVALIDARG)?;
+            o.PlaneCount = plane_count(o.Format).ok_or(E_INVALIDARG)?;
             Ok(())
         }),
         D3D12_FEATURE_D3D12_OPTIONS1 => {
@@ -252,6 +253,83 @@ pub fn answer(
             Err(E_INVALIDARG)
         }
     }
+}
+
+/// `D3D12_FEATURE_FORMAT_INFO`'s planes: two for the depth formats with
+/// stencil ([`crate::convert::format::plane_count`]) and the two-plane
+/// video formats (NV12, P010, P016, 420_OPAQUE, NV11, P208), one for the
+/// rest D3D12 knows; `None` for `UNKNOWN` and past the last format.
+pub fn plane_count(f: DXGI_FORMAT) -> Option<u8> {
+    match f.0 {
+        0 => None,
+        103..=106 | 110 | 130 => Some(2),
+        1..=191 => Some(crate::convert::format::plane_count(f) as u8),
+        _ => None,
+    }
+}
+
+/// What D3D12 says a format supports (`D3D12_FORMAT_SUPPORT1` and `2`),
+/// read from the Vulkan format's features: for a texture of optimal
+/// tiling, and for a buffer.
+pub fn support(
+    optimal: vk::FormatFeatureFlags2,
+    buffer: vk::FormatFeatureFlags2,
+    format: DXGI_FORMAT,
+) -> (D3D12_FORMAT_SUPPORT1, D3D12_FORMAT_SUPPORT2) {
+    use vk::FormatFeatureFlags2 as F;
+    let mut one = 0;
+    let mut two = 0;
+    if optimal.contains(F::SAMPLED_IMAGE) {
+        one |= D3D12_FORMAT_SUPPORT1_TEXTURE1D.0
+            | D3D12_FORMAT_SUPPORT1_TEXTURE2D.0
+            | D3D12_FORMAT_SUPPORT1_TEXTURE3D.0
+            | D3D12_FORMAT_SUPPORT1_TEXTURECUBE.0
+            | D3D12_FORMAT_SUPPORT1_SHADER_LOAD.0
+            | D3D12_FORMAT_SUPPORT1_MIP.0
+            | D3D12_FORMAT_SUPPORT1_CAST_WITHIN_BIT_LAYOUT.0;
+        if optimal.contains(F::SAMPLED_IMAGE_FILTER_LINEAR) {
+            one |= D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE.0 | D3D12_FORMAT_SUPPORT1_SHADER_GATHER.0;
+        }
+        if optimal.contains(F::SAMPLED_IMAGE_DEPTH_COMPARISON) {
+            one |= D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE_COMPARISON.0
+                | D3D12_FORMAT_SUPPORT1_SHADER_GATHER_COMPARISON.0;
+        }
+    }
+    if optimal.contains(F::COLOR_ATTACHMENT) {
+        one |= D3D12_FORMAT_SUPPORT1_RENDER_TARGET.0;
+        if optimal.contains(F::COLOR_ATTACHMENT_BLEND) {
+            one |= D3D12_FORMAT_SUPPORT1_BLENDABLE.0;
+        }
+    }
+    if optimal.contains(F::DEPTH_STENCIL_ATTACHMENT) {
+        one |= D3D12_FORMAT_SUPPORT1_DEPTH_STENCIL.0;
+    }
+    if optimal.contains(F::STORAGE_IMAGE) || buffer.contains(F::STORAGE_TEXEL_BUFFER) {
+        one |= D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0;
+        two |= D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE.0;
+        if optimal.contains(F::STORAGE_READ_WITHOUT_FORMAT) {
+            two |= D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD.0;
+        }
+    }
+    if optimal.contains(F::STORAGE_IMAGE_ATOMIC) || buffer.contains(F::STORAGE_TEXEL_BUFFER_ATOMIC)
+    {
+        two |= D3D12_FORMAT_SUPPORT2_UAV_ATOMIC_ADD.0
+            | D3D12_FORMAT_SUPPORT2_UAV_ATOMIC_BITWISE_OPS.0
+            | D3D12_FORMAT_SUPPORT2_UAV_ATOMIC_COMPARE_STORE_OR_COMPARE_EXCHANGE.0
+            | D3D12_FORMAT_SUPPORT2_UAV_ATOMIC_EXCHANGE.0
+            | D3D12_FORMAT_SUPPORT2_UAV_ATOMIC_SIGNED_MIN_OR_MAX.0
+            | D3D12_FORMAT_SUPPORT2_UAV_ATOMIC_UNSIGNED_MIN_OR_MAX.0;
+    }
+    if buffer.contains(F::UNIFORM_TEXEL_BUFFER) {
+        one |= D3D12_FORMAT_SUPPORT1_BUFFER.0 | D3D12_FORMAT_SUPPORT1_SHADER_LOAD.0;
+    }
+    if buffer.contains(F::VERTEX_BUFFER) {
+        one |= D3D12_FORMAT_SUPPORT1_IA_VERTEX_BUFFER.0;
+    }
+    if matches!(format.0, 57 | 42) {
+        one |= D3D12_FORMAT_SUPPORT1_IA_INDEX_BUFFER.0;
+    }
+    (D3D12_FORMAT_SUPPORT1(one), D3D12_FORMAT_SUPPORT2(two))
 }
 
 /// Runs `f` on `data` as a `T`, `E_INVALIDARG` where `data` is null or
@@ -373,6 +451,33 @@ mod tests {
             &|_| None,
         );
         assert_eq!(r, Err(E_INVALIDARG));
+    }
+
+    #[test]
+    fn depth_stencil_formats_have_two_planes_and_colour_one() {
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        assert_eq!(plane_count(DXGI_FORMAT_D24_UNORM_S8_UINT), Some(2));
+        assert_eq!(plane_count(DXGI_FORMAT_R32G8X24_TYPELESS), Some(2));
+        assert_eq!(plane_count(DXGI_FORMAT_NV12), Some(2));
+        assert_eq!(plane_count(DXGI_FORMAT_D32_FLOAT), Some(1));
+        assert_eq!(plane_count(DXGI_FORMAT_R8G8B8A8_UNORM), Some(1));
+        assert_eq!(plane_count(DXGI_FORMAT_UNKNOWN), None);
+    }
+
+    #[test]
+    fn a_format_that_renders_and_is_stored_says_so() {
+        use vk::FormatFeatureFlags2 as F;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
+        let (one, two) = support(
+            F::SAMPLED_IMAGE | F::COLOR_ATTACHMENT | F::STORAGE_IMAGE,
+            F::UNIFORM_TEXEL_BUFFER,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+        );
+        let both = D3D12_FORMAT_SUPPORT1_RENDER_TARGET.0
+            | D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0;
+        assert_eq!(one.0 & both, both);
+        assert_ne!(two.0 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE.0, 0);
+        assert_eq!(two.0 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD.0, 0);
     }
 
     #[test]
