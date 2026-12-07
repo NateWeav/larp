@@ -2558,3 +2558,167 @@ fn a_foreign_pass_between_two_draws_ends_the_scope_and_every_state_is_set_again(
         assert_eq!(px(&image, 16, 8, 8), [0, 255, 0, 255]);
     });
 }
+
+/// Reads `Buffer<float3>` `t0` from a table in the view heap at the
+/// thread's index and stores the three floats at `u0`, a root view.
+fn float3_cs() -> Code {
+    Code {
+        hlsl: hlsl(
+            "Buffer<float3> src : register(t0); RWByteAddressBuffer dst : register(u0);
+             [numthreads(4, 1, 1)] void main(uint3 id : SV_DispatchThreadID) {
+                 dst.Store3(id.x * 12, asuint(src[id.x]));
+             }",
+            "cs_5_1",
+        ),
+        spirv: spirv(
+            "OpCapability Shader
+OpCapability SampledBuffer
+OpCapability RuntimeDescriptorArray
+OpCapability PhysicalStorageBufferAddresses
+OpMemoryModel PhysicalStorageBuffer64 GLSL450
+OpEntryPoint GLCompute %main \"main\" %gid %pc %bufs
+OpExecutionMode %main LocalSize 4 1 1
+OpModuleProcessed \"larp.block 16 0\"
+OpDecorate %gid BuiltIn GlobalInvocationId
+OpDecorate %bufs DescriptorSet 2
+OpDecorate %bufs Binding 0
+OpDecorate %arr ArrayStride 4
+OpDecorate %Out Block
+OpMemberDecorate %Out 0 Offset 0
+OpDecorate %Push Block
+OpMemberDecorate %Push 0 Offset 0
+OpMemberDecorate %Push 1 Offset 8
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%uint = OpTypeInt 32 0
+%float = OpTypeFloat 32
+%v3uint = OpTypeVector %uint 3
+%v4f = OpTypeVector %float 4
+%img = OpTypeImage %float 5 0 0 0 1 0
+%imgArr = OpTypeRuntimeArray %img
+%pImgs = OpTypePointer UniformConstant %imgArr
+%pImg = OpTypePointer UniformConstant %img
+%arr = OpTypeRuntimeArray %uint
+%Out = OpTypeStruct %arr
+%pOut = OpTypePointer PhysicalStorageBuffer %Out
+%pElem = OpTypePointer PhysicalStorageBuffer %uint
+%Push = OpTypeStruct %uint %pOut
+%pPush = OpTypePointer PushConstant %Push
+%pPushU = OpTypePointer PushConstant %uint
+%pPushO = OpTypePointer PushConstant %pOut
+%pIn = OpTypePointer Input %v3uint
+%gid = OpVariable %pIn Input
+%pc = OpVariable %pPush PushConstant
+%bufs = OpVariable %pImgs UniformConstant
+%c0 = OpConstant %uint 0
+%c1 = OpConstant %uint 1
+%c2 = OpConstant %uint 2
+%c3 = OpConstant %uint 3
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%id3 = OpLoad %v3uint %gid
+%i = OpCompositeExtract %uint %id3 0
+%pt = OpAccessChain %pPushU %pc %c0
+%t = OpLoad %uint %pt
+%pim = OpAccessChain %pImg %bufs %t
+%im = OpLoad %img %pim
+%v = OpImageFetch %v4f %im %i
+%po = OpAccessChain %pPushO %pc %c1
+%out = OpLoad %pOut %po
+%base = OpIMul %uint %i %c3
+%x = OpCompositeExtract %float %v 0
+%y = OpCompositeExtract %float %v 1
+%z = OpCompositeExtract %float %v 2
+%xu = OpBitcast %uint %x
+%yu = OpBitcast %uint %y
+%zu = OpBitcast %uint %z
+%px = OpAccessChain %pElem %out %c0 %base
+OpStore %px %xu Aligned 4
+%b1 = OpIAdd %uint %base %c1
+%py = OpAccessChain %pElem %out %c0 %b1
+OpStore %py %yu Aligned 4
+%b2 = OpIAdd %uint %base %c2
+%pz = OpAccessChain %pElem %out %c0 %b2
+OpStore %pz %zu Aligned 4
+OpReturn
+OpFunctionEnd
+",
+        ),
+    }
+}
+
+/// A typed buffer view of three floats a texel may start on any element:
+/// its start is a multiple of 12 bytes, which Vulkan's single-texel
+/// alignment takes as a multiple of one component (4 bytes). Moving such a
+/// view down to a multiple of 12 bytes of the device address would read
+/// other elements.
+#[test]
+fn a_view_of_three_floats_a_texel_reads_from_its_first_element() {
+    let cs = float3_cs();
+    let floats: Vec<u32> = (0..48u32).map(|i| (i as f32 + 0.5).to_bits()).collect();
+    let results = run(|host, device| {
+        let ranges = [range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0)];
+        let rs = root_signature(
+            device,
+            &[
+                table(&ranges),
+                root_view(D3D12_ROOT_PARAMETER_TYPE_UAV, 0, 0),
+            ],
+            &[],
+            D3D12_ROOT_SIGNATURE_FLAG_NONE,
+        );
+        let pso = compute_pso(device, &rs, cs.on(host), &[]).expect("a compute pipeline");
+        let src = upload(device, &floats);
+        let heap = view_heap(device, host, 4).expect("a view heap");
+        let mut out = Vec::new();
+        for first in [1u64, 2, 5] {
+            let dst = output(device, 12);
+            // SAFETY: a live heap.
+            let start = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
+            // SAFETY: a live device.
+            let step = unsafe {
+                device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+            } as usize;
+            let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R32G32B32_FLOAT,
+                ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_SRV {
+                        FirstElement: first,
+                        NumElements: 4,
+                        StructureByteStride: 0,
+                        Flags: D3D12_BUFFER_SRV_FLAG_NONE,
+                    },
+                },
+            };
+            let (_allocator, list) = list(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+            // SAFETY: live objects; the handle lies in the heap.
+            unsafe {
+                device.CreateShaderResourceView(
+                    &src,
+                    Some(&desc),
+                    D3D12_CPU_DESCRIPTOR_HANDLE {
+                        ptr: start.ptr + step,
+                    },
+                );
+                list.SetDescriptorHeaps(&heaps_of(&heap));
+                list.SetComputeRootSignature(&rs);
+                list.SetPipelineState(&pso);
+                list.SetComputeRootDescriptorTable(0, gpu_handle(device, &heap, 1));
+                list.SetComputeRootUnorderedAccessView(1, address(&dst));
+                list.Dispatch(1, 1, 1);
+            }
+            let got = finish(device, &list, &[(&dst, 12)]).remove(0);
+            out.push((first, got));
+        }
+        out
+    });
+    let Some(out) = same("views of three floats", &results) else {
+        return;
+    };
+    for (first, got) in out {
+        let at = first as usize * 3;
+        assert_eq!(got, floats[at..at + 12], "the view from element {first}");
+    }
+}

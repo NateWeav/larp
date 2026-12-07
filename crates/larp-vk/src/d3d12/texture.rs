@@ -73,11 +73,14 @@ pub struct Shared {
 pub struct Limits {
     pub min_storage_buffer_alignment: u64,
     pub min_uniform_buffer_alignment: u64,
-    /// The alignment of a texel buffer's start: a texel where the driver
-    /// takes single texels (`*TexelBufferOffsetSingleTexelAlignment`),
-    /// else this.
+    /// The alignment of a texel buffer's start where the driver does not
+    /// take single texels (`*TexelBufferOffsetSingleTexelAlignment`).
     pub texel_buffer_alignment: u64,
     pub single_texel_alignment: bool,
+    /// Where it does: the byte alignments of uniform and storage texel
+    /// buffers, of which the lesser of this and a texel applies
+    /// ([`crate::d3d12::view::texel_alignment`]).
+    pub texel_alignment_bytes: [u64; 2],
     pub max_texel_buffer_elements: u64,
     pub max_storage_buffer_range: u64,
     pub max_uniform_buffer_range: u64,
@@ -113,15 +116,16 @@ impl Shared {
         let limits = Limits {
             min_storage_buffer_alignment: caps.min_storage_buffer_offset_alignment.max(1),
             min_uniform_buffer_alignment: l.min_uniform_buffer_offset_alignment.max(1),
-            texel_buffer_alignment: if single {
-                1
-            } else {
-                l.min_texel_buffer_offset_alignment
-                    .max(v13.uniform_texel_buffer_offset_alignment_bytes)
-                    .max(v13.storage_texel_buffer_offset_alignment_bytes)
-                    .max(1)
-            },
+            texel_buffer_alignment: l
+                .min_texel_buffer_offset_alignment
+                .max(v13.uniform_texel_buffer_offset_alignment_bytes)
+                .max(v13.storage_texel_buffer_offset_alignment_bytes)
+                .max(1),
             single_texel_alignment: single,
+            texel_alignment_bytes: [
+                v13.uniform_texel_buffer_offset_alignment_bytes.max(1),
+                v13.storage_texel_buffer_offset_alignment_bytes.max(1),
+            ],
             max_texel_buffer_elements: u64::from(l.max_texel_buffer_elements),
             max_storage_buffer_range: u64::from(l.max_storage_buffer_range),
             max_uniform_buffer_range: u64::from(l.max_uniform_buffer_range),

@@ -635,8 +635,7 @@ fn buffer_view(
     let l = &shared.limits;
     let alignment = match kind {
         HeapKind::StorageBuffer => l.min_storage_buffer_alignment,
-        _ if l.single_texel_alignment => element,
-        _ => l.texel_buffer_alignment,
+        _ => texel_alignment(l, kind == HeapKind::StorageTexelBuffer, element),
     };
     let mut address = resource.address + offset;
     let mut start = offset;
@@ -675,6 +674,23 @@ fn buffer_view(
         offset: start,
         texel_view,
     })
+}
+
+/// Where a texel buffer view of `texel` bytes a texel may start
+/// (`unordered`: a storage texel buffer). Where the driver takes single
+/// texels, the lesser of its byte alignment and a texel, or for a texel of
+/// three components (`R32G32B32`, 12 bytes) one component: Vulkan 1.3's
+/// rule for `VkPhysicalDeviceTexelBufferAlignmentProperties`. Taking the
+/// whole 12-byte texel moved views of three floats that start on 4 bytes
+/// down to the texel before, and shaders read the wrong elements.
+pub fn texel_alignment(l: &crate::d3d12::texture::Limits, unordered: bool, texel: u64) -> u64 {
+    if !l.single_texel_alignment {
+        return l.texel_buffer_alignment;
+    }
+    let texel = if texel % 3 == 0 { texel / 3 } else { texel };
+    texel
+        .min(l.texel_alignment_bytes[usize::from(unordered)])
+        .max(1)
 }
 
 /// `CreateConstantBufferView`: a uniform buffer at `BufferLocation`, null
