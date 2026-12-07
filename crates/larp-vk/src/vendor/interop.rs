@@ -445,6 +445,24 @@ pub fn move_to(
     })
 }
 
+/// Moves every subresource of `resource` back into the layout the tracking
+/// keeps D3D12 state `now` in ([`layout_of`]): where the title takes it to
+/// be after a [`move_to`] or [`ready_for_ffx`] made for a vendor's
+/// commands. `now` as for [`move_to`].
+pub fn back_to_state(
+    list: &ID3D12GraphicsCommandList,
+    resource: &ID3D12Resource,
+    now: D3D12_RESOURCE_STATES,
+) -> Result<()> {
+    tracked(list, resource, |device, command, tracker, image| {
+        let units: Vec<u32> = (0..image.units()).collect();
+        let of_state = |unit: u32| image.of_state(image.unit_split(unit).2, now);
+        let moves = tracker.barrier(image, units, of_state, of_state, false);
+        record_moves(device, command, image, &moves);
+        Ok(())
+    })
+}
+
 /// Moves `resource` into the layout FidelityFX takes `ffx_state` to be
 /// ([`ffx_layout`]), recorded in the list and known to it, so that state
 /// may be told to FidelityFX truthfully; `now` as for [`move_to`]. The

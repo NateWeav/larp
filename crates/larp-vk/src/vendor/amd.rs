@@ -16,6 +16,7 @@
 //! | `VK_KHR_dedicated_allocation` | core 1.1: nothing to enable |
 //! | `VK_KHR_acceleration_structure` | the host ([`crate::Caps::acceleration_structure`]) |
 //! | `VK_AMD_buffer_marker` | the host ([`crate::Caps::buffer_marker`]) |
+//! | `vulkanMemoryModel`, `variablePointers`, `storageBuffer16BitAccess` (declared by its shaders) | the host (cores 1.2 and 1.1, [`crate::Caps::vulkan_memory_model`]) |
 //! | `VK_AMD_device_coherent_memory` (`deviceCoherentMemory`) | [`fidelityfx`] |
 //! | `VK_KHR_cooperative_matrix` (`cooperativeMatrix`) | [`fidelityfx`] |
 //! | `VK_EXT_shader_float8` (`shaderFloat8`, `shaderFloat8CooperativeMatrix`) | [`fidelityfx`] |
@@ -231,6 +232,31 @@ pub fn ffx_device_context(device: &Device) -> FfxDeviceContext {
         physical_device: device.adapter.physical,
         get_device_proc_addr: device.instance().raw().fp_v1_0().get_device_proc_addr,
     }
+}
+
+/// Whether the device has what FidelityFX frame generation requires of the
+/// card: storage images of `R16G16B16A16_UNORM` it can load from
+/// ("FSR requires a GPU with typed UAV load and `R16G16B16A16_UNORM`
+/// support. On Vulkan the equivalent requirement is storage-image load
+/// support for `VK_FORMAT_R16G16B16A16_UNORM`",
+/// `frame-interpolation-swap-chain.md`, "Limitations", SDK 2.4.0): the
+/// format's storage-image feature with optimal tiling, and a load of it
+/// without a format in the shader (`VK_FORMAT_FEATURE_2_STORAGE_READ_WITHOUT_FORMAT_BIT`,
+/// Vulkan 1.3).
+pub fn frame_generation_format(device: &Device) -> bool {
+    let mut three = vk::FormatProperties3::default();
+    let mut props = vk::FormatProperties2::default().push_next(&mut three);
+    // SAFETY: a live instance and its physical device; the chain is ours.
+    unsafe {
+        device.instance().raw().get_physical_device_format_properties2(
+            device.adapter.physical,
+            vk::Format::R16G16B16A16_UNORM,
+            &mut props,
+        )
+    };
+    let f = three.optimal_tiling_features;
+    f.contains(vk::FormatFeatureFlags2::STORAGE_IMAGE)
+        && f.contains(vk::FormatFeatureFlags2::STORAGE_READ_WITHOUT_FORMAT)
 }
 
 /// Anti-Lag 2 on a device made with its feature: [`AntiLag::input`] when

@@ -129,7 +129,7 @@ impl Store {
 fn store() -> Option<&'static Store> {
     static STORE: OnceLock<Store> = OnceLock::new();
     let dir = DIR.get()?;
-    if !blobs_on() {
+    if !blobs_on() || vulkan_keeps_its_own() {
         return None;
     }
     let native = if crate::host::on_wine() { None } else { Some(WINDOWS_IDENTITY.get()?) };
@@ -150,6 +150,26 @@ fn store() -> Option<&'static Store> {
         }
         store
     }))
+}
+
+/// Whether the host is Vulkan, whose pipeline engine keeps what it compiles
+/// itself (`larp_vk::pipeline::store`, in a scope folder of its own under
+/// [`DIR`]): a pipeline's cached blob there is a small record of the
+/// description it was made from, which makes nothing faster, so no blob is
+/// kept, read or handed back, and every pipeline is created as if it had
+/// none (its libraries come from the engine's store). The D3D12 scopes are
+/// untouched: a Vulkan run never reads or writes their folders. Said once.
+fn vulkan_keeps_its_own() -> bool {
+    static SAID: OnceLock<bool> = OnceLock::new();
+    *SAID.get_or_init(|| {
+        let vulkan = crate::host::on_vulkan();
+        if vulkan {
+            tracing::info!(
+                "pipeline blobs: none on the Vulkan host, its engine keeps compiled pipeline libraries itself"
+            );
+        }
+        vulkan
+    })
 }
 
 /// Whether compiled pipelines are kept on disk and loaded from there

@@ -189,3 +189,70 @@ pub(crate) fn blocks() -> Option<[u64; 3]> {
     }
     Some([count, pooled, all])
 }
+
+/// D3D12 Memory Allocator calls the device it is given through COM
+/// (`d3d12ma/`): on the Vulkan host that device is `larp_vk`'s, and every
+/// method the allocator and the shim call must be one it implements.
+#[cfg(test)]
+mod vulkan_tests {
+    use super::*;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+
+    #[test]
+    fn the_allocator_places_textures_on_the_vulkan_host_device() {
+        let device = match larp_vk::d3d12::create_device(&larp_vk::d3d12::Options::default()) {
+            Ok(device) => device,
+            Err(e) => {
+                eprintln!("skipped: no Vulkan device ({e:#})");
+                return;
+            }
+        };
+        // SAFETY: plain queries and object creation on live objects; the
+        // out pointers are ours, and every reference given is released.
+        unsafe {
+            let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+                .unwrap()
+                .EnumAdapterByLuid(device.GetAdapterLuid())
+                .expect("DXGI names the Vulkan host's adapter by its LUID");
+            let mut heaps = std::ptr::null_mut();
+            larp_d3d12ma_create(device.as_raw(), adapter.as_raw(), BLOCK, &mut heaps).ok().unwrap();
+            for (width, flags) in [
+                (64, D3D12_RESOURCE_FLAG_NONE),
+                (1024, D3D12_RESOURCE_FLAG_NONE),
+                (512, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET),
+            ] {
+                let desc = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    Width: width,
+                    Height: width as u32,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Flags: flags,
+                    ..Default::default()
+                };
+                let mut texture = std::ptr::null_mut();
+                let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
+                let made = larp_d3d12ma_texture(
+                    heaps,
+                    device.as_raw(),
+                    &desc,
+                    D3D12_RESOURCE_STATE_COMMON.0,
+                    1,
+                    &mut texture,
+                    &mut bytes,
+                    &mut how,
+                    &mut saved,
+                );
+                made.ok().unwrap_or_else(|e| panic!("a {width}x{width} texture: {e}"));
+                assert!(!texture.is_null() && bytes > 0, "{width}: {bytes} bytes");
+                drop(ID3D12Resource::from_raw(texture));
+            }
+            let (mut all, mut taken) = (0u64, 0u64);
+            larp_d3d12ma_bytes(heaps, &mut all, &mut taken);
+            assert!(all >= BLOCK, "the pools made a heap: {all} bytes");
+        }
+    }
+}

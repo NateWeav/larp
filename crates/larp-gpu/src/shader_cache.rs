@@ -9,6 +9,13 @@
 //! `larp-pipeline`'s content-addressed cache, which writes them
 //! atomically; an entry that does not read back is translated again.
 //!
+//! On the Vulkan host (`crate::host::on_vulkan`) a translation is SPIR-V
+//! (`larp_shader::emit::Target::Spirv`): its entries are a converter of
+//! their own (`shader.spv`, `shader-quad-mask.spv`) with the SPIR-V options
+//! in the key ([`spirv_key`]), so a D3D12 run and a Vulkan run that share a
+//! cache folder never serve each other's entries. A D3D12 entry's key is
+//! what it was.
+//!
 //! The entry is our own encoding of [`HostShader`]: a field added to it
 //! must be added to `encode` and `decode` too (entries of older builds
 //! are ignored anyway).
@@ -18,7 +25,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use larp_pipeline::{Cache, Converter};
-use larp_shader::emit::{HostShader, StaticSampler, UserData};
+use larp_shader::emit::{HostShader, SpirvOptions, StaticSampler, Target, UserData};
 use larp_shader::resource::RootIndexedView;
 use larp_shader::{HwStage, RootType};
 
@@ -94,21 +101,55 @@ fn build() -> &'static [u8; 32] {
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
+    if let Some(options) = spirv() {
+        let key = spirv_key(&options);
+        let target = Target::Spirv(options);
+        let translate = move |c: &[u8]| larp_shader::emit::translate_for(c, &target).map_err(|e| e.to_string());
+        return translation(container, "shader.spv", &key, translate);
+    }
     let translate = |c: &[u8]| larp_shader::emit::translate(c).map_err(|e| e.to_string());
-    translation(container, "shader.dxil", translate)
+    translation(container, "shader.dxil", &[], translate)
 }
 
 /// The quad mask variant of a pixel program's translation
 /// (`larp_shader::emit::translate_quad_masked`), from the cache when there
 /// is one: an entry of its own, beside the program's translation.
 pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, String> {
+    if let Some(options) = spirv() {
+        let key = spirv_key(&options);
+        let target = Target::Spirv(options);
+        let translate =
+            move |c: &[u8]| larp_shader::emit::translate_quad_masked_for(c, &target).map_err(|e| e.to_string());
+        return translation(container, "shader-quad-mask.spv", &key, translate);
+    }
     let translate = |c: &[u8]| larp_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
-    translation(container, "shader-quad-mask.dxil", translate)
+    translation(container, "shader-quad-mask.dxil", &[], translate)
 }
 
+/// The SPIR-V options of this run's translations: `None` on D3D12, whose
+/// translations are DXIL.
+pub(crate) fn spirv() -> Option<SpirvOptions> {
+    crate::host::on_vulkan().then(crate::host::spirv_options)
+}
+
+/// What a SPIR-V entry's key holds beyond a DXIL entry's: a tag, the
+/// subgroup size and the per-primitive rows, each a word.
+fn spirv_key(options: &SpirvOptions) -> Vec<u8> {
+    let mut key = b"spirv".to_vec();
+    key.extend(options.max_subgroup.to_le_bytes());
+    key.extend((options.per_primitive_rows.len() as u32).to_le_bytes());
+    for row in &options.per_primitive_rows {
+        key.extend(row.to_le_bytes());
+    }
+    key
+}
+
+/// `extra`: what the entry's key holds besides the D3D12 one's ([`spirv_key`],
+/// empty for DXIL).
 fn translation(
     container: &[u8],
     id: &'static str,
+    extra: &[u8],
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
     match CACHE.get() {
@@ -119,6 +160,7 @@ fn translation(
             larp_shader::emit::host_uses_wave32(),
             larp_shader::emit::differs_by_diagnostics(container),
             &larp_shader::emit::rules_for(container),
+            extra,
             container,
             translate,
         ),
@@ -127,11 +169,14 @@ fn translation(
 }
 
 /// The cache entry's converter: the build, host wave mode, diagnostics mark,
-/// rules and container in ([`KEYED`] bytes before the container), the encoded
-/// translation out. `ran` tells a miss from a hit.
+/// rules, what else the key holds and the container in (`keyed` bytes
+/// before the container), the encoded translation out. `ran` tells a miss
+/// from a hit.
 struct Translate<F> {
-    /// The converter's name: the translation or its quad mask variant.
+    /// The converter's name: the translation or its quad mask variant, for
+    /// DXIL or SPIR-V.
     id: &'static str,
+    keyed: usize,
     translate: F,
     ran: AtomicBool,
 }
@@ -146,14 +191,14 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
     }
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
         self.ran.store(true, Ordering::Relaxed);
-        let shader = (self.translate)(&input[KEYED..]).map_err(anyhow::Error::msg)?;
+        let shader = (self.translate)(&input[self.keyed..]).map_err(anyhow::Error::msg)?;
         let _zone = larp_tracy::zone!("shader cache: encode");
         Ok(encode(&shader))
     }
 }
 
 /// The key's bytes before the container: the build, the host wave mode, the
-/// diagnostics mark and the rules.
+/// diagnostics mark and the rules (then what else the key holds, `extra`).
 const KEYED: usize = 32 + 1 + 1 + 32;
 
 /// `diagnostics`: whether this build's translation of the container is one a
@@ -169,13 +214,15 @@ fn cached(
     wave32: bool,
     diagnostics: bool,
     rules: &[u8; 32],
+    extra: &[u8],
     container: &[u8],
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
-    let input = [&build[..], &[u8::from(wave32)], &[u8::from(diagnostics)], &rules[..], container].concat();
-    debug_assert_eq!(input.len(), KEYED + container.len());
+    let input = [&build[..], &[u8::from(wave32)], &[u8::from(diagnostics)], &rules[..], extra, container].concat();
+    debug_assert_eq!(input.len(), KEYED + extra.len() + container.len());
     let converter = Translate {
         id,
+        keyed: KEYED + extra.len(),
         translate,
         ran: AtomicBool::new(false),
     };
@@ -444,6 +491,7 @@ fn page_boundary_shader_cache_replays_dispatch() {
             emit::host_uses_wave32(),
             emit::differs_by_diagnostics(container),
             &emit::rules_for(container),
+            &[],
             container,
             translate,
         )
@@ -462,4 +510,56 @@ fn page_boundary_shader_cache_replays_dispatch() {
     });
     assert_eq!(counts(), (before.0 + 1, before.1 + 1), "warm dispatch must load from disk");
     std::fs::remove_dir_all(dir).expect("remove test shader cache");
+}
+
+#[cfg(test)]
+mod target_tests {
+    use super::*;
+
+    fn shader(code: &[u8]) -> HostShader {
+        HostShader {
+            stage: HwStage::Cs,
+            dxil: code.to_vec(),
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn dxil_and_spirv_translations_of_a_container_are_entries_apart() {
+        let dir = std::env::temp_dir().join(format!(
+            "larp-shader-cache-targets-{}-{}",
+            std::process::id(),
+            std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()
+        ));
+        let cache = Cache::open(&dir).unwrap();
+        let container = b"a container";
+        let (build, rules) = ([1u8; 32], [2u8; 32]);
+        let get = |id, extra: &[u8], code: &'static [u8]| {
+            cached(&cache, id, &build, false, false, &rules, extra, container, move |c| {
+                assert_eq!(c, container, "the converter is given the container alone");
+                Ok(shader(code))
+            })
+            .unwrap()
+        };
+        let options = |max_subgroup| SpirvOptions { max_subgroup, per_primitive_rows: Vec::new() };
+        assert_eq!(get("shader.dxil", &[], b"dxil").dxil, b"dxil");
+        assert_eq!(get("shader.spv", &spirv_key(&options(64)), b"spv64").dxil, b"spv64");
+        assert_eq!(get("shader.spv", &spirv_key(&options(32)), b"spv32").dxil, b"spv32");
+        // Each again: served its own entry, whatever this translation would say.
+        assert_eq!(get("shader.dxil", &[], b"other").dxil, b"dxil");
+        assert_eq!(get("shader.spv", &spirv_key(&options(64)), b"other").dxil, b"spv64");
+        assert_eq!(get("shader.spv", &spirv_key(&options(32)), b"other").dxil, b"spv32");
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

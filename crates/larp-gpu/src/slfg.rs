@@ -77,6 +77,9 @@ macro_rules! once {
 pub fn backend_streamline() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
+        if crate::host::off_on_vulkan("Streamline").is_some() {
+            return false;
+        }
         let on = std::env::var("LARP_FG_BACKEND")
             .ok()
             .map(|v| v.trim().to_ascii_lowercase())
