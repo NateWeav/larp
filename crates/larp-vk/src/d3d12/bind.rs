@@ -331,10 +331,22 @@ impl Draw {
     /// scissor rectangle gets an empty one (D3D12's scissor test is
     /// always on).
     pub fn viewports_and_scissors(&self) -> (Vec<vk::Viewport>, Vec<vk::Rect2D>) {
+        let mut viewports = Vec::new();
+        let mut scissors = Vec::new();
+        self.viewports_and_scissors_into(&mut viewports, &mut scissors);
+        (viewports, scissors)
+    }
+
+    /// [`Draw::viewports_and_scissors`] into vectors kept by the caller.
+    pub fn viewports_and_scissors_into(
+        &self,
+        viewports: &mut Vec<vk::Viewport>,
+        scissors: &mut Vec<vk::Rect2D>,
+    ) {
         let n = self.viewports.len().max(1);
         let empty = vk::Rect2D::default();
-        let mut viewports = Vec::with_capacity(n);
-        let mut scissors = Vec::with_capacity(n);
+        viewports.clear();
+        scissors.clear();
         for i in 0..n {
             let v = self
                 .viewports
@@ -360,7 +372,6 @@ impl Draw {
                 }
             }
         }
-        (viewports, scissors)
     }
 }
 
@@ -434,14 +445,37 @@ impl Binder {
     /// list set: the pipeline (for compute; a draw binds a graphics one
     /// with [`crate::pipeline::Engine::bind`]), the heaps, the immediate
     /// samplers, the root arguments. Only what changed is recorded.
-    /// Returns the pipeline state.
     pub fn flush(
         &mut self,
         core: &Core,
         cmd: vk::CommandBuffer,
         pool: &Pool,
         graphics: bool,
-    ) -> Result<ComObject<PipelineState>> {
+    ) -> Result<()> {
+        // Nothing changed since the last flush at this bind point (a draw
+        // after a draw): nothing to check again, nothing to record.
+        if let Some(pso) = &self.pipeline
+            && graphics == (pso.kind != Kind::Compute)
+            && self.heaps.bound == self.heaps.generation
+        {
+            let point = match pso.kind {
+                Kind::Compute => &self.compute,
+                Kind::Vertex | Kind::Mesh => &self.graphics,
+            };
+            let pipeline = pso.pipeline();
+            if point
+                .root
+                .as_ref()
+                .is_some_and(|r| Arc::ptr_eq(r, &pso.root))
+                && point.bound_layout == pipeline.layout().raw
+                && point.heaps_for == self.heaps.generation
+                && !point.dirty
+                && point.pushed_for == Some(pso.kind)
+                && (graphics || point.bound_pipeline == pipeline.handle())
+            {
+                return Ok(());
+            }
+        }
         let pso = self.pipeline.clone().context("no pipeline state set")?;
         let kind = pso.kind;
         ensure!(
@@ -491,7 +525,7 @@ impl Binder {
             self.point(kind).values = values;
             pushed?;
         }
-        Ok(pso)
+        Ok(())
     }
 
     /// Binds the heaps' descriptor buffers (buffer mode).

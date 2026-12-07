@@ -726,6 +726,15 @@ pub mod addresses {
 
     static ALL: Mutex<Option<HashMap<u64, Ranges>>> = Mutex::new(None);
 
+    /// Raised each time a buffer is forgotten: a lookup kept by someone
+    /// (a list's draws keep theirs) is good while it has not moved.
+    static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    /// The registry's generation ([`GENERATION`]).
+    pub fn generation() -> u64 {
+        GENERATION.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     fn with<T>(f: impl FnOnce(&mut HashMap<u64, Ranges>) -> T) -> T {
         let mut all = ALL.lock().unwrap_or_else(|e| e.into_inner());
         f(all.get_or_insert_with(HashMap::new))
@@ -751,6 +760,7 @@ pub mod addresses {
 
     /// `buffer` is let go.
     pub fn forget(vk: &crate::Device, address: u64, buffer: vk::Buffer) {
+        GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         with(|all| {
             let Some(ranges) = all.get_mut(&key(vk)) else {
                 return;

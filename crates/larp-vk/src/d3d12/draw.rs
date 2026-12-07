@@ -96,6 +96,11 @@ pub struct Functions {
     pub max_draw_indirect: u32,
     /// The framebuffer's largest size, for a scope without attachments.
     pub max_framebuffer: (u32, u32),
+    /// The viewports a draw sets: the device's most with `multiViewport`,
+    /// else 1 (as [`crate::pipeline::dynamic`] sets them).
+    pub viewports: u32,
+    /// `nullDescriptor`: null vertex buffers are bound as null.
+    pub null_descriptor: bool,
     /// The pass `ExecuteIndirect` gates indirect dispatches with
     /// ([`crate::d3d12::indirect`]), made the first time one is counted.
     pub(crate) gate:
@@ -120,6 +125,12 @@ impl Functions {
                 .then(|| ash::ext::mesh_shader::Device::new(vk.instance().raw(), vk.raw())),
             max_draw_indirect: limits.max_draw_indirect_count.max(1),
             max_framebuffer: (limits.max_framebuffer_width, limits.max_framebuffer_height),
+            viewports: if caps.multi_viewport {
+                caps.max_viewports.max(1)
+            } else {
+                1
+            },
+            null_descriptor: caps.null_descriptor,
             gate: std::sync::OnceLock::new(),
             core: core.clone(),
         }
@@ -387,11 +398,14 @@ fn attachment(view: vk::ImageView, l: vk::ImageLayout) -> vk::RenderingAttachmen
 // What the command buffer has bound for draws.
 
 /// The graphics state the command buffer has, as the list last set it
-/// (the [`Binder`]'s `gfx`).
+/// (the [`Binder`]'s `gfx`), and what the draws keep to set it fast.
 #[derive(Default)]
 pub struct Bound {
     pso: Option<ComObject<PipelineState>>,
     handle: vk::Pipeline,
+    /// How the bound pipeline takes vertex strides: `VERTEX_INPUT_EXT`,
+    /// `VERTEX_INPUT_BINDING_STRIDE`, or neither (no vertex input).
+    strides: Option<vk::DynamicState>,
     viewports: Vec<vk::Viewport>,
     scissors: Vec<vk::Rect2D>,
     blend: [f32; 4],
@@ -402,6 +416,20 @@ pub struct Bound {
     /// The views the pipeline's input slots were bound from, by slot.
     vertex_views: Vec<D3D12_VERTEX_BUFFER_VIEW>,
     index_view: Option<D3D12_INDEX_BUFFER_VIEW>,
+    // What a draw fills before it compares with the above.
+    new_viewports: Vec<vk::Viewport>,
+    new_scissors: Vec<vk::Rect2D>,
+    new_views: Vec<D3D12_VERTEX_BUFFER_VIEW>,
+    buffers: Vec<VertexBuffer>,
+    /// Buffers found by address lately (start, end, buffer), good while
+    /// the registry's generation is `found_in`.
+    found: Vec<(u64, u64, vk::Buffer)>,
+    found_in: u64,
+    // `vkCmdBindVertexBuffers2`'s arrays.
+    bind_buffers: Vec<vk::Buffer>,
+    bind_offsets: Vec<u64>,
+    bind_sizes: Vec<u64>,
+    bind_strides: Vec<u64>,
 }
 
 fn same_viewports(a: &[vk::Viewport], b: &[vk::Viewport]) -> bool {
@@ -412,81 +440,224 @@ fn same_viewports(a: &[vk::Viewport], b: &[vk::Viewport]) -> bool {
         })
 }
 
-/// The vertex buffers the pipeline's input slots read, bound from slot 0
-/// on (slots it does not read null), and the views they are of.
-fn vertex_buffers(
-    vk: &crate::Device,
-    desc: &GraphicsDesc,
-    draw: &Draw,
-) -> Result<(Vec<VertexBuffer>, Vec<D3D12_VERTEX_BUFFER_VIEW>)> {
-    let Geometry::Vertex { input, .. } = &desc.geometry else {
-        return Ok((Vec::new(), Vec::new()));
-    };
-    let Some(n) = input.bindings.iter().map(|b| b.binding as usize + 1).max() else {
-        return Ok((Vec::new(), Vec::new()));
-    };
-    let null = VertexBuffer {
-        buffer: vk::Buffer::null(),
-        offset: 0,
-        size: vk::WHOLE_SIZE,
-        stride: 0,
-    };
-    let mut buffers = vec![null; n];
-    let mut views = vec![D3D12_VERTEX_BUFFER_VIEW::default(); n];
-    for b in &input.bindings {
-        let slot = b.binding as usize;
-        let v = *draw
-            .vertex_buffers
-            .get(slot)
-            .with_context(|| format!("input slot {slot}"))?;
-        views[slot] = v;
-        buffers[slot].stride = u64::from(v.StrideInBytes);
-        if v.BufferLocation == 0 || v.SizeInBytes == 0 {
-            // D3D12's null view: zeros (a null buffer with
-            // `nullDescriptor`, [`crate::pipeline::dynamic`]).
-            continue;
+/// The input layout of a vertex pipeline.
+fn input_of(desc: &GraphicsDesc) -> Option<&crate::pipeline::VertexInput> {
+    match &desc.geometry {
+        Geometry::Vertex { input, .. } => Some(input),
+        Geometry::Mesh { .. } => None,
+    }
+}
+
+/// The dynamic states whose values (from the pipelines' descriptions)
+/// differ between pipelines of `old` and `new` that declare the same
+/// states, by the part of the description each comes from
+/// ([`crate::pipeline::dynamic`]).
+fn changed_states(old: &GraphicsDesc, new: &GraphicsDesc) -> Vec<vk::DynamicState> {
+    use vk::DynamicState as S;
+    let mut only = Vec::new();
+    if old.raster != new.raster {
+        only.extend([
+            S::LINE_WIDTH,
+            S::DEPTH_BIAS,
+            S::DEPTH_BIAS_ENABLE,
+            S::CULL_MODE,
+            S::FRONT_FACE,
+            S::DEPTH_CLAMP_ENABLE_EXT,
+            S::CONSERVATIVE_RASTERIZATION_MODE_EXT,
+        ]);
+    }
+    if old.depth_stencil != new.depth_stencil {
+        only.extend([
+            S::DEPTH_TEST_ENABLE,
+            S::DEPTH_WRITE_ENABLE,
+            S::DEPTH_COMPARE_OP,
+            S::DEPTH_BOUNDS_TEST_ENABLE,
+            S::STENCIL_TEST_ENABLE,
+            S::STENCIL_OP,
+            S::STENCIL_COMPARE_MASK,
+            S::STENCIL_WRITE_MASK,
+        ]);
+    }
+    if old.multisample != new.multisample
+        || old.blend.alpha_to_coverage != new.blend.alpha_to_coverage
+    {
+        only.extend([
+            S::RASTERIZATION_SAMPLES_EXT,
+            S::SAMPLE_MASK_EXT,
+            S::ALPHA_TO_COVERAGE_ENABLE_EXT,
+        ]);
+    }
+    if old.blend != new.blend || old.targets.colors.len() != new.targets.colors.len() {
+        only.extend([
+            S::COLOR_BLEND_ENABLE_EXT,
+            S::COLOR_BLEND_EQUATION_EXT,
+            S::COLOR_WRITE_MASK_EXT,
+        ]);
+    }
+    only
+}
+
+/// Most buffers a list keeps found.
+const FOUND: usize = 16;
+
+impl Bound {
+    /// The buffer at `address` of this device: buffer, offset, the bytes
+    /// left from there ([`crate::d3d12::query::addresses::find_rest`],
+    /// kept).
+    fn find(&mut self, vk: &crate::Device, address: u64) -> Option<(vk::Buffer, u64, u64)> {
+        use crate::d3d12::query::addresses;
+        let generation = addresses::generation();
+        if generation != self.found_in {
+            self.found.clear();
+            self.found_in = generation;
         }
-        let (buffer, offset, rest) =
-            crate::d3d12::query::addresses::find_rest(vk, v.BufferLocation).with_context(|| {
+        if let Some(&(start, end, buffer)) = self
+            .found
+            .iter()
+            .find(|&&(start, end, _)| start <= address && address < end)
+        {
+            return Some((buffer, address - start, end - address));
+        }
+        let (buffer, offset, rest) = addresses::find_rest(vk, address)?;
+        if self.found.len() == FOUND {
+            self.found.remove(0);
+        }
+        self.found.push((address - offset, address + rest, buffer));
+        Some((buffer, offset, rest))
+    }
+
+    /// Fills `new_views` and `buffers` with the vertex buffers the
+    /// pipeline's input slots read, from slot 0 on (slots it does not read
+    /// null).
+    fn vertex_buffers(
+        &mut self,
+        vk: &crate::Device,
+        desc: &GraphicsDesc,
+        draw: &Draw,
+    ) -> Result<()> {
+        self.new_views.clear();
+        self.buffers.clear();
+        let Geometry::Vertex { input, .. } = &desc.geometry else {
+            return Ok(());
+        };
+        let Some(n) = input.bindings.iter().map(|b| b.binding as usize + 1).max() else {
+            return Ok(());
+        };
+        let null = VertexBuffer {
+            buffer: vk::Buffer::null(),
+            offset: 0,
+            size: vk::WHOLE_SIZE,
+            stride: 0,
+        };
+        self.buffers.resize(n, null);
+        self.new_views
+            .resize(n, D3D12_VERTEX_BUFFER_VIEW::default());
+        for b in &input.bindings {
+            let slot = b.binding as usize;
+            let v = *draw
+                .vertex_buffers
+                .get(slot)
+                .with_context(|| format!("input slot {slot}"))?;
+            self.new_views[slot] = v;
+            self.buffers[slot].stride = u64::from(v.StrideInBytes);
+            if v.BufferLocation == 0 || v.SizeInBytes == 0 {
+                // D3D12's null view: zeros (a null buffer with
+                // `nullDescriptor`, [`crate::pipeline::dynamic`]).
+                continue;
+            }
+            let (buffer, offset, rest) = self.find(vk, v.BufferLocation).with_context(|| {
                 format!(
                     "vertex buffer {slot} at {:#x}: no buffer of this device there",
                     v.BufferLocation
                 )
             })?;
-        buffers[slot] = VertexBuffer {
-            buffer,
-            offset,
-            size: u64::from(v.SizeInBytes).min(rest),
-            stride: u64::from(v.StrideInBytes),
-        };
+            self.buffers[slot] = VertexBuffer {
+                buffer,
+                offset,
+                size: u64::from(v.SizeInBytes).min(rest),
+                stride: u64::from(v.StrideInBytes),
+            };
+        }
+        Ok(())
     }
-    Ok((buffers, views))
-}
 
-/// The index buffer of `view`: buffer, offset, type.
-fn index_buffer(
-    vk: &crate::Device,
-    view: &D3D12_INDEX_BUFFER_VIEW,
-) -> Result<(vk::Buffer, u64, vk::IndexType)> {
-    let ty = match view.Format {
-        DXGI_FORMAT_R16_UINT => vk::IndexType::UINT16,
-        DXGI_FORMAT_R32_UINT => vk::IndexType::UINT32,
-        f => bail!("an index buffer of format {}", f.0),
-    };
-    let (buffer, offset, _) = crate::d3d12::query::addresses::find_rest(vk, view.BufferLocation)
-        .with_context(|| {
+    /// Binds `buffers` in runs of slots, as
+    /// [`crate::pipeline::dynamic::vertex_buffer_runs`] does: a null one as
+    /// null with `null_descriptor`, else left out; strides given where the
+    /// pipeline takes them so.
+    ///
+    /// # Safety
+    /// `command` is recording on `device`; the buffers are live.
+    unsafe fn bind_vertex_buffers(
+        &mut self,
+        device: &ash::Device,
+        command: vk::CommandBuffer,
+        null_descriptor: bool,
+    ) {
+        let with_strides = self.strides == Some(vk::DynamicState::VERTEX_INPUT_BINDING_STRIDE);
+        let mut first = 0u32;
+        let mut slot = 0usize;
+        let n = self.buffers.len();
+        while slot <= n {
+            let skip =
+                slot == n || (self.buffers[slot].buffer == vk::Buffer::null() && !null_descriptor);
+            if skip {
+                if !self.bind_buffers.is_empty() {
+                    // SAFETY: the caller's word; the arrays are one long.
+                    unsafe {
+                        device.cmd_bind_vertex_buffers2(
+                            command,
+                            first,
+                            &self.bind_buffers,
+                            &self.bind_offsets,
+                            Some(&self.bind_sizes),
+                            with_strides.then_some(&self.bind_strides[..]),
+                        )
+                    };
+                }
+                self.bind_buffers.clear();
+                self.bind_offsets.clear();
+                self.bind_sizes.clear();
+                self.bind_strides.clear();
+                first = slot as u32 + 1;
+            } else {
+                let b = self.buffers[slot];
+                let null = b.buffer == vk::Buffer::null();
+                self.bind_buffers.push(b.buffer);
+                self.bind_offsets.push(if null { 0 } else { b.offset });
+                self.bind_sizes
+                    .push(if null { vk::WHOLE_SIZE } else { b.size });
+                self.bind_strides.push(b.stride);
+            }
+            slot += 1;
+        }
+    }
+
+    /// The index buffer of `view`: buffer, offset, type.
+    fn index_buffer(
+        &mut self,
+        vk: &crate::Device,
+        view: &D3D12_INDEX_BUFFER_VIEW,
+    ) -> Result<(vk::Buffer, u64, vk::IndexType)> {
+        let ty = match view.Format {
+            DXGI_FORMAT_R16_UINT => vk::IndexType::UINT16,
+            DXGI_FORMAT_R32_UINT => vk::IndexType::UINT32,
+            f => bail!("an index buffer of format {}", f.0),
+        };
+        let (buffer, offset, _) = self.find(vk, view.BufferLocation).with_context(|| {
             format!(
                 "the index buffer at {:#x}: no buffer of this device there",
                 view.BufferLocation
             )
         })?;
-    // VUID-vkCmdBindIndexBuffer-offset-08783; D3D12 asks the same.
-    ensure!(
-        offset % if ty == vk::IndexType::UINT16 { 2 } else { 4 } == 0,
-        "an index buffer at {:#x}, not aligned to its indices",
-        view.BufferLocation
-    );
-    Ok((buffer, offset, ty))
+        // VUID-vkCmdBindIndexBuffer-offset-08783; D3D12 asks the same.
+        ensure!(
+            offset.is_multiple_of(if ty == vk::IndexType::UINT16 { 2 } else { 4 }),
+            "an index buffer at {:#x}, not aligned to its indices",
+            view.BufferLocation
+        );
+        Ok((buffer, offset, ty))
+    }
 }
 
 /// The kind of draw recorded.
@@ -612,78 +783,176 @@ impl Binder {
             .pso
             .as_ref()
             .is_none_or(|b| std::ptr::from_ref::<PipelineState>(b) as usize != pso_key);
-        let engine = &core.engine;
         let dirty = std::mem::take(&mut self.draw_dirty);
         if new_pso || dirty {
-            let (viewports, scissors) = self.draw.viewports_and_scissors();
-            let (buffers, views) = vertex_buffers(&core.vk, desc, &self.draw)?;
-            let g = &self.gfx;
+            let g = &mut self.gfx;
             let d = &self.draw;
-            let values = |vertex| DrawValues {
-                viewports: &viewports,
-                scissors: &scissors,
-                blend_constants: d.blend_factor,
-                stencil_reference: d.stencil_reference,
-                depth_bounds: d.depth_bounds,
-                topology,
-                primitive_restart: restart,
-                vertex_buffers: vertex,
-            };
-            if new_pso {
+            d.viewports_and_scissors_into(&mut g.new_viewports, &mut g.new_scissors);
+            g.vertex_buffers(&core.vk, desc, d)?;
+            // A pipeline declaring other dynamic states than the one bound
+            // (or the first): every state set. Else only what differs.
+            let full = new_pso
+                && g.pso
+                    .as_ref()
+                    .is_none_or(|p| p.pipeline().dynamic_states() != pipeline.dynamic_states());
+            if full {
+                let values = DrawValues {
+                    viewports: &g.new_viewports,
+                    scissors: &g.new_scissors,
+                    blend_constants: d.blend_factor,
+                    stencil_reference: d.stencil_reference,
+                    depth_bounds: d.depth_bounds,
+                    topology,
+                    primitive_restart: restart,
+                    vertex_buffers: &g.buffers,
+                };
                 // SAFETY: recording inside a rendering scope whose
                 // attachments are the pipeline's (the key).
                 unsafe {
                     device.cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, handle);
-                    engine.record_dynamic(command, pipeline, &values(&buffers[..]));
+                    core.engine.record_dynamic(command, pipeline, &values);
                 }
+                let states = pipeline.dynamic_states();
+                g.strides = [
+                    vk::DynamicState::VERTEX_INPUT_EXT,
+                    vk::DynamicState::VERTEX_INPUT_BINDING_STRIDE,
+                ]
+                .into_iter()
+                .find(|s| states.contains(s));
+                g.pso = Some(pso.clone());
+                g.handle = handle;
             } else {
-                use vk::DynamicState as S;
-                let mut only = Vec::new();
-                if !same_viewports(&g.viewports, &viewports) {
-                    only.push(S::VIEWPORT_WITH_COUNT);
+                let mut vertex_done = false;
+                let mut input_changed = false;
+                if new_pso {
+                    let old = g
+                        .pso
+                        .as_ref()
+                        .and_then(|p| p.pipeline().graphics_desc())
+                        .context("the bound pipeline's description")?;
+                    if handle != g.handle {
+                        // SAFETY: recording inside the scope.
+                        unsafe {
+                            device.cmd_bind_pipeline(
+                                command,
+                                vk::PipelineBindPoint::GRAPHICS,
+                                handle,
+                            )
+                        };
+                    }
+                    let only = changed_states(old, desc);
+                    input_changed = input_of(old) != input_of(desc);
+                    if !only.is_empty() {
+                        // SAFETY: as above.
+                        unsafe {
+                            core.engine.record_dynamic_only(
+                                command,
+                                pipeline,
+                                &only,
+                                &DrawValues::default(),
+                            )
+                        };
+                    }
+                    if input_changed && g.strides == Some(vk::DynamicState::VERTEX_INPUT_EXT) {
+                        let values = DrawValues {
+                            vertex_buffers: &g.buffers,
+                            ..DrawValues::default()
+                        };
+                        // SAFETY: as above; this binds the buffers too.
+                        unsafe {
+                            core.engine.record_dynamic_only(
+                                command,
+                                pipeline,
+                                &[vk::DynamicState::VERTEX_INPUT_EXT],
+                                &values,
+                            )
+                        };
+                        vertex_done = true;
+                    }
+                    g.pso = Some(pso.clone());
+                    g.handle = handle;
                 }
-                if g.scissors != scissors {
-                    only.push(S::SCISSOR_WITH_COUNT);
+                // What the list set, where it changed, set as
+                // `crate::pipeline::dynamic` sets it (every pipeline of
+                // the engine declares these states; topology and restart
+                // only change for vertex pipelines, which declare them).
+                let n = g.new_viewports.len().min(functions.viewports as usize);
+                // SAFETY (each): recording inside the scope, the pipeline
+                // bound.
+                unsafe {
+                    if !same_viewports(&g.viewports, &g.new_viewports) {
+                        device.cmd_set_viewport_with_count(command, &g.new_viewports[..n]);
+                    }
+                    if g.scissors != g.new_scissors {
+                        device.cmd_set_scissor_with_count(command, &g.new_scissors[..n]);
+                    }
+                    if g.blend != d.blend_factor {
+                        device.cmd_set_blend_constants(command, &d.blend_factor);
+                    }
+                    if g.stencil[0] != d.stencil_reference[0] {
+                        device.cmd_set_stencil_reference(
+                            command,
+                            vk::StencilFaceFlags::FRONT,
+                            d.stencil_reference[0],
+                        );
+                    }
+                    if g.stencil[1] != d.stencil_reference[1] {
+                        device.cmd_set_stencil_reference(
+                            command,
+                            vk::StencilFaceFlags::BACK,
+                            d.stencil_reference[1],
+                        );
+                    }
+                    if g.bounds != d.depth_bounds {
+                        device.cmd_set_depth_bounds(command, d.depth_bounds[0], d.depth_bounds[1]);
+                    }
+                    if g.topology != topology {
+                        device.cmd_set_primitive_topology(command, topology);
+                    }
+                    if g.restart != restart {
+                        device.cmd_set_primitive_restart_enable(command, restart);
+                    }
                 }
-                if g.blend != d.blend_factor {
-                    only.push(S::BLEND_CONSTANTS);
-                }
-                if g.stencil != d.stencil_reference {
-                    only.push(S::STENCIL_REFERENCE);
-                }
-                if g.bounds != d.depth_bounds {
-                    only.push(S::DEPTH_BOUNDS);
-                }
-                if g.topology != topology {
-                    only.push(S::PRIMITIVE_TOPOLOGY);
-                }
-                if g.restart != restart {
-                    only.push(S::PRIMITIVE_RESTART_ENABLE);
-                }
-                let rebind = g.vertex_views != views;
-                if rebind {
-                    // The strides are the views' own: set again with them.
-                    only.extend([S::VERTEX_INPUT_EXT, S::VERTEX_INPUT_BINDING_STRIDE]);
-                }
-                if !only.is_empty() || rebind {
-                    let vertex = if rebind { &buffers[..] } else { &[] };
-                    // SAFETY: as above.
-                    unsafe {
-                        engine.record_dynamic_only(command, pipeline, &only, &values(vertex))
-                    };
+                if !vertex_done && (input_changed || g.vertex_views != g.new_views) {
+                    let strides_changed = input_changed
+                        || g.vertex_views.len() != g.new_views.len()
+                        || g.vertex_views
+                            .iter()
+                            .zip(&g.new_views)
+                            .any(|(a, b)| a.StrideInBytes != b.StrideInBytes);
+                    if strides_changed && g.strides == Some(vk::DynamicState::VERTEX_INPUT_EXT) {
+                        // The strides are in the vertex input state: set
+                        // again, which binds the buffers too.
+                        let values = DrawValues {
+                            vertex_buffers: &g.buffers,
+                            ..DrawValues::default()
+                        };
+                        // SAFETY: as above.
+                        unsafe {
+                            core.engine.record_dynamic_only(
+                                command,
+                                pipeline,
+                                &[vk::DynamicState::VERTEX_INPUT_EXT],
+                                &values,
+                            )
+                        };
+                    } else {
+                        // SAFETY: as above; the buffers are live (the
+                        // title's promise until the list has run).
+                        unsafe {
+                            g.bind_vertex_buffers(device, command, functions.null_descriptor)
+                        };
+                    }
                 }
             }
-            let g = &mut self.gfx;
-            g.viewports = viewports;
-            g.scissors = scissors;
-            g.blend = self.draw.blend_factor;
-            g.stencil = self.draw.stencil_reference;
-            g.bounds = self.draw.depth_bounds;
+            std::mem::swap(&mut g.viewports, &mut g.new_viewports);
+            std::mem::swap(&mut g.scissors, &mut g.new_scissors);
+            std::mem::swap(&mut g.vertex_views, &mut g.new_views);
+            g.blend = d.blend_factor;
+            g.stencil = d.stencil_reference;
+            g.bounds = d.depth_bounds;
             g.topology = topology;
             g.restart = restart;
-            g.vertex_views = views;
-            g.pso = Some(pso.clone());
-            g.handle = handle;
         } else if self.gfx.handle != handle {
             // The optimised link replaced the fast one: the dynamic states
             // set stay (the pipelines declare the same).
@@ -695,7 +964,7 @@ impl Binder {
         if shape == Shape::Indexed {
             let view = self.draw.index_buffer.context("no index buffer set")?;
             if self.gfx.index_view != Some(view) {
-                let (buffer, offset, ty) = index_buffer(&core.vk, &view)?;
+                let (buffer, offset, ty) = self.gfx.index_buffer(&core.vk, &view)?;
                 // SAFETY: recording; a live buffer of this device, the
                 // offset aligned to the type.
                 unsafe { device.cmd_bind_index_buffer(command, buffer, offset, ty) };
