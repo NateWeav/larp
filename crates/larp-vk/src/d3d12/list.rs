@@ -102,8 +102,10 @@ impl Pool {
                     .map_err(|r| self.core.failed(r))?[0]
             }
         };
+        // D3D12 lets a closed list be executed again, also while an
+        // earlier execution runs: the buffer may be pending more than once.
         let info = vk::CommandBufferBeginInfo::default()
-            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+            .flags(vk::CommandBufferUsageFlags::SIMULTANEOUS_USE);
         // SAFETY: the pool is held; the buffer is in the initial state
         // (new, or reset with the pool).
         unsafe { device.begin_command_buffer(command, &info) }.map_err(|r| self.core.failed(r))?;

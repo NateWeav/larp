@@ -16,6 +16,7 @@ use windows_core::{GUID, Interface};
 
 const KIB: u64 = 1024;
 const TILE: u64 = 64 * KIB;
+const BIG: u64 = 64 * KIB * KIB;
 
 #[test]
 fn bytes_copied_upload_to_default_to_readback_with_legacy_barriers_come_back_the_same() {
@@ -916,4 +917,123 @@ fn every_interface_version_the_layer_casts_to_is_answered() {
     if let Some(r) = same("(device 2, 5, 10, 12, list 7)", &results) {
         assert_eq!(r, (true, true, true, true, true));
     }
+}
+
+#[test]
+fn a_closed_list_executed_twice_runs_twice() {
+    let data = pattern(TILE as usize, 13);
+    let n = data.len() as u64;
+    let results = run(|_, device| {
+        let upload = committed(
+            device,
+            D3D12_HEAP_TYPE_UPLOAD,
+            n,
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+        );
+        let back = committed(
+            device,
+            D3D12_HEAP_TYPE_READBACK,
+            n,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        );
+        let q = queue(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+        let f = fence(device, 0);
+        let (_allocator, l) = list(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+        // SAFETY: live buffers; the list is closed before it runs.
+        unsafe {
+            l.CopyBufferRegion(&back, 0, &upload, 0, n);
+            l.Close().unwrap();
+            let lists = [Some(l.cast::<ID3D12CommandList>().unwrap())];
+            q.ExecuteCommandLists(&lists);
+            q.Signal(&f, 1).unwrap();
+            q.ExecuteCommandLists(&lists);
+            q.Signal(&f, 2).unwrap();
+        }
+        wait(&f, 1);
+        // What the second run copies is what the CPU wrote after the
+        // first finished.
+        write(&upload, 0, &data);
+        wait(&f, 2);
+        read(&back, 0, 16)
+    });
+    same("the first bytes after two runs", &results);
+}
+
+#[test]
+fn a_device_let_go_with_work_in_flight_ends_when_the_work_does() {
+    // Every reference the test holds goes while the queue waits for a
+    // fence; the work, then the last placed buffer, then its heap, then
+    // the device go behind it, on the thread that sees the work end.
+    // Vulkan alone: D3D12 wants objects kept until their work is done.
+    let key = GUID::from_u128(0x9999_aaaa_bbbb_cccc_dddd_eeee_ffff_0000);
+    on_vulkan_alone(|device| {
+        let heap_desc = D3D12_HEAP_DESC {
+            SizeInBytes: 2 * BIG,
+            Properties: heap(D3D12_HEAP_TYPE_DEFAULT),
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        };
+        let mut h: Option<ID3D12Heap> = None;
+        // SAFETY: plain object creation.
+        unsafe { device.CreateHeap(&heap_desc, &mut h) }.unwrap();
+        let h = h.unwrap();
+        let placed = |at: u64| {
+            let mut r: Option<ID3D12Resource> = None;
+            // SAFETY: plain object creation in a live heap.
+            unsafe {
+                device.CreatePlacedResource(
+                    &h,
+                    at,
+                    &buffer_desc(BIG, D3D12_RESOURCE_FLAG_NONE),
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut r,
+                )
+            }
+            .unwrap();
+            r.unwrap()
+        };
+        let (a, b) = (placed(0), placed(BIG));
+        let (device_probe, device_released) = probe();
+        let (probe, released) = probe();
+        // SAFETY: a live device; it takes a reference of its own.
+        unsafe { device.SetPrivateDataInterface(&key, &device_probe) }.unwrap();
+        let q = queue(&device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+        let gate = fence(&device, 0);
+        // SAFETY: live objects; the queue holds the copy until the gate.
+        unsafe {
+            a.SetPrivateDataInterface(&key, &probe).unwrap();
+            let (_allocator, l) = list(&device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+            // Work long enough (some milliseconds) that the gate's last
+            // reference goes before it ends.
+            for _ in 0..64 {
+                l.CopyBufferRegion(&b, 0, &a, 0, BIG);
+            }
+            l.Close().unwrap();
+            q.Wait(&gate, 1).unwrap();
+            q.ExecuteCommandLists(&[Some(l.cast().unwrap())]);
+        }
+        drop((probe, device_probe, a, b, h, q, device));
+        // SAFETY: a live fence.
+        unsafe { gate.Signal(1) }.unwrap();
+        drop(gate);
+        assert!(
+            !device_released.load(Ordering::Acquire),
+            "the device went while its work ran"
+        );
+        let start = Instant::now();
+        while !device_released.load(Ordering::Acquire) && start.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            released.load(Ordering::Acquire),
+            "the buffer's private data was not released"
+        );
+        assert!(
+            device_released.load(Ordering::Acquire),
+            "the device was not released"
+        );
+        // The watcher let the device go and must not wait for itself.
+        std::thread::sleep(Duration::from_millis(100));
+    });
 }

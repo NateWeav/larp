@@ -165,6 +165,9 @@ pub struct Core {
     /// (or a size it divides).
     pub sparse: Option<u32>,
     watch: Arc<Watch>,
+    /// The watcher thread. It may itself let the core go (what it
+    /// destroys held the last reference to the device): it is not joined
+    /// then, and ends on its own at the stop flag.
     thread: Mutex<Option<JoinHandle<()>>>,
     zeroing: Mutex<Zeroing>,
     /// [`Zeroing::timeline`], read without its lock (which is taken
@@ -606,7 +609,9 @@ impl Drop for Core {
     fn drop(&mut self) {
         self.watch.stop.store(true, Ordering::Release);
         self.watch.wake();
-        if let Some(thread) = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        if let Some(thread) = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take()
+            && thread.thread().id() != std::thread::current().id()
+        {
             let _ = thread.join();
         }
         let _ = self.vk.wait_idle();

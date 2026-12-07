@@ -43,6 +43,26 @@ static SERIAL: Mutex<()> = Mutex::new(());
 /// Whether the Vulkan validation layer is on: asked once.
 static VALIDATION: OnceLock<bool> = OnceLock::new();
 
+/// Runs `body` with a Vulkan device of its own, which it may let go of
+/// as it likes (the last reference to it need not be the test's), one
+/// test at a time; fails where the validation layer reported an error.
+pub fn on_vulkan_alone(body: impl FnOnce(ID3D12Device)) {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(device) = vulkan() else { return };
+    let before = larp_vk::instance::validation_errors();
+    body(device);
+    assert_eq!(
+        larp_vk::instance::validation_errors(),
+        before,
+        "the vulkan validation layer reported errors:
+{}",
+        larp_vk::instance::validation_messages().join(
+            "
+"
+        )
+    );
+}
+
 fn vulkan() -> Option<ID3D12Device> {
     let validation = *VALIDATION.get_or_init(|| match larp_vk::Instance::new(true) {
         Ok(_) => true,
