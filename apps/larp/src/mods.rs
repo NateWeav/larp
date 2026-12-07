@@ -51,7 +51,8 @@ pub fn mfg_loaded() -> bool {
 /// environment's, or the settings menu's start option) or
 /// `LARP_MFG_UNLOCKER_DLL`.
 fn mfg_asked() -> bool {
-    std::env::var_os("LARP_MFG_UNLOCKER_DLL").is_some_and(|v| !v.is_empty()) || larp_hle::mfg::enabled()
+    (std::env::var_os("LARP_MFG_UNLOCKER_DLL").is_some_and(|v| !v.is_empty()) || larp_hle::mfg::enabled())
+        && !larp_hle::mfg::off_on_host()
 }
 
 /// Where an external MFG Unlocker DLL (`winmm.dll` or `MFGUnlocker.dll`) is

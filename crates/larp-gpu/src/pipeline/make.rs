@@ -1330,6 +1330,7 @@ fn progress() {
                         created_without_blob = super::blobs::MADE.load(Ordering::Relaxed),
                         "pipelines: every queued one is made, the title gets its input"
                     );
+                    crate::host::vulkan_pipeline_counts(true);
                     if preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref()) {
                         preload_done(made);
                     }
@@ -1792,6 +1793,7 @@ fn say_drained() {
                 super::TRANSLATION_NS[1].load(Ordering::Relaxed) / 1_000_000_000,
             "host pipelines: all made"
         );
+        crate::host::vulkan_pipeline_counts(true);
     }
 }
 

@@ -529,8 +529,9 @@ debug_struct!(Image { ; format, flags, list, aspects });
 /// always. `castable` is the resource's castable format list
 /// (`CreateCommittedResource3`, relaxed format casting).
 ///
-/// A colour image of a typeless format lists every member of the family;
-/// each castable format is listed with it. Vulkan wants every listed format
+/// A colour image of a typeless format lists every member of the family,
+/// one of a typed format with an sRGB twin ([`srgb_pair`]) that twin; each
+/// castable format is listed with them. Vulkan wants every listed format
 /// in the image's class, except that a compressed image can list
 /// uncompressed formats of its block's size (the image is then
 /// `BLOCK_TEXEL_VIEW_COMPATIBLE`, and such a view sees one mip level and
@@ -585,7 +586,15 @@ pub fn image(format: DXGI_FORMAT, depth_stencil: bool, castable: &[DXGI_FORMAT])
         m.retain(|&f| !info(f).depth_stencil());
         m
     } else {
-        vec![format]
+        // A typed colour image is viewed in its sRGB or linear twin too:
+        // the device answers `CastingFullyTypedFormatSupported`, and the
+        // twin is what D3D12 drivers take for render targets and shader
+        // views of such an image without a castable list (a linear target
+        // view of an sRGB texture, seen in the title's first frames after
+        // its menu opens).
+        let mut own = vec![format];
+        own.extend(srgb_pair(format));
+        own
     };
     for &c in castable {
         if info(c).sample == Sample::Typeless {
@@ -926,12 +935,20 @@ mod tests {
         let srgb = view(&img, d(29)).unwrap();
         same!(srgb.format, vk::Format::R8G8B8A8_SRGB);
         assert_eq!(view(&img, d(30)).unwrap().sample, Sample::Uint);
-        // A typed image without a castable list views itself only.
+        // A typed image without a castable list views itself and its sRGB
+        // twin only.
         let typed = image(d(28), false, &[]).unwrap();
-        assert!(typed.list.is_empty() && typed.flags.is_empty());
+        same!(typed.list, [vk::Format::R8G8B8A8_UNORM, vk::Format::R8G8B8A8_SRGB]);
         assert!(view(&typed, d(28)).is_ok());
-        assert!(view(&typed, d(29)).is_err());
+        assert!(view(&typed, d(29)).is_ok());
         assert!(view(&typed, d(27)).is_err());
+        assert!(view(&typed, d(30)).is_err());
+        let srgb = image(d(29), false, &[]).unwrap();
+        same!(view(&srgb, d(28)).unwrap().format, vk::Format::R8G8B8A8_UNORM);
+        // Without a twin: itself only, not mutable.
+        let uint = image(d(30), false, &[]).unwrap();
+        assert!(uint.list.is_empty() && uint.flags.is_empty());
+        assert!(view(&uint, d(28)).is_err());
     }
 
     #[test]

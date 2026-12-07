@@ -163,14 +163,16 @@ impl Shader {
                     without = true;
                 }
                 // `LARP_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
-                // translated (`.dxil`), by the hash crash reports name it with
+                // translated (`.dxil`, or `.spv` on the Vulkan host), by the hash crash reports
+                // name it with
                 if let Some(dir) = std::env::var_os("LARP_SHADER_SAVE") {
                     let dir = std::path::PathBuf::from(dir);
                     let _ = std::fs::create_dir_all(&dir);
                     let stem = format!("{}.{}", self.hash, self.stage);
                     let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
                     if let Ok(t) = &done {
-                        let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
+                        let ext = if t.host.spirv().is_some() { "spv" } else { "dxil" };
+                        let _ = std::fs::write(dir.join(format!("{stem}.{ext}")), &t.host.dxil);
                     }
                 }
                 // Our own code for the program in place of the translation's, its bindings the
@@ -356,7 +358,17 @@ fn depth_first(container: &[u8]) -> bool {
 /// its first stage `first` (`larp_shader::emit::quad_mask_ps`): it reads
 /// nothing of the title's and stores nothing.
 pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
-    let host = match larp_shader::emit::quad_mask_ps(&first.translated()?.host.dxil) {
+    // It reads the first stage's output signature: in its translation's DXIL
+    // container, or for a SPIR-V translation (which carries none) in the
+    // title's own container, whose signature the translation keeps.
+    let made = match crate::shader_cache::spirv() {
+        Some(options) => {
+            first.translated()?;
+            larp_shader::emit::quad_mask_ps_for(&first.container, &larp_shader::emit::Target::Spirv(options))
+        }
+        None => larp_shader::emit::quad_mask_ps(&first.translated()?.host.dxil),
+    };
+    let host = match made {
         Ok(host) => host,
         Err(e) => {
             tracing::warn!(first = %first.hash, error = %e, "quad mask variant: no pixel stage made");
@@ -947,7 +959,7 @@ static FUNCTIONS: Table<24> = {
 };
 
 mod blobs;
-pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
+pub(crate) use blobs::{WindowsIdentity, dir as pipelines_dir, set_windows_identity};
 mod created;
 pub(crate) mod host;
 mod make;
