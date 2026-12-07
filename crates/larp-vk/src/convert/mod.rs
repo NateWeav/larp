@@ -13,11 +13,13 @@
 //! * [`state`]: blend, rasterizer, depth-stencil, topology, input layout,
 //!   samplers, viewports and barriers.
 //! * [`root`]: the serialized root signature parsed.
+//! * [`layout`]: a root signature laid out as `larp-bind` says.
 //! * [`footprint`]: `GetCopyableFootprints` and
 //!   `GetResourceAllocationInfo` as arithmetic.
 
 pub mod footprint;
 pub mod format;
+pub mod layout;
 pub mod root;
 pub mod state;
 
