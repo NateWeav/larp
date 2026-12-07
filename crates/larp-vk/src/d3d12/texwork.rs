@@ -8,12 +8,11 @@
 //! their own: the pipeline part ends any scope it has open before them.
 //!
 //! **For the other parts.** [`Textures`] is the list's texture state
-//! (`List::with_textures` gives it, with the command buffer, under the
-//! list's lock):
-//! * [`Textures::targets`]: the render targets `OMSetRenderTargets` set,
-//!   and [`Textures::begin_targets`], which readies them for rendering and
-//!   gives the views, layouts, formats, extent, layers and samples to
-//!   begin dynamic rendering with;
+//! (`List::with_textures` gives it, with the command buffer, in the
+//! list's recording state):
+//! * [`Textures::targets`]: the render targets `OMSetRenderTargets` set
+//!   (the draw path readies them for its rendering scopes and moves them
+//!   back after: [`crate::d3d12::draw`]);
 //! * [`Tracker::current`] and [`Tracker::ensure`]: the layout a
 //!   subresource is in at this point of the list, and moving it into one a
 //!   use allows (shader reads, storage, presentation, an SDK's use);
@@ -51,28 +50,6 @@ pub struct Targets {
     pub depth: Option<Arc<Target>>,
 }
 
-/// One attachment readied for rendering.
-#[derive(Clone)]
-pub struct Attachment {
-    pub target: Arc<Target>,
-    pub view: vk::ImageView,
-    pub layout: vk::ImageLayout,
-    pub format: vk::Format,
-}
-
-/// What [`Textures::begin_targets`] gives: dynamic rendering's
-/// attachments (colour by slot), the area and layers every target has,
-/// and the sample count.
-#[derive(Clone, Default)]
-pub struct Rendering {
-    pub colors: Vec<Option<Attachment>>,
-    pub depth: Option<Attachment>,
-    pub stencil: Option<Attachment>,
-    pub extent: vk::Extent2D,
-    pub layers: u32,
-    pub samples: vk::SampleCountFlags,
-}
-
 /// A list's texture state.
 #[derive(Default)]
 pub struct Textures {
@@ -95,88 +72,6 @@ impl Textures {
     /// ([`layout::join`]).
     pub(crate) fn close(&mut self) -> Arc<Summary> {
         Arc::new(self.tracker.finish())
-    }
-
-    /// Readies the render targets for rendering (moves where a target is
-    /// not in an attachment layout, which D3D12's barriers normally put it
-    /// in) and gives what dynamic rendering is begun with. `depth_write`:
-    /// whether the pipeline writes depth or stencil (a read-only depth view
-    /// is read either way).
-    pub fn begin_targets(
-        &mut self,
-        device: &ash::Device,
-        command: vk::CommandBuffer,
-        depth_write: bool,
-    ) -> Rendering {
-        let mut r = Rendering {
-            layers: u32::MAX,
-            extent: vk::Extent2D {
-                width: u32::MAX,
-                height: u32::MAX,
-            },
-            ..Default::default()
-        };
-        let mut fit = |t: &Target| {
-            r.extent.width = r.extent.width.min(t.extent.width);
-            r.extent.height = r.extent.height.min(t.extent.height);
-            r.layers = r.layers.min(t.layers);
-            r.samples = t.samples;
-        };
-        let targets = self.targets.clone();
-        for t in &targets.colors {
-            let a = t.as_ref().map(|t| {
-                fit(t);
-                let units = t.units(vk::ImageAspectFlags::COLOR);
-                let (layout, before, _) =
-                    self.tracker.ensure(&t.image, &units, Use::ColorAttachment);
-                layout::record_moves(device, command, &t.image, &before);
-                Attachment {
-                    target: t.clone(),
-                    view: t.view,
-                    layout,
-                    format: t.format,
-                }
-            });
-            r.colors.push(a);
-        }
-        if let Some(t) = &targets.depth {
-            fit(t);
-            for aspect in [vk::ImageAspectFlags::DEPTH, vk::ImageAspectFlags::STENCIL] {
-                if !t.aspects.contains(aspect) {
-                    continue;
-                }
-                let read_only = if aspect == vk::ImageAspectFlags::DEPTH {
-                    t.read_only_depth
-                } else {
-                    t.read_only_stencil
-                };
-                let units = t.units(aspect);
-                let (layout, before, _) = self.tracker.ensure(
-                    &t.image,
-                    &units,
-                    Use::DepthStencil {
-                        write: depth_write && !read_only,
-                    },
-                );
-                layout::record_moves(device, command, &t.image, &before);
-                let a = Attachment {
-                    target: t.clone(),
-                    view: t.view,
-                    layout,
-                    format: t.format,
-                };
-                if aspect == vk::ImageAspectFlags::DEPTH {
-                    r.depth = Some(a);
-                } else {
-                    r.stencil = Some(a);
-                }
-            }
-        }
-        if r.layers == u32::MAX {
-            r.layers = 1;
-            r.extent = vk::Extent2D::default();
-        }
-        r
     }
 }
 
