@@ -126,7 +126,9 @@ fn interface_of(f: &File) -> HostShader {
 /// one view as the host binds it, then the immediate samplers.
 struct Root {
     params: Vec<D3D12_ROOT_PARAMETER1>,
-    /// The ranges the tables point at, alive while `params` is.
+    /// The ranges the tables point at, alive while `params` is: boxed, as the parameters point at them while the
+    /// list grows.
+    #[allow(clippy::vec_box)]
     _ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>>,
     samplers: Vec<D3D12_STATIC_SAMPLER_DESC>,
     /// The parameter of the user data, and of each root view by class and register.

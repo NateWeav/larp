@@ -485,11 +485,14 @@ pub fn set_offsets(words: &[u32], block: u32, places: &[(u32, u32)]) -> Result<V
     let mut done = 0;
     for (at, n) in instructions(words)? {
         let i = &words[at..at + n];
-        if i[0] & 0xffff == OP_MEMBER_DECORATE && n >= 5 && i[1] == block && i[3] == DEC_OFFSET {
-            if let Some(&(_, offset)) = places.iter().find(|(member, _)| *member == i[2]) {
-                out[at + 4] = offset;
-                done += 1;
-            }
+        if i[0] & 0xffff == OP_MEMBER_DECORATE
+            && n >= 5
+            && i[1] == block
+            && i[3] == DEC_OFFSET
+            && let Some(&(_, offset)) = places.iter().find(|(member, _)| *member == i[2])
+        {
+            out[at + 4] = offset;
+            done += 1;
         }
     }
     if done != places.len() {
