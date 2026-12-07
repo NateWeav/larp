@@ -1055,3 +1055,30 @@ fn a_device_let_go_with_work_in_flight_ends_when_the_work_does() {
         std::thread::sleep(Duration::from_millis(100));
     });
 }
+
+#[test]
+fn a_shader_visible_view_heap_holds_two_million_views_where_descriptor_buffers_lay_them_out() {
+    // Vulkan alone: what real D3D12 answers is its driver's (an AMD RDNA4
+    // driver makes this heap, NVIDIA's stops at a million).
+    on_vulkan_alone(|device| {
+        let caps = *larp_vk::vendor::vulkan_device(&device).unwrap().caps();
+        let heap = |count: u32| {
+            // SAFETY: a plain creation; the heap is let go at once.
+            unsafe {
+                device.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: count,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })
+            }
+            .map(drop)
+            .map_err(|e| e.code())
+        };
+        assert_eq!(heap(1_000_000), Ok(()));
+        if caps.descriptor_buffer && caps.mutable_descriptor_type {
+            assert_eq!(heap(1 << 21), Ok(()));
+        }
+        assert!(heap((1 << 21) + 1).is_err(), "no more than the heap sets hold");
+    });
+}
