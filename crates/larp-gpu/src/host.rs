@@ -13051,23 +13051,6 @@ pub(crate) fn on_vulkan() -> bool {
     host_api() == HostApi::Vulkan
 }
 
-/// Whether the layer's own pass `what` can be made on this host: its code
-/// is DXBC alone, which a Vulkan host refuses (it takes SPIR-V only). On
-/// Vulkan the pass is not made and that is said once, by name, so the
-/// title runs on without it.
-pub(crate) fn own_pass_dxbc_only(what: &'static str) -> bool {
-    if !on_vulkan() {
-        return false;
-    }
-    static SAID: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
-    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-    if !said.contains(&what) {
-        said.push(what);
-        tracing::warn!(pass = what, "layer pass: not made on the Vulkan host, it has no SPIR-V build yet");
-    }
-    true
-}
-
 #[cfg(test)]
 mod host_api_tests {
     use super::{HostApi, host_api_from};

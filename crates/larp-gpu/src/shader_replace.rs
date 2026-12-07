@@ -177,6 +177,9 @@ static REFUSED: AtomicU64 = AtomicU64::new(0);
 static UNTRANSLATED: AtomicU64 = AtomicU64::new(0);
 /// Programs replaced without a translation (an interface from the layout and the file).
 static WITHOUT: AtomicU64 = AtomicU64::new(0);
+/// Programs with a replacement that the Vulkan host ran as translated
+/// ([`apply`]): a replacement is DXIL, which a Vulkan host cannot take.
+static NOT_ON_VULKAN: AtomicU64 = AtomicU64::new(0);
 
 /// The programs whose replacement in use picks structures from the view heap, by hash.
 static HEAP: std::sync::Mutex<Vec<ReplacementHash>> = std::sync::Mutex::new(Vec::new());
@@ -227,6 +230,17 @@ pub fn open() -> Result<(), String> {
                     "shader replacements: off (LARP_SHADER_REPLACE=0), every shader is the translation's"
                 );
                 return Ok(HashMap::new());
+            }
+            if crate::host::on_vulkan() {
+                // Replacements are DXIL: on the Vulkan host none is applied
+                // ([`apply`]), and a run needs no folder. The files are
+                // still read, to name the programs that run as translated.
+                let files = folder().and_then(|dir| read(&dir).map(compact)).unwrap_or_default();
+                tracing::warn!(
+                    files = files.len(),
+                    "shader replacements: none applied on the Vulkan host (they are DXIL), those programs run as                      translated"
+                );
+                return Ok(files);
             }
             folder().and_then(|dir| read(&dir).map(compact))
         })
@@ -867,6 +881,11 @@ fn nvidia_shadow_policy(
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
     let base = entry(hash, stage)?;
+    if crate::host::on_vulkan() {
+        NOT_ON_VULKAN.fetch_add(1, Relaxed);
+        tracing::info!(hash, stage, "shader replacement: not applied on the Vulkan host, the translation runs");
+        return None;
+    }
     let o3_variant = pick_heap_variant(base);
     let od_variant = base.od.as_deref().and_then(pick_heap_variant);
     let env = std::env::var("LARP_NVIDIA_SHADOW_REPLACE").ok();
@@ -997,6 +1016,15 @@ pub fn untranslated(hash: &str, stage: &str) {
     let Some(file) = file(hash, stage) else {
         return;
     };
+    if crate::host::on_vulkan() {
+        UNTRANSLATED.fetch_add(1, Relaxed);
+        tracing::warn!(
+            hash,
+            stage,
+            "shader replacement not used on the Vulkan host (it is DXIL), and the program does not translate"
+        );
+        return;
+    }
     if file.interface.is_some() {
         // Its interface from the layout was refused: said there.
         return;
@@ -1027,6 +1055,10 @@ pub fn untranslated(hash: &str, stage: &str) {
 /// dwords are not where the layout says), as is a layout parameter of another
 /// kind.
 pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> Option<HostShader> {
+    // A replacement is DXIL, which the Vulkan host cannot take ([`untranslated`] says so).
+    if crate::host::on_vulkan() {
+        return None;
+    }
     let file = file(hash, stage)?;
     let f = file.interface.as_ref()?;
     let refuse = |why: String| {
@@ -1142,11 +1174,13 @@ pub fn counts() -> [u64; 3] {
 pub(crate) fn report() {
     let [replaced, refused, untranslated] = counts();
     let without_translation = WITHOUT.load(Relaxed);
+    let not_on_vulkan = NOT_ON_VULKAN.load(Relaxed);
     tracing::debug!(
         replaced,
         without_translation,
         refused,
         untranslated,
+        not_on_vulkan,
         "shader replacements since the start: programs replaced, of which without a translation (an interface \
          from the layout), files refused (when the folder was read or at the program's first use), files for \
          programs that do not translate"
