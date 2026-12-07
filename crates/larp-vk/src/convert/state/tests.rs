@@ -590,8 +590,9 @@ fn heap_samplers_read_their_border_from_the_union_the_flag_names() {
     let s = sampler(&SamplerDesc::from(&d));
     same!(s.border_color, vk::BorderColor::FLOAT_OPAQUE_WHITE);
     assert!(s.unnormalized);
-    // Linear mips and a LOD range: not a sampler Vulkan makes unnormalised.
+    // Linear mips: not a sampler Vulkan makes unnormalised.
     assert!(!s.unnormalized_valid());
+    assert_eq!((s.min_lod, s.max_lod), (F32(0.0), F32(0.0)));
     d.Filter = D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT;
     let s = sampler(&SamplerDesc::from(&d));
     assert!(s.unnormalized_valid());
