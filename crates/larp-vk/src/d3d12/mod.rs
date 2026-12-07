@@ -69,6 +69,7 @@ pub mod object;
 pub mod pso;
 pub mod query;
 pub mod queue;
+pub mod raytracing;
 pub mod resource;
 pub mod root;
 pub mod swapchain;

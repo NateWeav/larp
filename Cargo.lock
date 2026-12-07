@@ -415,8 +415,10 @@ dependencies = [
  "larp-shader",
  "larp-tracy",
  "larp-vk",
+ "naga",
  "tracing",
  "windows",
+ "windows-core",
  "windows-sys",
  "zlib-rs",
 ]

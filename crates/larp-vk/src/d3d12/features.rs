@@ -7,8 +7,11 @@
 //! on a guess. Some answers depend on parts of the host still to come
 //! (pipelines, textures); those say what the device offers, as the part
 //! will use it. Where D3D12 would need a Vulkan extension the device is
-//! not made with, the answer is no: ray tracing (`OPTIONS5`) needs
-//! ray-tracing pipelines, which are not asked for.
+//! not made with, the answer is no. Ray tracing (`OPTIONS5`) is tier 1.1
+//! where [`crate::d3d12::raytracing`] is offered: acceleration structures
+//! and inline ray queries; state objects and `DispatchRays` (ray-tracing
+//! pipelines, which the device is not made with) are not implemented, and
+//! `larp-gpu` uses neither.
 
 use ash::vk;
 use windows::Win32::Foundation::E_INVALIDARG;
@@ -44,6 +47,9 @@ pub struct Facts {
     pub gpu_upload: bool,
     /// Reserved buffers ([`crate::d3d12::core::Core::sparse`]).
     pub reserved: bool,
+    /// Acceleration structures and ray queries
+    /// ([`crate::d3d12::raytracing::Raytracing`]).
+    pub raytracing: bool,
 }
 
 /// What a format supports, `None` for one the device has no format for.
@@ -244,8 +250,15 @@ pub fn answer(
         D3D12_FEATURE_D3D12_OPTIONS5 => {
             fill(data, size, |o: &mut D3D12_FEATURE_DATA_D3D12_OPTIONS5| {
                 *o = D3D12_FEATURE_DATA_D3D12_OPTIONS5 {
-                    RaytracingTier: D3D12_RAYTRACING_TIER_NOT_SUPPORTED,
-                    ..Default::default()
+                    RaytracingTier: if facts.raytracing {
+                        D3D12_RAYTRACING_TIER_1_1
+                    } else {
+                        D3D12_RAYTRACING_TIER_NOT_SUPPORTED
+                    },
+                    // Render passes are not made here; tier 3 tiled
+                    // resources are not claimed (`OPTIONS`).
+                    RenderPassesTier: D3D12_RENDER_PASS_TIER_0,
+                    SRVOnlyTiledResourceTier3: b(false),
                 };
                 Ok(())
             })
@@ -446,7 +459,29 @@ mod tests {
             cache_coherent_uma: false,
             gpu_upload: true,
             reserved: true,
+            raytracing: false,
         }
+    }
+
+    #[test]
+    fn ray_tracing_is_tier_1_1_where_the_device_has_structures_and_ray_queries() {
+        let ask5 = |raytracing| {
+            ask_of(
+                &Facts {
+                    raytracing,
+                    ..facts()
+                },
+                D3D12_FEATURE_D3D12_OPTIONS5,
+                D3D12_FEATURE_DATA_D3D12_OPTIONS5::default(),
+            )
+            .unwrap()
+        };
+        assert_eq!(ask5(true).RaytracingTier, D3D12_RAYTRACING_TIER_1_1);
+        assert_eq!(
+            ask5(false).RaytracingTier,
+            D3D12_RAYTRACING_TIER_NOT_SUPPORTED
+        );
+        assert_eq!(ask5(true).RenderPassesTier, D3D12_RENDER_PASS_TIER_0);
     }
 
     fn ask<T: Default>(feature: D3D12_FEATURE, t: T) -> Result<T, HRESULT> {

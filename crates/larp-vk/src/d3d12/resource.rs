@@ -38,8 +38,12 @@ enum Place {
         heap: ComObject<Heap>,
     },
     /// Tiles bound to heaps, which it holds while it may be bound to them.
+    /// `structures`: a buffer that holds ray-tracing structures, whose
+    /// tiles not mapped are bound to the device's filler tile
+    /// ([`crate::d3d12::raytracing`]).
     Reserved {
         heaps: Mutex<Vec<ComObject<Heap>>>,
+        structures: bool,
     },
 }
 
@@ -457,10 +461,13 @@ impl Resource {
 
     /// A reserved buffer: an address range with no memory until tiles of
     /// heaps are bound to it (`UpdateTileMappings`). Needs sparse binding
-    /// with 64 KiB pages ([`Core::sparse`]).
+    /// with 64 KiB pages ([`Core::sparse`]). `structures`: one that is to
+    /// hold ray-tracing structures, which Vulkan does not allow on a buffer
+    /// with sparse residency: made as [`crate::d3d12::raytracing`] says.
     pub fn reserved(
         device: &ComObject<Device>,
         desc: &D3D12_RESOURCE_DESC1,
+        structures: bool,
     ) -> windows_core::Result<Self> {
         if !is_buffer(desc)? {
             return stub!("ID3D12Device::CreateReservedResource of a texture");
@@ -469,7 +476,12 @@ impl Resource {
         if core.sparse.is_none() {
             return Err(E_INVALIDARG.into());
         }
-        let (buffer, _) = core.make_buffer(desc.Width.next_multiple_of(TILE), true)?;
+        let width = desc.Width.next_multiple_of(TILE);
+        let structures = structures && device.raytracing.is_some();
+        let buffer = match &device.raytracing {
+            Some(rt) if structures => rt.reserved_buffer(width)?,
+            _ => core.make_buffer(width, true)?.0,
+        };
         Ok(Self::new(
             device,
             desc,
@@ -477,8 +489,21 @@ impl Resource {
             std::ptr::null_mut(),
             Place::Reserved {
                 heaps: Mutex::default(),
+                structures,
             },
         ))
+    }
+
+    /// Where a tile mapped to NULL is bound: the filler tile for a reserved
+    /// buffer of structures ([`crate::d3d12::raytracing`]), nothing for the
+    /// others.
+    pub fn null_tile(&self) -> Option<vk::DeviceMemory> {
+        match &self.place {
+            Place::Reserved {
+                structures: true, ..
+            } => self.device.raytracing.as_ref()?.filler(),
+            _ => None,
+        }
     }
 
     /// Whether this is a reserved buffer.
@@ -488,7 +513,7 @@ impl Resource {
 
     /// Holds `heap` while the buffer may have tiles of it.
     pub fn holds(&self, heap: &ComObject<Heap>) {
-        if let Place::Reserved { heaps } = &self.place {
+        if let Place::Reserved { heaps, .. } = &self.place {
             let mut heaps = heaps.lock().unwrap_or_else(|e| e.into_inner());
             if !heaps.iter().any(|h| h.raw == heap.raw) {
                 heaps.push(heap.clone());
@@ -614,10 +639,16 @@ impl Drop for Resource {
             None => (vk::Image::null(), Vec::new()),
         };
         crate::d3d12::query::addresses::forget(&core.vk, self.address, buffer);
+        // Structures on the buffer go with it, before it.
+        let structures = self
+            .device
+            .raytracing
+            .as_ref()
+            .and_then(|rt| rt.forget(buffer));
         let (memory, heaps) = match &mut self.place {
             Place::Committed { memory, .. } => (memory.take(), Vec::new()),
             Place::Placed { heap } => (None, vec![heap.clone()]),
-            Place::Reserved { heaps } => (
+            Place::Reserved { heaps, .. } => (
                 None,
                 std::mem::take(heaps.get_mut().unwrap_or_else(|e| e.into_inner())),
             ),
@@ -629,6 +660,9 @@ impl Drop for Resource {
         // The buffer, then its memory, then its private data, then the
         // heaps it lies in: the order D3D12 releases them in.
         core.retire(move |device| {
+            if let Some(s) = structures {
+                s.destroy();
+            }
             // SAFETY: nothing submitted uses them any more.
             unsafe {
                 for v in texel_views {

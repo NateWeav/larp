@@ -11,20 +11,40 @@
 // 4 pyramid down (farthest valid child), 5 pyramid up (holes take the parent), 6 resolve at the picture's size;
 // 7 the title's interface put back over a frame generated from pictures without it (crate::mvfg::interface).
 
-cbuffer Constants : register(b0)
-{
-    uint2 rsz;      // the size of B's motion and depth in use (render pixels)
-    uint2 rszA;     // A's
-    uint2 osz;      // the picture's size
-    float2 vscale;  // B's motion vectors to render pixels
-    float2 vscaleA; // A's
-    float t;        // this generated frame's time, 0 (A) to 1 (B)
-    uint level;     // passes 4 and 5: the finer level of the two
-    uint flags;
-    float nearp;    // the near and far plane distances
-    float farp;
-    uint pad0;
-};
+// The root signature (crate::mvfg, Shared::new): the constants, then one table of t0-t5, u0, u1, u2-u8 (the levels)
+// and u9, and the static sampler s0. Declared through crate::shaders' larp.hlsli, for either host.
+#define CONSTANTS_MEMBERS \
+    LARP_MEMBER(uint2, rsz)      /* the size of B's motion and depth in use (render pixels) */ \
+    LARP_MEMBER(uint2, rszA)     /* A's */ \
+    LARP_MEMBER(uint2, osz)      /* the picture's size */ \
+    LARP_MEMBER(float2, vscale)  /* B's motion vectors to render pixels */ \
+    LARP_MEMBER(float2, vscaleA) /* A's */ \
+    LARP_MEMBER(float, t)        /* this generated frame's time, 0 (A) to 1 (B) */ \
+    LARP_MEMBER(uint, level)     /* passes 4 and 5: the finer level of the two */ \
+    LARP_MEMBER(uint, flags) \
+    LARP_MEMBER(float, nearp)    /* the near and far plane distances */ \
+    LARP_MEMBER(float, farp) \
+    LARP_MEMBER(uint, pad0)
+#define VIEWS \
+    LARP_ONE(views, Texture2D<float4>, frameA, t0, 0, sampled_float4) \
+    LARP_ONE(views, Texture2D<float4>, frameB, t1, 1, sampled_float4) \
+    LARP_ONE(views, Texture2D<float4>, depthB, t2, 2, sampled_float4) \
+    LARP_ONE(views, Texture2D<float4>, mvB, t3, 3, sampled_float4) \
+    LARP_ONE(views, Texture2D<float4>, depthA, t4, 4, sampled_float4) \
+    LARP_ONE(views, Texture2D<float4>, mvA, t5, 5, sampled_float4) \
+    LARP_ONE(views, RWTexture2D<float4>, dil, u0, 6, storage_float4) \
+    LARP_ONE(views, RWBuffer<uint>, keys, u1, 7, texels_r32ui) \
+    LARP_MANY(views, RWTexture2D<float4>, lvl, 7, u2, 8, storage_float4) \
+    LARP_ONE(views, RWTexture2D<float4>, outImg, u9, 15, storage_float4)
+#define ROOT \
+    LARP_CONSTANTS(Constants, b0, CONSTANTS_MEMBERS) \
+    LARP_TABLE(views, VIEWS) \
+    LARP_SAMPLER(linearClamp, s0, 0)
+LARP_HEAP(Texture2D<float4>, sampled_float4, SAMPLED_IMAGE)
+LARP_HEAP(RWTexture2D<float4>, storage_float4, STORAGE_IMAGE)
+// keys is reached by atomics (passes 2 and 3).
+LARP_HEAP_FORMAT(RWBuffer<uint>, texels_r32ui, STORAGE_TEXEL_BUFFER, "r32ui")
+LARP_ROOT(ROOT)
 
 // flags
 #define F_DEPTH_INVERTED 1u
@@ -37,18 +57,6 @@ cbuffer Constants : register(b0)
 #define F_NOBOTH 128u
 #define F_MVFLIP 256u  // the title's vectors point the other way
 #define F_NOFRINGE 0x80000000u
-
-Texture2D<float4> frameA : register(t0);
-Texture2D<float4> frameB : register(t1);
-Texture2D<float4> depthB : register(t2);
-Texture2D<float4> mvB : register(t3);
-Texture2D<float4> depthA : register(t4);
-Texture2D<float4> mvA : register(t5);
-RWTexture2D<float4> dil : register(u0);
-RWBuffer<uint> keys : register(u1);
-RWTexture2D<float4> lvl[7] : register(u2);
-RWTexture2D<float4> outImg : register(u9);
-SamplerState linearClamp : register(s0);
 
 float rz_of(float d) { return (flags & F_DEPTH_INVERTED) != 0u ? d : 1.0 - d; }
 float meters(float rz)
@@ -133,7 +141,7 @@ float2 mA(int2 q) { return mv_of(mvA, clamp(q, int2(0, 0), int2(rszA) - 1), vsca
     if (o.x >= int(rsz.x) || o.y >= int(rsz.y))
         return;
     keys[uint(o.y) * rsz.x + uint(o.x)] = 0u;
-    lvl[0][o] = float4(0.0, 0.0, 0.0, 0.0);
+    LARP_INDEX(lvl, 0)[o] = float4(0.0, 0.0, 0.0, 0.0);
 }
 #elif PASS == 2 || PASS == 3 // ---------------- scatter: B's texels to their place at time t ----------------
 void splat(float2 pos, uint key, float4 v)
@@ -150,7 +158,7 @@ void splat(float2 pos, uint key, float4 v)
         InterlockedMax(keys[i], key, was);
 #else
         if (keys[i] == key)
-            lvl[0][q] = v;
+            LARP_INDEX(lvl, 0)[q] = v;
 #endif
     }
 }
@@ -177,8 +185,8 @@ void splat(float2 pos, uint key, float4 v)
 [numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID)
 {
     uint sw, sh, dw, dh;
-    lvl[level].GetDimensions(sw, sh);
-    lvl[level + 1].GetDimensions(dw, dh);
+    LARP_INDEX(lvl, level).GetDimensions(sw, sh);
+    LARP_INDEX(lvl, level + 1).GetDimensions(dw, dh);
     const int2 o = int2(id.xy);
     if (o.x >= int(dw) || o.y >= int(dh))
         return;
@@ -189,29 +197,29 @@ void splat(float2 pos, uint key, float4 v)
         const int2 q = o * 2 + int2(j & 1, j >> 1);
         if (q.x >= int(sw) || q.y >= int(sh))
             continue;
-        const float4 v = lvl[level][q];
+        const float4 v = LARP_INDEX(lvl, level)[q];
         if (v.w > 0.5 && v.z < bd)
         {
             bd = v.z;
             best = v;
         }
     }
-    lvl[level + 1][o] = best;
+    LARP_INDEX(lvl, level + 1)[o] = best;
 }
 #elif PASS == 5 // ---------------- pyramid up: a hole takes its parent ----------------
 [numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID)
 {
     uint fw, fh, pw, ph;
-    lvl[level].GetDimensions(fw, fh);
-    lvl[level + 1].GetDimensions(pw, ph);
+    LARP_INDEX(lvl, level).GetDimensions(fw, fh);
+    LARP_INDEX(lvl, level + 1).GetDimensions(pw, ph);
     const int2 o = int2(id.xy);
     if (o.x >= int(fw) || o.y >= int(fh))
         return;
-    if (lvl[level][o].w > 0.5)
+    if (LARP_INDEX(lvl, level)[o].w > 0.5)
         return;
-    const float4 p = lvl[level + 1][min(o / 2, int2(pw, ph) - 1)];
+    const float4 p = LARP_INDEX(lvl, level + 1)[min(o / 2, int2(pw, ph) - 1)];
     if (p.w > 0.5)
-        lvl[level][o] = float4(p.xyz, 1.0);
+        LARP_INDEX(lvl, level)[o] = float4(p.xyz, 1.0);
 }
 #elif PASS == 6 // ---------------- resolve: the generated frame at time t ----------------
 // Colors are worked on in "8-bit units", 0..255 of a display encoding (as stored for the title's 8-bit pictures, PQ
@@ -271,7 +279,7 @@ bool near_edge(bool inA_, int2 q, float zP)
     const float2 sc = float2(osz) / float2(rsz);
     const float2 scA = float2(osz) / float2(rszA);
     const int2 r = clamp(int2(float2(p) / sc), int2(0, 0), int2(rsz) - 1);
-    float4 v = lvl[0][r];
+    float4 v = LARP_INDEX(lvl, 0)[r];
     // no motion found at any pyramid level (a band wider than the coarsest cell where the scene enters the frame while
     // turning): B's own motion here
     if (v.w < 0.5)
