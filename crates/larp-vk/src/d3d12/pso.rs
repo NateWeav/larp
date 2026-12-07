@@ -485,7 +485,7 @@ pub fn spirv_words(slot: &str, bytes: &[u8]) -> Result<Vec<u32>> {
         );
     }
     ensure!(
-        bytes.len() >= 20 && bytes.len() % 4 == 0,
+        bytes.len() >= 20 && bytes.len().is_multiple_of(4),
         "the {slot} bytecode is {} bytes: not a SPIR-V module",
         bytes.len()
     );
