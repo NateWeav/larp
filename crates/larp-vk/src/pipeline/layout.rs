@@ -77,29 +77,6 @@ impl Default for HeapCapacity {
     }
 }
 
-impl HeapCapacity {
-    /// What tier 3 hardware's D3D12 drivers take beyond the portable
-    /// million (an AMD RDNA4 driver makes a shader-visible heap of 2^21
-    /// views): the layer then keeps the title's whole heap, which is over
-    /// a million views. [`Heaps::new`] falls back to [`Default`] where the
-    /// device cannot lay that many out.
-    pub const WIDE: HeapCapacity = HeapCapacity {
-        views: 1 << 21,
-        samplers: 2048,
-    };
-}
-
-/// The kinds of the view heap's one mutable binding with descriptor
-/// buffers (acceleration structures added where the driver takes them).
-const BUFFER_KINDS: [vk::DescriptorType; 6] = [
-    vk::DescriptorType::SAMPLED_IMAGE,
-    vk::DescriptorType::STORAGE_IMAGE,
-    vk::DescriptorType::UNIFORM_TEXEL_BUFFER,
-    vk::DescriptorType::STORAGE_TEXEL_BUFFER,
-    vk::DescriptorType::UNIFORM_BUFFER,
-    vk::DescriptorType::STORAGE_BUFFER,
-];
-
 /// Where acceleration structures lie in the view heap.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AccelerationHeap {
@@ -198,26 +175,6 @@ impl Heaps {
             DescriptorMode::Buffer => vk::DescriptorSetLayoutCreateFlags::DESCRIPTOR_BUFFER_EXT,
             DescriptorMode::Classic => vk::DescriptorSetLayoutCreateFlags::empty(),
         };
-        // More views than the portable million only where the one mutable
-        // binding of that many is laid out (descriptor buffers): classic
-        // sets of that many per kind are not asked for.
-        let portable = HeapCapacity::default();
-        let capacity = if capacity.views > portable.views
-            && !(mode == DescriptorMode::Buffer
-                && layout_supported(raw, set_flags, &BUFFER_KINDS, capacity.views))
-        {
-            tracing::info!(
-                asked = capacity.views,
-                views = portable.views,
-                "vulkan heaps: the view heap holds the portable count, the device lays out no more"
-            );
-            HeapCapacity {
-                views: portable.views,
-                ..capacity
-            }
-        } else {
-            capacity
-        };
         let empty = match make_layout(raw, set_flags, &[], &[], None) {
             Ok(l) => l,
             Err(e) => return fail(&made, e),
@@ -232,7 +189,14 @@ impl Heaps {
         let mut set_layouts = [vk::DescriptorSetLayout::null(); 8];
         match mode {
             DescriptorMode::Buffer => {
-                let base = BUFFER_KINDS;
+                let base = [
+                    vk::DescriptorType::SAMPLED_IMAGE,
+                    vk::DescriptorType::STORAGE_IMAGE,
+                    vk::DescriptorType::UNIFORM_TEXEL_BUFFER,
+                    vk::DescriptorType::STORAGE_TEXEL_BUFFER,
+                    vk::DescriptorType::UNIFORM_BUFFER,
+                    vk::DescriptorType::STORAGE_BUFFER,
+                ];
                 let mut types = base.to_vec();
                 // Acceleration structures in the mutable list where the
                 // driver takes them: no VUID of

@@ -196,9 +196,6 @@ impl Core {
             crate::pipeline::EngineOptions {
                 pipelines_dir: options.pipelines_dir.clone(),
                 capture: options.capture,
-                // As many views as a tier 3 card's D3D12 driver takes,
-                // where the device lays them out.
-                heap_capacity: crate::pipeline::layout::HeapCapacity::WIDE,
                 ..Default::default()
             },
         )
