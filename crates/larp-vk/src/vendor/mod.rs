@@ -25,6 +25,11 @@
 //! those features are the host's to enable, and it enables every one the
 //! SDKs below read.
 //!
+//! **Afterwards** ([`interop`]): the `VkImage`, `VkBuffer`,
+//! `VkCommandBuffer`, `VkQueue` and `VkSwapchainKHR` behind the D3D12
+//! objects `larp-gpu` holds, the bracket a list's command buffer is lent
+//! out in, and the layouts of D3D12's and FidelityFX's resource states.
+//!
 //! **AMD** ([`amd`]): FidelityFX (`amd::fidelityfx`, with
 //! [`amd::ffx_device_context`] for `ffxCreateBackendVKDesc`) and Anti-Lag 2
 //! ([`amd::AntiLag`]).
@@ -54,6 +59,7 @@
 //!   request here), beside [`crate::Device::fault_report`].
 
 pub mod amd;
+pub mod interop;
 
 use std::ffi::{CStr, CString};
 

@@ -26,6 +26,7 @@
 //! | [`pso::PipelineState`] | `ID3D12PipelineState` |
 //! | [`query::QueryHeap`] | `ID3D12QueryHeap` |
 //! | [`indirect::CommandSignature`] | `ID3D12CommandSignature` |
+//! | [`swapchain::SwapChain`] | `IDXGISwapChain` .. `IDXGISwapChain4` ([`create_swap_chain`]) |
 //!
 //! Every one has `ID3D12Object` from [`object::Base`] (name, private
 //! data) and, but the device, `ID3D12DeviceChild` from
@@ -59,6 +60,7 @@ pub mod device;
 pub mod draw;
 pub mod features;
 pub mod fence;
+pub mod foreign;
 pub mod indirect;
 pub mod layout;
 pub mod list;
@@ -69,10 +71,13 @@ pub mod query;
 pub mod queue;
 pub mod resource;
 pub mod root;
+pub mod swapchain;
 pub mod texture;
 pub mod texwork;
 pub mod transient;
 pub mod view;
+
+pub use swapchain::create_swap_chain;
 
 use std::sync::Arc;
 

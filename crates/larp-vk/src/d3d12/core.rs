@@ -353,7 +353,7 @@ impl Core {
     /// Notes a Vulkan error: a lost device is lost for good.
     pub fn failed(&self, r: vk::Result) -> HRESULT {
         if r == vk::Result::ERROR_DEVICE_LOST {
-            self.watch.lost.store(true, Ordering::Release);
+            self.watch.lose();
             self.watch.wake();
         }
         hresult(r)
@@ -679,6 +679,19 @@ impl Watch {
         let _ = unsafe { self.vk.raw().signal_semaphore(&info) };
     }
 
+    /// The device was lost: every wait ends and everything is due. The
+    /// first to see it says what the driver knows of why
+    /// (`VK_EXT_device_fault`, [`crate::Device::fault_report`]), once: the
+    /// driver keeps the report only until the device is destroyed.
+    fn lose(&self) {
+        if !self.lost.swap(true, Ordering::AcqRel) {
+            tracing::error!(
+                report = %self.vk.fault_report(),
+                "d3d12 on vulkan: the device was lost"
+            );
+        }
+    }
+
     fn add(&self, f: impl FnOnce(&mut Items)) {
         f(&mut self.items());
         self.wake();
@@ -701,7 +714,7 @@ impl Watch {
                     now >= v
                 }
                 Err(_) => {
-                    self.lost.store(true, Ordering::Release);
+                    self.lose();
                     true
                 }
             }
@@ -786,7 +799,7 @@ impl Watch {
             // watcher's live as long as the thread, the fences are held.
             if let Err(e) = unsafe { self.vk.raw().wait_semaphores(&info, u64::MAX) } {
                 tracing::error!(error = ?e, "vulkan d3d12: the watcher's wait failed; the device is lost");
-                self.lost.store(true, Ordering::Release);
+                self.lose();
             }
             drop(held);
         }

@@ -1995,3 +1995,64 @@ fn mesh_draws_direct_and_indirect_with_and_without_a_count() {
         );
     });
 }
+
+#[test]
+fn a_foreign_pass_between_two_draws_ends_the_scope_and_every_state_is_set_again() {
+    use larp_vk::ash::vk;
+    use larp_vk::vendor::interop;
+    const SIZE: (u32, u32) = (16, 16);
+    let (vs, ps) = (colored_vs(), colored_ps());
+    on_vulkan_alone(|device| {
+        let vk_device = larp_vk::vendor::vulkan_device(&device).expect("our device");
+        let rs = ia_root(&device);
+        let pso = Pso {
+            vs: Some(&vs),
+            ps: Some(&ps),
+            input: colored_input(),
+            ..Default::default()
+        }
+        .make(&device, Host::Vulkan, &rs)
+        .expect("a pipeline");
+        let t = render_target(&device, DXGI_FORMAT_R8G8B8A8_UNORM, SIZE, 1);
+        let views = rtvs(&device, &[&t]);
+        let mut geometry = quad(-1.0, 1.0, 0.0, -1.0, 0.5, RED);
+        geometry.extend(quad(0.0, 1.0, 1.0, -1.0, 0.5, GREEN));
+        let (_vb, vb) = vertices(&device, &geometry);
+        // SAFETY: live objects.
+        let image = drawn(&device, |list| unsafe {
+            clear(list, &views, CLEAR);
+            list.SetGraphicsRootSignature(&rs);
+            list.SetPipelineState(&pso);
+            whole(list, SIZE);
+            ia(list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, &vb);
+            list.OMSetRenderTargets(1, Some(&views.handles[0]), false, None);
+            list.DrawInstanced(6, 1, 0, 0);
+            // Someone else's commands set state of their own (and record
+            // a barrier, which may not be inside a rendering scope).
+            let command = interop::begin_commands(list).expect("the list's command buffer");
+            let raw = vk_device.raw();
+            raw.cmd_set_viewport_with_count(
+                command,
+                &[vk::Viewport {
+                    x: 15.0,
+                    y: 15.0,
+                    width: 1.0,
+                    height: 1.0,
+                    min_depth: 0.0,
+                    max_depth: 1.0,
+                }],
+            );
+            raw.cmd_set_scissor_with_count(command, &[vk::Rect2D::default()]);
+            raw.cmd_set_primitive_topology(command, vk::PrimitiveTopology::POINT_LIST);
+            raw.cmd_bind_vertex_buffers2(command, 0, &[vk::Buffer::null()], &[0], None, None);
+            interop::end_commands(list).expect("handed back");
+            // Nothing set again by the list: its state must hold.
+            list.DrawInstanced(6, 1, 6, 0);
+            read_target(&device, list, &t)
+        })
+        .pixels();
+        assert_eq!(px(&image, 16, 0, 0), [255, 0, 0, 255], "the draw before");
+        assert_eq!(px(&image, 16, 15, 15), [0, 255, 0, 255], "the draw after");
+        assert_eq!(px(&image, 16, 8, 8), [0, 255, 0, 255]);
+    });
+}
