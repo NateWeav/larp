@@ -99,4 +99,4 @@ pub(crate) fn blob_bytes(blob: &windows::Win32::Graphics::Direct3D::ID3DBlob) ->
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
