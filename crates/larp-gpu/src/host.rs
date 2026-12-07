@@ -14454,10 +14454,20 @@ impl Host {
             };
             // With Streamline's frame generation: through its factory proxy
             // and on its queue proxy, so the swap chain is its proxy.
-            let proxied = crate::slfg::swap_chain_factory(&factory).map(|(proxy, queue)| {
-                proxy.CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None).and_then(|s| s.cast::<IDXGISwapChain3>())
-            });
+            let proxied = if on_vulkan() {
+                None
+            } else {
+                crate::slfg::swap_chain_factory(&factory).map(|(proxy, queue)| {
+                    proxy.CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None).and_then(|s| s.cast::<IDXGISwapChain3>())
+                })
+            };
             let swap_chain = match proxied {
+                // The Vulkan host's own: DXGI cannot make one for its queue.
+                // Its parent is a real DXGI factory, so the calls through
+                // it below are the system's.
+                None if on_vulkan() => {
+                    larp_vk::d3d12::create_swap_chain(&self.queues[crate::queues::GRAPHICS], hwnd, &desc)?
+                }
                 Some(Ok(swap_chain)) => {
                     crate::slfg::swap_chain_made(true, None);
                     swap_chain
