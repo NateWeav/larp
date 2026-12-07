@@ -46,6 +46,7 @@ use windows_core::{ComObject, HRESULT, Interface, Ref, implement};
 
 use crate::d3d12::bind::{Binder, Held};
 use crate::d3d12::core::Core;
+use crate::d3d12::crumbs::Recorder;
 use crate::d3d12::device::Device;
 use crate::d3d12::draw::{End, ScopeCounts, Scopes};
 use crate::d3d12::exclusive::Exclusive;
@@ -260,6 +261,9 @@ pub(crate) struct ListState {
     held: Held,
     /// Queries and labels ([`crate::d3d12::query`]).
     queries: ListQueryState,
+    /// The breadcrumbs of the recording ([`crate::d3d12::crumbs`]), where
+    /// the device keeps them.
+    crumbs: Option<Recorder>,
 }
 
 /// What a queue submits of a closed list.
@@ -283,6 +287,8 @@ pub(crate) struct Open<'a> {
     pub queries: &'a mut ListQueryState,
     /// The first error of the recording, which `Close` answers.
     pub error: &'a mut Option<HRESULT>,
+    pub crumbs: &'a mut Option<Recorder>,
+    pub core: &'a Core,
 }
 
 impl Open<'_> {
@@ -295,6 +301,48 @@ impl Open<'_> {
     pub fn fail(&mut self, e: HRESULT) {
         self.error.get_or_insert(e);
     }
+
+    /// Numbers the command about to be recorded for the breadcrumbs
+    /// ([`crate::d3d12::crumbs`]): `what` it is, and for a draw or a
+    /// dispatch (`args`: at the graphics bind point or not) the pipeline
+    /// and root arguments it runs with. Nothing where they are off.
+    #[inline]
+    pub fn mark(&mut self, what: &'static str, args: Option<bool>) {
+        let Some(r) = self.crumbs.as_mut() else {
+            return;
+        };
+        let (Some(crumbs), Some(marker)) =
+            (self.core.crumbs.as_ref(), self.core.vk.buffer_marker())
+        else {
+            return;
+        };
+        let args = args.map(|graphics| self.binder.crumb_args(graphics));
+        let pipeline = if args.is_some() {
+            self.binder.pipeline
+        } else {
+            None
+        };
+        let outside = (!self.scopes.is_open()).then_some(self.device);
+        r.mark(crumbs, marker, self.command, what, pipeline, args, outside);
+    }
+}
+
+/// The name of what `why` ends a scope for, as the breadcrumbs number
+/// it; `None` for what reads nothing a shader names (barriers, state,
+/// markers).
+fn crumb_name(why: End) -> Option<&'static str> {
+    Some(match why {
+        End::Copy => "a copy",
+        End::Clear => "a clear",
+        End::Resolve => "a resolve",
+        End::Query => "a query",
+        End::Dispatch => "Dispatch",
+        End::RayTracing => "ray-tracing work",
+        End::Foreign => "a vendor library's or the host's own commands",
+        End::Barrier | End::Targets | End::Pipeline | End::State | End::Close | End::Marker => {
+            return None;
+        }
+    })
 }
 
 /// `ID3D12GraphicsCommandList`.
@@ -481,6 +529,7 @@ impl List {
                 binder: Binder::default(),
                 held: Held::default(),
                 queries: ListQueryState::default(),
+                crumbs: None,
             }),
             closed: Mutex::new(None),
         })
@@ -524,6 +573,7 @@ impl List {
             binder,
             held,
             queries,
+            crumbs,
             ..
         } = &mut *s;
         let r = current.as_ref().expect("an open list records");
@@ -537,6 +587,8 @@ impl List {
             held,
             queries,
             error,
+            crumbs,
+            core: &self.device.core,
         }))
     }
 
@@ -545,6 +597,11 @@ impl List {
     pub(crate) fn record_open<R>(&self, why: End, f: impl FnOnce(&mut Open<'_>) -> R) -> Option<R> {
         self.with_open(|o| {
             o.end_scope(why);
+            if o.crumbs.is_some()
+                && let Some(what) = crumb_name(why)
+            {
+                o.mark(what, (why == End::Dispatch).then_some(false));
+            }
             f(o)
         })
     }
@@ -607,6 +664,10 @@ impl List {
         let initial = state.as_ref().and_then(|p| s.held.hold(p));
         s.binder = Binder::new(&s.held, initial);
         s.queries = ListQueryState::default();
+        if let Some(c) = self.device.core.crumbs.as_ref() {
+            let hint = s.crumbs.as_ref().map_or(0, |r| r.hint);
+            s.crumbs = Some(c.recorder(hint));
+        }
         Ok(())
     }
 
@@ -624,6 +685,8 @@ impl List {
             textures,
             scopes,
             queries,
+            crumbs,
+            held,
             ..
         } = &mut *s;
         let r = current.as_ref().expect("an open list records");
@@ -631,6 +694,25 @@ impl List {
         let summary = textures.close();
         queries.close(&self.device.core.vk, r.command);
         full_barrier(device, r.command, true);
+        let core = &self.device.core;
+        if let (Some(rec), Some(c), Some(marker)) = (
+            crumbs.as_mut(),
+            core.crumbs.as_ref(),
+            core.vk.buffer_marker(),
+        ) {
+            rec.close(c, marker, r.command);
+            rec.hint = rec.marks.len();
+            c.keep(
+                rec.slot,
+                crate::d3d12::crumbs::Trail {
+                    list: self.base.name(),
+                    marks: std::mem::take(&mut rec.marks),
+                    texts: std::mem::take(&mut rec.texts),
+                    args: std::mem::take(&mut rec.args),
+                    pipelines: held.labels(),
+                },
+            );
+        }
         // SAFETY: recording, its pool held by this list's recording.
         let ended = unsafe { device.end_command_buffer(r.command) };
         r.pool.end_recording();

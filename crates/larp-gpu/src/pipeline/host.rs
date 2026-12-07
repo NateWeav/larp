@@ -816,7 +816,7 @@ impl HostPipeline {
                 }
             };
             tracing::trace!(?shaders, "host pipeline: made");
-            crate::host::name(&pso, || format!("{shaders:?}"));
+            crate::host::name_pipeline(&pso, || format!("{shaders:?}"));
             return Some(HostPipeline {
                 compute: true,
                 mesh: false,
@@ -878,7 +878,7 @@ impl HostPipeline {
                 }
             };
             tracing::trace!(?shaders, "host mesh pipeline: made");
-            crate::host::name(&pso, || format!("{shaders:?}"));
+            crate::host::name_pipeline(&pso, || format!("{shaders:?}"));
             return Some(HostPipeline {
                 compute: false,
                 mesh: true,
@@ -1008,7 +1008,7 @@ impl HostPipeline {
             }
         };
         tracing::trace!(?shaders, "host pipeline: made");
-        crate::host::name(&pso, || format!("{shaders:?}"));
+        crate::host::name_pipeline(&pso, || format!("{shaders:?}"));
         tracing::trace!(
             ?shaders,
             depth = ?g.depth,

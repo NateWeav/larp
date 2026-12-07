@@ -742,11 +742,25 @@ pub struct PipelineState {
     /// A draw with it was skipped for its render targets, and said so
     /// ([`crate::d3d12::draw`]): once per pipeline state.
     pub(crate) skipped: std::sync::atomic::AtomicBool,
+    /// Its name as the breadcrumbs keep it ([`PipelineState::label`]).
+    label: std::sync::OnceLock<Arc<str>>,
 }
 
 impl PipelineState {
     pub fn pipeline(&self) -> &Pipeline {
         self.pipeline.as_ref().expect("taken only by drop")
+    }
+
+    /// Its name (`SetName`; the layer names a pipeline state by the
+    /// title's shaders in it), read once it has one and shared after:
+    /// what a list's breadcrumbs keep of it ([`crate::d3d12::crumbs`]),
+    /// a reference count rather than a string per list.
+    pub fn label(&self) -> Option<Arc<str>> {
+        if let Some(l) = self.label.get() {
+            return Some(l.clone());
+        }
+        let name: Arc<str> = self.base.name()?.into();
+        Some(self.label.get_or_init(|| name).clone())
     }
 }
 
@@ -873,6 +887,7 @@ impl Device_Impl {
             dynamic_depth_bias: d.flags.0 & D3D12_PIPELINE_STATE_FLAG_DYNAMIC_DEPTH_BIAS.0 != 0,
             blob: blob(&self.core.vk.adapter.identity, &description),
             skipped: Default::default(),
+            label: Default::default(),
         }
     }
 

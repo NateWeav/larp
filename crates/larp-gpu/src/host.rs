@@ -854,6 +854,22 @@ pub(crate) fn vk_validation_on() -> bool {
     *ON.get_or_init(|| larp_core::switch::on("LARP_VK_VALIDATION"))
 }
 
+/// `LARP_VK_BREADCRUMBS`: how much the Vulkan host keeps of what its lists
+/// did, for the report of a lost device (`larp_vk::d3d12::crumbs`): on by
+/// default, `0` off, `args` with each draw's and dispatch's root arguments,
+/// `serial` also one command at a time in flight. Read once per run; no
+/// effect on D3D12.
+pub(crate) fn vk_breadcrumbs() -> larp_vk::d3d12::crumbs::Level {
+    static LEVEL: OnceLock<larp_vk::d3d12::crumbs::Level> = OnceLock::new();
+    *LEVEL.get_or_init(|| match std::env::var("LARP_VK_BREADCRUMBS") {
+        Err(_) => larp_vk::d3d12::crumbs::Level::default(),
+        Ok(text) => larp_vk::d3d12::crumbs::Level::parse(&text).unwrap_or_else(|| {
+            tracing::warn!(value = %text, "LARP_VK_BREADCRUMBS: not a known value (0, 1, args, serial): on");
+            larp_vk::d3d12::crumbs::Level::default()
+        }),
+    })
+}
+
 /// `LARP_D3D12_GBV`: whether GPU-based validation is asked for, which acts
 /// only with the debug layer on ([`d3d12_debug_on`]). Read once per run.
 pub(crate) fn d3d12_gbv_on() -> bool {
@@ -2415,6 +2431,7 @@ fn create_vulkan_device() -> windows::core::Result<ID3D12Device> {
             pipelines_dir: pipelines_dir.clone(),
             capture,
             requirements: larp_vk::vendor::amd::all(),
+            breadcrumbs: vk_breadcrumbs(),
         };
         let device = match larp_vk::d3d12::create_device(&options) {
             Ok(device) => device,
@@ -3221,6 +3238,21 @@ pub(crate) fn names_on() -> bool {
     *ON.get_or_init(|| {
         dred_on() || aftermath_wanted() || std::env::var_os("LARP_NAME_OBJECTS").is_some()
     })
+}
+
+/// Names a host pipeline state ([`name`]), and on the Vulkan host with its
+/// breadcrumbs on always: they name the pipelines of the commands a lost
+/// device stopped in by these names (the title's shaders), one name per
+/// pipeline state made.
+pub(crate) fn name_pipeline(pso: &impl Interface, text: impl FnOnce() -> String) {
+    if !names_on() && on_vulkan() && vk_breadcrumbs() != larp_vk::d3d12::crumbs::Level::Off {
+        if let Ok(object) = pso.cast::<ID3D12Object>() {
+            // SAFETY: a plain call on a live object.
+            let _ = unsafe { object.SetName(&windows::core::HSTRING::from(text())) };
+        }
+        return;
+    }
+    name(pso, text);
 }
 
 /// Names a host object for such a report ([`names_on`]).
@@ -10405,8 +10437,8 @@ impl Host {
     /// lists that never started, the pipelines they bind).
     fn removal_data(&self, runs: &[&HostList]) -> String {
         // The Vulkan host's own account of a lost device, in place of D3D12's.
-        if let Some(vk) = larp_vk::vendor::vulkan_device(&self.device) {
-            return format!("; device-removed data (VK_EXT_device_fault): {}", vk.fault_report());
+        if let Some(report) = larp_vk::d3d12::crumbs::loss_report(&self.device) {
+            return format!("; device-removed data (VK_EXT_device_fault and the host's breadcrumbs): {report}");
         }
         let Ok(dred) = self.device.cast::<ID3D12DeviceRemovedExtendedData1>() else {
             // vkd3d-proton has only the settings, as stubs: no data.

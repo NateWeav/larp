@@ -55,6 +55,7 @@
 pub mod bind;
 mod convert24;
 pub mod core;
+pub mod crumbs;
 pub mod descriptor;
 pub mod device;
 pub mod draw;
@@ -108,6 +109,10 @@ pub struct Options {
     /// What vendor SDKs need of the instance and device
     /// ([`crate::vendor`]), each item where offered.
     pub requirements: crate::vendor::Requirements,
+    /// How much the breadcrumbs keep of what the lists did, for the
+    /// report of a lost device ([`crumbs`]); on by default where the
+    /// device has `VK_AMD_buffer_marker`.
+    pub breadcrumbs: crumbs::Level,
 }
 
 /// A D3D12 device on Vulkan: the instance, the adapter, the Vulkan device

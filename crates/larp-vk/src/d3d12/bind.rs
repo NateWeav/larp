@@ -195,6 +195,12 @@ impl Held {
         &self.list[i as usize]
     }
 
+    /// The names of the states held, by index ([`PipelineState::label`]):
+    /// what a list's breadcrumbs keep of them at `Close`.
+    pub fn labels(&self) -> Vec<Option<Arc<str>>> {
+        self.list.iter().map(|p| p.label()).collect()
+    }
+
     /// The recording is over: every state let go.
     pub fn clear(&mut self) {
         self.list.clear();
@@ -244,6 +250,9 @@ pub struct Point {
     pub values: Vec<Value>,
     /// The values changed since the last push.
     dirty: bool,
+    /// One higher at every change of the values: the breadcrumbs keep a
+    /// snapshot of them only when it moved ([`crate::d3d12::crumbs`]).
+    pub(crate) version: u32,
     /// What the command buffer has bound at this point.
     bound_pipeline: vk::Pipeline,
     bound_layout: vk::PipelineLayout,
@@ -278,6 +287,7 @@ impl Point {
         self.values.resize(root.params.len(), Value::Unset);
         self.root = Some(root.clone());
         self.dirty = true;
+        self.version = self.version.wrapping_add(1);
     }
 
     fn param(&self, index: u32) -> Result<Param> {
@@ -293,6 +303,7 @@ impl Point {
         if *slot != value {
             *slot = value;
             self.dirty = true;
+            self.version = self.version.wrapping_add(1);
         }
     }
 
@@ -316,6 +327,7 @@ impl Point {
                 if part != src {
                     part.copy_from_slice(src);
                     self.dirty = true;
+                    self.version = self.version.wrapping_add(1);
                 }
             }
             _ => {
@@ -323,6 +335,7 @@ impl Point {
                 now[first as usize..end].copy_from_slice(src);
                 *slot = Value::Constants(now);
                 self.dirty = true;
+                self.version = self.version.wrapping_add(1);
             }
         }
         Ok(())
@@ -511,6 +524,20 @@ pub struct Binder {
 }
 
 impl Binder {
+    /// What the breadcrumbs keep of a command at `kind`'s bind point
+    /// ([`crate::d3d12::crumbs::Recorder::mark`]): the point's index
+    /// (compute 0, graphics 1), the version of its values, the values,
+    /// and where the view heap set starts.
+    pub(crate) fn crumb_args(&self, graphics: bool) -> (usize, u32, &[Value], u64) {
+        let point = if graphics {
+            &self.graphics
+        } else {
+            &self.compute
+        };
+        let heap = self.heaps.views.as_ref().map_or(0, |(_, b)| b.gpu_start);
+        (usize::from(graphics), point.version, &point.values, heap)
+    }
+
     /// The state of a list reset with `initial` (or `ClearState`).
     pub fn new(held: &Held, initial: Option<u32>) -> Self {
         let mut b = Self::default();

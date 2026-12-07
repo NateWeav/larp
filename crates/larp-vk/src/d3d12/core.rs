@@ -128,6 +128,8 @@ struct Watch {
     stop: AtomicBool,
     /// The device was lost: every wait ends and everything is due.
     lost: AtomicBool,
+    /// The breadcrumbs, read when the device is lost ([`Watch::lose`]).
+    crumbs: std::sync::OnceLock<Arc<crate::d3d12::crumbs::Crumbs>>,
 }
 
 /// Memory waiting to be filled with zeros ([`Core::zero`]).
@@ -180,6 +182,10 @@ pub struct Core {
     /// The rendering scopes of every list closed so far
     /// ([`crate::d3d12::draw::scope_counts`]).
     pub scopes: Mutex<crate::d3d12::draw::ScopeCounts>,
+    /// Where the lists were when the device is lost
+    /// ([`crate::d3d12::crumbs`]); `None` where they are off or the device
+    /// has no `VK_AMD_buffer_marker`.
+    pub crumbs: Option<Arc<crate::d3d12::crumbs::Crumbs>>,
 }
 
 /// A new timeline semaphore at `initial`.
@@ -245,6 +251,7 @@ impl Core {
             items: Mutex::default(),
             stop: AtomicBool::new(false),
             lost: AtomicBool::new(false),
+            crumbs: std::sync::OnceLock::new(),
             vk: vk.clone(),
         });
         let pool_info = vk::CommandPoolCreateInfo::default()
@@ -276,6 +283,7 @@ impl Core {
             zeroing: Mutex::new(zeroing),
             zero_timeline,
             scopes: Mutex::default(),
+            crumbs: None,
         };
         let mut families = Vec::new();
         let info = core.buffer_info(1 << 16, false, &mut families);
@@ -303,6 +311,19 @@ impl Core {
             if page != 0 && (1 << 16) % page == 0 {
                 core.sparse = Some(needs.memory_requirements.memory_type_bits);
             }
+        }
+        core.crumbs = crate::d3d12::crumbs::Crumbs::new(&core, options.breadcrumbs).map(Arc::new);
+        match &core.crumbs {
+            Some(c) => {
+                let _ = watch.crumbs.set(c.clone());
+                tracing::info!(level = ?c.level, "d3d12 on vulkan: breadcrumbs on (VK_AMD_buffer_marker)");
+            }
+            None if options.breadcrumbs != crate::d3d12::crumbs::Level::Off => {
+                tracing::info!(
+                    "d3d12 on vulkan: no breadcrumbs: the device has no VK_AMD_buffer_marker"
+                );
+            }
+            None => {}
         }
         let thread = std::thread::Builder::new()
             .name("vulkan d3d12 watcher".into())
@@ -656,6 +677,10 @@ impl Drop for Core {
                 (d.run)(device);
             }
         }
+        if let Some(c) = self.crumbs.take() {
+            // SAFETY: the device is idle: no marker is still to be written.
+            unsafe { c.destroy(device) };
+        }
         let z = self.zeroing.get_mut().unwrap_or_else(|e| e.into_inner());
         // SAFETY: the device is idle and nothing else holds these.
         unsafe {
@@ -702,6 +727,10 @@ impl Watch {
         if !self.lost.swap(true, Ordering::AcqRel) {
             tracing::error!(
                 report = %self.vk.fault_report(),
+                breadcrumbs = %self.crumbs.get().map_or_else(
+                    || "off".to_owned(),
+                    |c| c.report(&|a| crate::d3d12::crumbs::where_is(&self.vk, a))
+                ),
                 "d3d12 on vulkan: the device was lost"
             );
         }

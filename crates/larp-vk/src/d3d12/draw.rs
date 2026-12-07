@@ -1561,6 +1561,7 @@ impl List {
         let core = &self.device.core;
         let functions = &self.device.draws;
         self.with_open(|o| {
+            o.mark(what, Some(true));
             let b = &mut *o.binder;
             let drawn = if b.ready & shape.bit() != 0 && o.scopes.is_open() {
                 // Nothing set since a draw of this shape readied the

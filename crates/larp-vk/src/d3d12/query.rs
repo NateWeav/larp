@@ -561,13 +561,20 @@ impl List {
 
     /// `SetMarker`: a label in the command buffer.
     pub(crate) fn set_marker(&self, metadata: u32, data: *const core::ffi::c_void, size: u32) {
-        let Some(utils) = self.device.core.vk.debug_utils() else {
+        let utils = self.device.core.vk.debug_utils();
+        if utils.is_none() && self.device.core.crumbs.is_none() {
             return;
-        };
-        let text = label(&marker_text(metadata, marker_bytes(data, size)));
+        }
+        let plain = marker_text(metadata, marker_bytes(data, size));
+        let text = label(&plain);
         // Labels may be recorded inside a rendering scope (no command of
         // `VK_EXT_debug_utils` has a render-pass rule): one open stays.
         self.with_open(|o| {
+            // The breadcrumbs name the commands after it by it.
+            if let Some(r) = o.crumbs.as_mut() {
+                r.text(plain);
+            }
+            let Some(utils) = utils else { return };
             o.scopes.kept(End::Marker);
             let info = vk::DebugUtilsLabelEXT::default().label_name(&text);
             // SAFETY: recording; the label lives across the call.
@@ -577,14 +584,20 @@ impl List {
 
     /// `BeginEvent`: a label begun in the command buffer.
     pub(crate) fn begin_event(&self, metadata: u32, data: *const core::ffi::c_void, size: u32) {
-        let Some(utils) = self.device.core.vk.debug_utils() else {
+        let utils = self.device.core.vk.debug_utils();
+        if utils.is_none() && self.device.core.crumbs.is_none() {
             return;
-        };
-        let text = label(&marker_text(metadata, marker_bytes(data, size)));
+        }
+        let plain = marker_text(metadata, marker_bytes(data, size));
+        let text = label(&plain);
         // A label begun in a scope may end outside it, and the other way
         // round: VUID-vkCmdEndDebugUtilsLabelEXT-commandBuffer-01912 asks
         // only for a label begun before on the queue.
         self.with_open(|o| {
+            if let Some(r) = o.crumbs.as_mut() {
+                r.text(plain);
+            }
+            let Some(utils) = utils else { return };
             o.scopes.kept(End::Marker);
             let info = vk::DebugUtilsLabelEXT::default().label_name(&text);
             // SAFETY: recording; the label lives across the call.
