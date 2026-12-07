@@ -190,6 +190,9 @@ fn permutations_made_whole_and_fast_linked_from_libraries() {
         let (made, took) = make(&engine, &descs);
         let returned = took.as_secs_f64() * 1e3;
         let began = Instant::now();
+        for p in &made {
+            engine.wanted(p);
+        }
         engine.wait_optimised();
         let behind = began.elapsed().as_secs_f64() * 1e3;
         let c = engine.counts();

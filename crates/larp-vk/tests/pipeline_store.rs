@@ -119,6 +119,9 @@ fn make_all(engine: &Engine, salt: u32) -> Vec<Pipeline> {
         .iter()
         .map(|d| engine.graphics(d).unwrap())
         .collect();
+    for p in &made {
+        engine.wanted(p);
+    }
     engine.wait_optimised();
     engine.flush();
     made

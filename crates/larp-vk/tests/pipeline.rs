@@ -260,6 +260,12 @@ fn permutations_share_their_libraries_and_draw_alike_fast_linked_optimised_and_w
         .iter()
         .map(|p| render(&gpu, &fast, p, p.first_handle(), &vb))
         .collect();
+    // Nothing optimised behind before something asks to draw.
+    fast.wait_optimised();
+    assert_eq!(fast.counts().optimised.n(), 0);
+    for p in &pipelines {
+        fast.wanted(p);
+    }
     fast.wait_optimised();
     let c = fast.counts();
     assert_eq!(c.optimised.n(), links.len() as u64);

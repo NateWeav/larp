@@ -17,9 +17,13 @@
 //!
 //! * `FastLink`: the libraries are linked without link-time optimisation
 //!   on the calling thread, which returns at once with a pipeline that
-//!   draws; a link with optimisation is queued for low-priority workers
-//!   and replaces it when made ([`Pipeline::handle`] gives the best one
-//!   at the moment it is asked). The fast-linked pipeline is kept until
+//!   draws; a link with optimisation is made by low-priority workers once
+//!   something asks to draw with it ([`Engine::wanted`]: a title's
+//!   warm-up makes pipelines it may never draw with, and their optimised
+//!   links were most of its CPU time) and replaces it when made
+//!   ([`Pipeline::handle`] gives the best one at the moment it is asked).
+//!   At most [`QUEUED`] links wait; past that the oldest request is let
+//!   go, to be made when its pipeline is asked for again. The fast-linked pipeline is kept until
 //!   the last [`Pipeline`] sharing it is dropped: a command buffer
 //!   recorded before the swap may still use it, and a D3D12 pipeline
 //!   state is only released by its owner once nothing in flight uses it,
@@ -36,7 +40,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::ffi::CStr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::thread::JoinHandle;
 use std::time::Instant;
@@ -55,6 +59,9 @@ use crate::caps::LinkMode;
 use crate::device::Device;
 
 const MAIN: &CStr = c"main";
+
+/// The most optimised links waiting to be made ([`Engine::wanted`]).
+pub const QUEUED: usize = 1024;
 
 /// How an engine is made. The defaults follow the device.
 #[derive(Clone, Debug, Default)]
@@ -309,6 +316,7 @@ struct Counters {
     whole: Outcomes,
     compute: Outcomes,
     shared_computes: AtomicU64,
+    optimise_dropped: AtomicU64,
     refused: AtomicU64,
 }
 
@@ -327,8 +335,11 @@ pub struct Counts {
     pub shared_links: u64,
     /// Links without optimisation (`FastLink`).
     pub fast_links: Count,
-    /// Optimised links made behind the fast ones (`FastLink`).
+    /// Optimised links made behind the fast ones (`FastLink`), of the
+    /// pipelines something asked to draw with ([`Engine::wanted`]).
     pub optimised: Made,
+    /// Requests for an optimised link let go with [`QUEUED`] waiting.
+    pub optimise_dropped: u64,
     /// Optimised links on the calling thread (`Libraries`).
     pub inline_links: Made,
     /// Whole graphics pipelines (`Whole`).
@@ -632,10 +643,6 @@ impl Engine {
         s.counts.pipelines.fetch_add(1, Relaxed);
         if shared {
             s.counts.shared_links.fetch_add(1, Relaxed);
-        } else if s.mode == LinkMode::FastLink {
-            let mut queue = s.queue.lock().unwrap_or_else(|e| e.into_inner());
-            queue.jobs.push_back(Arc::downgrade(&linked));
-            s.work.notify_one();
         }
         Ok(Pipeline {
             inner: Arc::new(Inner {
@@ -846,6 +853,35 @@ impl Engine {
         Ok(())
     }
 
+    /// Something will draw with `pipeline`: its optimised link is made
+    /// behind (`FastLink`), once. Nothing for another mode, a compute
+    /// pipeline, or one asked for already (a relaxed load then).
+    pub fn wanted(&self, pipeline: &Pipeline) {
+        let s = &self.shared;
+        let Kind::Graphics { linked, .. } = &pipeline.inner.kind else {
+            return;
+        };
+        if s.mode != LinkMode::FastLink
+            || self.workers.is_empty()
+            || linked.queued.load(Relaxed)
+            || linked.queued.swap(true, Relaxed)
+        {
+            return;
+        }
+        let mut queue = s.queue.lock().unwrap_or_else(|e| e.into_inner());
+        if queue.jobs.len() >= QUEUED
+            && let Some(oldest) = queue.jobs.pop_front()
+        {
+            // Asked for again when its pipeline is.
+            if let Some(l) = oldest.upgrade() {
+                l.queued.store(false, Relaxed);
+            }
+            s.counts.optimise_dropped.fetch_add(1, Relaxed);
+        }
+        queue.jobs.push_back(Arc::downgrade(linked));
+        s.work.notify_one();
+    }
+
     /// Waits until every optimised link queued so far is made.
     pub fn wait_optimised(&self) {
         let s = &self.shared;
@@ -882,6 +918,7 @@ impl Engine {
             whole: c.whole.get(),
             compute: c.compute.get(),
             shared_computes: c.shared_computes.load(Relaxed),
+            optimise_dropped: c.optimise_dropped.load(Relaxed),
             refused: c.refused.load(Relaxed),
             store: self.shared.store.counts(),
         }
@@ -1112,6 +1149,7 @@ impl Shared {
             current: AtomicU64::new(raw.as_raw()),
             first: raw,
             optimised: Mutex::new(vk::Pipeline::null()),
+            queued: AtomicBool::new(false),
             parts,
             libraries,
             layout,
@@ -1657,6 +1695,8 @@ struct Linked {
     first: vk::Pipeline,
     /// The optimised link once made (`FastLink`).
     optimised: Mutex<vk::Pipeline>,
+    /// Its optimised link was asked for ([`Engine::wanted`]).
+    queued: AtomicBool,
     parts: Parts,
     libraries: Vec<Arc<Library>>,
     layout: Arc<PipelineLayout>,

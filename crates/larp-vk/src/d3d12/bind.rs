@@ -178,7 +178,13 @@ impl Held {
             return Some(i);
         }
         let i = self.list.len() as u32;
-        self.list.push(pso::of(pso)?);
+        let p = pso::of(pso)?;
+        // A list sets it: something draws with it, its optimised link is
+        // worth making (`crate::pipeline::Engine::wanted`).
+        if p.kind != Kind::Compute {
+            p.device.core.engine.wanted(p.pipeline());
+        }
+        self.list.push(p);
         self.index.insert(key, i);
         Some(i)
     }
