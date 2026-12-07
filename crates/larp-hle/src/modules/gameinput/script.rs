@@ -10,6 +10,8 @@
 //! ```text
 //! <when> <what>
 //! <when>: <seconds>s since the process started | f<frame> (frames begun)
+//!         | +<seconds>s since the title got its input (the hold during
+//!           the pipeline warm-up ended), however long the warm-up took
 //! <what>: press <button> [<ms>]   down, held <ms> (150), up
 //!         down <button> | up <button>
 //!         stick <l|r> <x> <y>     -1 to 1, up positive; held until the
@@ -53,6 +55,11 @@ const PRESS: Duration = Duration::from_millis(150);
 enum When {
     Seconds(Duration),
     Frame(u64),
+    /// After the title got its input (`larp_gpu::pipeline::holding_input`
+    /// turned false): a script for a first run's screens does not depend on
+    /// how long the warm-up before them took, which varies by minutes with
+    /// the machine's load.
+    Input(Duration),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -91,22 +98,30 @@ impl fmt::Display for What {
     }
 }
 
+fn seconds(word: &str) -> Option<Duration> {
+    word.strip_suffix('s')?
+        .parse::<f64>()
+        .ok()
+        .filter(|s| *s >= 0.0)
+        .and_then(|s| Duration::try_from_secs_f64(s).ok())
+}
+
 fn when(word: &str) -> Result<When, String> {
-    if let Some(frame) = word.strip_prefix('f') {
+    if let Some(after) = word.strip_prefix('+') {
+        seconds(after)
+            .map(When::Input)
+            .ok_or_else(|| format!("bad time after input `{word}`"))
+    } else if let Some(frame) = word.strip_prefix('f') {
         frame
             .parse()
             .map(When::Frame)
             .map_err(|_| format!("bad frame `{word}`"))
-    } else if let Some(seconds) = word.strip_suffix('s') {
-        seconds
-            .parse::<f64>()
-            .ok()
-            .filter(|s| *s >= 0.0)
-            .and_then(|s| Duration::try_from_secs_f64(s).ok())
+    } else if word.ends_with('s') {
+        seconds(word)
             .map(When::Seconds)
             .ok_or_else(|| format!("bad time `{word}`"))
     } else {
-        Err(format!("`{word}` is no time (`<seconds>s` or `f<frame>`)"))
+        Err(format!("`{word}` is no time (`<seconds>s`, `f<frame>` or `+<seconds>s`)"))
     }
 }
 
@@ -182,6 +197,11 @@ mod parse_tests {
         assert_eq!(steps[0].when, When::Seconds(Duration::from_secs(1)));
         assert_eq!(steps[0].what, What::Press(X, Duration::from_millis(150)));
         assert_eq!(steps[1].when, When::Frame(10));
+        let after = parse("+2.5s press X
+").expect("a time after input is read");
+        assert_eq!(after[0].when, When::Input(Duration::from_millis(2500)));
+        assert!(parse("+s press X
+").is_err());
         // A bad line is still named by its number.
         assert_eq!(parse("\u{FEFF}1s press X\nnope\n").unwrap_err().0, 2);
     }
@@ -191,6 +211,12 @@ mod parse_tests {
 struct Scripted {
     host: Box<dyn Source>,
     started: Instant,
+    /// Whether the hold of the title's input during the warm-up has been
+    /// seen: it starts at the title's first pipeline, seconds after the
+    /// script does, so its end is a release seen after it.
+    held: bool,
+    /// When the title got its input ([`When::Input`]), once it has.
+    input: Option<Instant>,
     /// Steps still to happen, in file order.
     pending: Vec<Step>,
     buttons: u32,
@@ -216,11 +242,20 @@ impl Scripted {
         if self.pending.is_empty() {
             return;
         }
+        if self.input.is_none() {
+            let holding = larp_gpu::pipeline::holding_input();
+            self.held |= holding;
+            if self.held && !holding {
+                self.input = Some(now);
+            }
+        }
         let elapsed = now.saturating_duration_since(self.started);
         let frame = larp_gpu::frame::current();
+        let input = self.input;
         let due = |s: &Step| match s.when {
             When::Seconds(at) => elapsed >= at,
             When::Frame(at) => frame >= at,
+            When::Input(at) => input.is_some_and(|t| now.saturating_duration_since(t) >= at),
         };
         let (due, left): (Vec<Step>, Vec<Step>) =
             std::mem::take(&mut self.pending).into_iter().partition(due);
@@ -355,6 +390,8 @@ pub(super) fn wrap(host: Box<dyn Source>) -> Box<dyn Source> {
             Box::new(Scripted {
                 host,
                 started,
+                held: false,
+                input: None,
                 pending: steps,
                 buttons: 0,
                 releases: Vec::new(),
@@ -391,6 +428,8 @@ mod tests {
         Scripted {
             host: Box::new(NoPad),
             started: Instant::now(),
+            held: false,
+            input: None,
             pending: parse(text).unwrap(),
             buttons: 0,
             releases: Vec::new(),
@@ -415,5 +454,29 @@ mod tests {
         std::thread::sleep(Duration::from_millis(20));
         s.advance();
         assert_eq!(s.buttons & B, B);
+    }
+
+    #[test]
+    fn a_step_after_input_waits_for_the_title_to_get_its_input() {
+        let mut s = scripted("+0.05s press A 10000
+");
+        // Input came long ago: the step is late by a long way and happens.
+        s.input = Some(Instant::now() - Duration::from_secs(60));
+        s.advance();
+        assert_eq!(s.buttons & A, A);
+
+        // No hold seen yet (the title has made no pipeline): no input either.
+        let mut s = scripted("+0s press A
+");
+        s.advance();
+        assert_eq!((s.buttons & A, s.input), (0, None));
+
+        // Input just came: the step waits its time from then.
+        let mut s = scripted("+30s press A
+");
+        s.input = Some(Instant::now());
+        s.advance();
+        assert_eq!(s.buttons & A, 0);
+        assert_eq!(s.pending.len(), 1);
     }
 }
