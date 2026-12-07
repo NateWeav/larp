@@ -128,7 +128,9 @@ fn when(word: &str) -> Result<When, String> {
             .map(When::Seconds)
             .ok_or_else(|| format!("bad time `{word}`"))
     } else {
-        Err(format!("`{word}` is no time (`<seconds>s`, `f<frame>` or `+<seconds>s`)"))
+        Err(format!(
+            "`{word}` is no time (`<seconds>s`, `f<frame>` or `+<seconds>s`)"
+        ))
     }
 }
 
@@ -204,11 +206,9 @@ mod parse_tests {
         assert_eq!(steps[0].when, When::Seconds(Duration::from_secs(1)));
         assert_eq!(steps[0].what, What::Press(X, Duration::from_millis(150)));
         assert_eq!(steps[1].when, When::Frame(10));
-        let after = parse("+2.5s press X
-").expect("a time after input is read");
+        let after = parse("+2.5s press X\n").expect("a time after input is read");
         assert_eq!(after[0].when, When::Input(Duration::from_millis(2500)));
-        assert!(parse("+s press X
-").is_err());
+        assert!(parse("+s press X\n").is_err());
         // A bad line is still named by its number.
         assert_eq!(parse("\u{FEFF}1s press X\nnope\n").unwrap_err().0, 2);
     }
@@ -438,7 +438,11 @@ pub(super) fn wrap(host: Box<dyn Source>) -> Box<dyn Source> {
             // Only whole lines were taken: a last line still being written
             // is read when its end comes.
             let whole = text.rfind('\n').map_or(0, |i| i + 1);
-            let steps = if whole == text.len() { steps } else { parse(&text[..whole]).unwrap_or(steps) };
+            let steps = if whole == text.len() {
+                steps
+            } else {
+                parse(&text[..whole]).unwrap_or(steps)
+            };
             let started = process_start();
             tracing::info!(
                 path = %path.display(),
@@ -523,22 +527,19 @@ mod tests {
 
     #[test]
     fn a_step_after_input_waits_for_the_title_to_get_its_input() {
-        let mut s = scripted("+0.05s press A 10000
-");
+        let mut s = scripted("+0.05s press A 10000\n");
         // Input came long ago: the step is late by a long way and happens.
         s.input = Some(Instant::now() - Duration::from_secs(60));
         s.advance();
         assert_eq!(s.buttons & A, A);
 
         // No hold seen yet (the title has made no pipeline): no input either.
-        let mut s = scripted("+0s press A
-");
+        let mut s = scripted("+0s press A\n");
         s.advance();
         assert_eq!((s.buttons & A, s.input), (0, None));
 
         // Input just came: the step waits its time from then.
-        let mut s = scripted("+30s press A
-");
+        let mut s = scripted("+30s press A\n");
         s.input = Some(Instant::now());
         s.advance();
         assert_eq!(s.buttons & A, 0);
@@ -558,11 +559,18 @@ mod tests {
             checked: Instant::now() - Follow::EVERY,
         });
         // A bad whole line, a good one, and half a line still being written.
-        let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
         std::io::Write::write_all(&mut f, b"nope\n0s press A 10000\n0s pre").unwrap();
         s.advance();
         assert_eq!(s.buttons & A, A);
-        assert_eq!(s.pending.len(), 1, "the first step waits, the half line is not read yet");
+        assert_eq!(
+            s.pending.len(),
+            1,
+            "the first step waits, the half line is not read yet"
+        );
         std::io::Write::write_all(&mut f, b"ss X 10000\n").unwrap();
         s.follow.as_mut().unwrap().checked = Instant::now() - Follow::EVERY;
         s.advance();
