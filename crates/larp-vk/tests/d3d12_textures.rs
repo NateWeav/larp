@@ -1507,3 +1507,58 @@ fn barriers_on_a_3d_target_name_its_slices_alike_with_and_without_maintenance9()
         assert!(warned.is_empty(), "{warned:#?}");
     });
 }
+
+/// D3D12 copies between a texture made for depth and one made for colour
+/// when both are of one typeless format (the title copies its
+/// `R16_TYPELESS` shadow maps between the two that way). Vulkan copies
+/// images of one aspect kind only, so these go through a buffer: every
+/// texel must come out as it went in, whole and by subresource.
+#[test]
+fn copies_between_depth_and_colour_textures_of_one_format_keep_every_texel() {
+    for (format, width, height, layers) in [
+        (DXGI_FORMAT_R16_TYPELESS, 24, 16, 6),
+        (DXGI_FORMAT_R32_TYPELESS, 20, 12, 1),
+    ] {
+        let colour = tex(T2, width, height, layers, 1, format, NONE);
+        let depth = tex(T2, width, height, layers, 1, format, DS);
+        let results = run(|_, device| {
+            let src = texture(device, &colour, D3D12_RESOURCE_STATE_COPY_DEST, None);
+            let sent = round_trip(device, &src, &colour);
+            let d = texture(device, &depth, D3D12_RESOURCE_STATE_COPY_DEST, None);
+            let got = rgba_after(
+                device,
+                &colour,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                None,
+                |l, back| {
+                    // SAFETY: an open list; both textures live and of one shape.
+                    unsafe { l.CopyResource(&d, &src) };
+                    transition(
+                        l,
+                        &d,
+                        D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    );
+                    for i in 0..subresources(&colour) {
+                        copy_region(l, at_sub(back, i), (0, 0, 0), at_sub(&d, i), None);
+                    }
+                    transition(
+                        l,
+                        back,
+                        D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    );
+                },
+            );
+            assert!(
+                got == sent,
+                "format {}: colour to depth and back changed the texels",
+                format.0
+            );
+            got
+        });
+        same_bytes(&format!("format {} through depth", format.0), &results);
+    }
+}

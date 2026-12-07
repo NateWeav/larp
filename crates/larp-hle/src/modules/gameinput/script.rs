@@ -10,6 +10,8 @@
 //! ```text
 //! <when> <what>
 //! <when>: <seconds>s since the process started | f<frame> (frames begun)
+//!         | +<seconds>s since the title got its input (the hold during
+//!           the pipeline warm-up ended), however long the warm-up took
 //! <what>: press <button> [<ms>]   down, held <ms> (150), up
 //!         down <button> | up <button>
 //!         stick <l|r> <x> <y>     -1 to 1, up positive; held until the
@@ -21,8 +23,15 @@
 //! RIGHT_SHOULDER, LEFT_STICK, RIGHT_STICK (any case). Each step happens
 //! once, at the first poll at or after its moment; steps due at the same
 //! poll happen in file order. A bad line refuses the whole script.
+//!
+//! Lines added to the file while the title runs are read within a quarter
+//! of a second and played too (`0s press A` at once), so a run can be
+//! driven step by step from what its pictures show; a bad added line is
+//! skipped with a warning.
 
 use std::fmt;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use super::{
@@ -53,6 +62,11 @@ const PRESS: Duration = Duration::from_millis(150);
 enum When {
     Seconds(Duration),
     Frame(u64),
+    /// After the title got its input (`larp_gpu::pipeline::holding_input`
+    /// turned false): a script for a first run's screens does not depend on
+    /// how long the warm-up before them took, which varies by minutes with
+    /// the machine's load.
+    Input(Duration),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -91,22 +105,32 @@ impl fmt::Display for What {
     }
 }
 
+fn seconds(word: &str) -> Option<Duration> {
+    word.strip_suffix('s')?
+        .parse::<f64>()
+        .ok()
+        .filter(|s| *s >= 0.0)
+        .and_then(|s| Duration::try_from_secs_f64(s).ok())
+}
+
 fn when(word: &str) -> Result<When, String> {
-    if let Some(frame) = word.strip_prefix('f') {
+    if let Some(after) = word.strip_prefix('+') {
+        seconds(after)
+            .map(When::Input)
+            .ok_or_else(|| format!("bad time after input `{word}`"))
+    } else if let Some(frame) = word.strip_prefix('f') {
         frame
             .parse()
             .map(When::Frame)
             .map_err(|_| format!("bad frame `{word}`"))
-    } else if let Some(seconds) = word.strip_suffix('s') {
-        seconds
-            .parse::<f64>()
-            .ok()
-            .filter(|s| *s >= 0.0)
-            .and_then(|s| Duration::try_from_secs_f64(s).ok())
+    } else if word.ends_with('s') {
+        seconds(word)
             .map(When::Seconds)
             .ok_or_else(|| format!("bad time `{word}`"))
     } else {
-        Err(format!("`{word}` is no time (`<seconds>s` or `f<frame>`)"))
+        Err(format!(
+            "`{word}` is no time (`<seconds>s`, `f<frame>` or `+<seconds>s`)"
+        ))
     }
 }
 
@@ -182,8 +206,53 @@ mod parse_tests {
         assert_eq!(steps[0].when, When::Seconds(Duration::from_secs(1)));
         assert_eq!(steps[0].what, What::Press(X, Duration::from_millis(150)));
         assert_eq!(steps[1].when, When::Frame(10));
+        let after = parse("+2.5s press X\n").expect("a time after input is read");
+        assert_eq!(after[0].when, When::Input(Duration::from_millis(2500)));
+        assert!(parse("+s press X\n").is_err());
         // A bad line is still named by its number.
         assert_eq!(parse("\u{FEFF}1s press X\nnope\n").unwrap_err().0, 2);
+    }
+}
+
+/// The script's file, read again for lines added to it.
+struct Follow {
+    path: PathBuf,
+    /// Bytes of it taken as steps (whole lines only).
+    read: u64,
+    checked: Instant,
+}
+
+impl Follow {
+    const EVERY: Duration = Duration::from_millis(250);
+
+    /// The steps of the whole lines added since the last look; a bad one is
+    /// skipped with a warning.
+    fn added(&mut self, now: Instant) -> Vec<Step> {
+        if now.saturating_duration_since(self.checked) < Self::EVERY {
+            return Vec::new();
+        }
+        self.checked = now;
+        let mut bytes = Vec::new();
+        let read = std::fs::File::open(&self.path).and_then(|mut f| {
+            f.seek(SeekFrom::Start(self.read))?;
+            f.read_to_end(&mut bytes)
+        });
+        if read.is_err() {
+            return Vec::new();
+        }
+        let Some(end) = bytes.iter().rposition(|&b| b == b'\n') else {
+            return Vec::new();
+        };
+        self.read += end as u64 + 1;
+        let text = String::from_utf8_lossy(&bytes[..=end]);
+        let mut steps = Vec::new();
+        for line in text.lines() {
+            match parse(line) {
+                Ok(more) => steps.extend(more),
+                Err((_, e)) => tracing::warn!(line, "input script: an added line skipped: {e}"),
+            }
+        }
+        steps
     }
 }
 
@@ -191,8 +260,16 @@ mod parse_tests {
 struct Scripted {
     host: Box<dyn Source>,
     started: Instant,
+    /// Whether the hold of the title's input during the warm-up has been
+    /// seen: it starts at the title's first pipeline, seconds after the
+    /// script does, so its end is a release seen after it.
+    held: bool,
+    /// When the title got its input ([`When::Input`]), once it has.
+    input: Option<Instant>,
     /// Steps still to happen, in file order.
     pending: Vec<Step>,
+    /// The file, for lines added later (`None` in tests).
+    follow: Option<Follow>,
     buttons: u32,
     /// A press's release: when, and the button.
     releases: Vec<(Instant, u32)>,
@@ -213,14 +290,27 @@ impl Scripted {
             }
             !due
         });
+        if let Some(follow) = &mut self.follow {
+            let added = follow.added(now);
+            self.pending.extend(added);
+        }
         if self.pending.is_empty() {
             return;
         }
+        if self.input.is_none() {
+            let holding = larp_gpu::pipeline::holding_input();
+            self.held |= holding;
+            if self.held && !holding {
+                self.input = Some(now);
+            }
+        }
         let elapsed = now.saturating_duration_since(self.started);
         let frame = larp_gpu::frame::current();
+        let input = self.input;
         let due = |s: &Step| match s.when {
             When::Seconds(at) => elapsed >= at,
             When::Frame(at) => frame >= at,
+            When::Input(at) => input.is_some_and(|t| now.saturating_duration_since(t) >= at),
         };
         let (due, left): (Vec<Step>, Vec<Step>) =
             std::mem::take(&mut self.pending).into_iter().partition(due);
@@ -345,6 +435,14 @@ pub(super) fn wrap(host: Box<dyn Source>) -> Box<dyn Source> {
     };
     match parse(&text) {
         Ok(steps) => {
+            // Only whole lines were taken: a last line still being written
+            // is read when its end comes.
+            let whole = text.rfind('\n').map_or(0, |i| i + 1);
+            let steps = if whole == text.len() {
+                steps
+            } else {
+                parse(&text[..whole]).unwrap_or(steps)
+            };
             let started = process_start();
             tracing::info!(
                 path = %path.display(),
@@ -355,7 +453,14 @@ pub(super) fn wrap(host: Box<dyn Source>) -> Box<dyn Source> {
             Box::new(Scripted {
                 host,
                 started,
+                held: false,
+                input: None,
                 pending: steps,
+                follow: Some(Follow {
+                    path: path.clone(),
+                    read: whole as u64,
+                    checked: Instant::now(),
+                }),
                 buttons: 0,
                 releases: Vec::new(),
                 sticks: [None; 2],
@@ -391,7 +496,10 @@ mod tests {
         Scripted {
             host: Box::new(NoPad),
             started: Instant::now(),
+            held: false,
+            input: None,
             pending: parse(text).unwrap(),
+            follow: None,
             buttons: 0,
             releases: Vec::new(),
             sticks: [None; 2],
@@ -415,5 +523,59 @@ mod tests {
         std::thread::sleep(Duration::from_millis(20));
         s.advance();
         assert_eq!(s.buttons & B, B);
+    }
+
+    #[test]
+    fn a_step_after_input_waits_for_the_title_to_get_its_input() {
+        let mut s = scripted("+0.05s press A 10000\n");
+        // Input came long ago: the step is late by a long way and happens.
+        s.input = Some(Instant::now() - Duration::from_secs(60));
+        s.advance();
+        assert_eq!(s.buttons & A, A);
+
+        // No hold seen yet (the title has made no pipeline): no input either.
+        let mut s = scripted("+0s press A\n");
+        s.advance();
+        assert_eq!((s.buttons & A, s.input), (0, None));
+
+        // Input just came: the step waits its time from then.
+        let mut s = scripted("+30s press A\n");
+        s.input = Some(Instant::now());
+        s.advance();
+        assert_eq!(s.buttons & A, 0);
+        assert_eq!(s.pending.len(), 1);
+    }
+
+    #[test]
+    fn lines_added_to_the_file_are_played_and_a_bad_one_is_skipped() {
+        let dir = std::env::temp_dir().join(format!("larp-script-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("added.txt");
+        std::fs::write(&path, "1000s press B\n").unwrap();
+        let mut s = scripted("1000s press B\n");
+        s.follow = Some(Follow {
+            path: path.clone(),
+            read: 14,
+            checked: Instant::now() - Follow::EVERY,
+        });
+        // A bad whole line, a good one, and half a line still being written.
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        std::io::Write::write_all(&mut f, b"nope\n0s press A 10000\n0s pre").unwrap();
+        s.advance();
+        assert_eq!(s.buttons & A, A);
+        assert_eq!(
+            s.pending.len(),
+            1,
+            "the first step waits, the half line is not read yet"
+        );
+        std::io::Write::write_all(&mut f, b"ss X 10000\n").unwrap();
+        s.follow.as_mut().unwrap().checked = Instant::now() - Follow::EVERY;
+        s.advance();
+        assert_eq!(s.buttons & X, X);
+        drop(f);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -48,6 +48,7 @@ const OPS: &[(&str, u32)] = &[
     ("OpCompositeExtract", 81),
     ("OpSampledImage", 86),
     ("OpImageSampleExplicitLod", 88),
+    ("OpImageFetch", 95),
     ("OpConvertFToU", 109),
     ("OpConvertUToF", 112),
     ("OpBitcast", 124),
@@ -69,6 +70,7 @@ const OPS: &[(&str, u32)] = &[
 const CAPABILITIES: &[(&str, u32)] = &[
     ("Shader", 1),
     ("Geometry", 2),
+    ("SampledBuffer", 46),
     ("DrawParameters", 4427),
     ("ShaderNonUniform", 5301),
     ("RuntimeDescriptorArray", 5302),
