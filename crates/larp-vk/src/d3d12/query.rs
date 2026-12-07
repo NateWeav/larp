@@ -19,7 +19,8 @@
 //! VUID-vkCmdUpdateBuffer-renderpass): **the graphics part, which begins
 //! and ends rendering instances behind D3D12's back, must end the one it
 //! has open before these record** (each method here records through
-//! `List::record`, the one place to do it). A timestamp ended between two
+//! `List::record_open`, which ends it; markers and events alone are
+//! recorded inside it, labels having no render-pass rule). A timestamp ended between two
 //! draws thus splits a rendering instance; resetting a list's queries in
 //! a command buffer submitted before the list's own would avoid that, at
 //! the cost of a second command buffer per list.
@@ -57,6 +58,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows_core::{ComObject, GUID, IUnknownImpl, Interface, Ref, implement};
 
 use crate::d3d12::device::{Device, Device_Impl};
+use crate::d3d12::draw::End;
 use crate::d3d12::list::List;
 use crate::d3d12::object::{Base, arg, check_out, device_child, hand_out, stub};
 use crate::d3d12::queue::Queue;
@@ -305,7 +307,7 @@ impl List {
         let vk = &self.device.core.vk;
         let precise = !binary && vk.caps().occlusion_query_precise;
         let mut refused = false;
-        self.record_open(|o| {
+        self.record_open(End::Query, |o| {
             let (device, command, s) = (o.device, o.command, &mut *o.queries);
             if s.open.is_some() {
                 refused = true;
@@ -345,7 +347,7 @@ impl List {
         let mut ok = true;
         match kind {
             D3D12_QUERY_TYPE_OCCLUSION | D3D12_QUERY_TYPE_BINARY_OCCLUSION if heap.occlusion() => {
-                self.record_open(|o| {
+                self.record_open(End::Query, |o| {
                     let (device, command, s) = (o.device, o.command, &mut *o.queries);
                     if s.open != Some((heap.pool, index)) {
                         ok = false;
@@ -357,7 +359,7 @@ impl List {
                 });
             }
             D3D12_QUERY_TYPE_TIMESTAMP if !heap.occlusion() => {
-                self.record(|device, command, pool| {
+                self.record(End::Query, |device, command, pool| {
                     let family = pool.family;
                     let writes = core
                         .vk
@@ -443,7 +445,7 @@ impl List {
             count,
         );
         let mut refused = false;
-        self.record_open(|o| {
+        self.record_open(End::Query, |o| {
             let (device, command, pool) = (o.device, o.command, o.pool);
             if !pool.graphics {
                 // VUID-vkCmdCopyQueryPoolResults-commandBuffer-cmdpool.
@@ -518,7 +520,7 @@ impl List {
                 _ => return self.fail(E_INVALIDARG),
             }
         }
-        self.record(|device, command, _| {
+        self.record(End::Copy, |device, command, _| {
             for &(buffer, at, value, mode) in &targets {
                 let stage = match mode {
                     D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_IN => {
@@ -559,26 +561,31 @@ impl List {
 
     /// `SetMarker`: a label in the command buffer.
     pub(crate) fn set_marker(&self, metadata: u32, data: *const core::ffi::c_void, size: u32) {
-        let vk = self.device.core.vk.clone();
-        let Some(utils) = vk.debug_utils() else {
+        let Some(utils) = self.device.core.vk.debug_utils() else {
             return;
         };
         let text = label(&marker_text(metadata, marker_bytes(data, size)));
-        self.record(|_, command, _| {
+        // Labels may be recorded inside a rendering scope (no command of
+        // `VK_EXT_debug_utils` has a render-pass rule): one open stays.
+        self.with_open(|o| {
+            o.scopes.kept(End::Marker);
             let info = vk::DebugUtilsLabelEXT::default().label_name(&text);
             // SAFETY: recording; the label lives across the call.
-            unsafe { utils.cmd_insert_debug_utils_label(command, &info) };
+            unsafe { utils.cmd_insert_debug_utils_label(o.command, &info) };
         });
     }
 
     /// `BeginEvent`: a label begun in the command buffer.
     pub(crate) fn begin_event(&self, metadata: u32, data: *const core::ffi::c_void, size: u32) {
-        let vk = self.device.core.vk.clone();
-        let Some(utils) = vk.debug_utils() else {
+        let Some(utils) = self.device.core.vk.debug_utils() else {
             return;
         };
         let text = label(&marker_text(metadata, marker_bytes(data, size)));
-        self.record_open(|o| {
+        // A label begun in a scope may end outside it, and the other way
+        // round: VUID-vkCmdEndDebugUtilsLabelEXT-commandBuffer-01912 asks
+        // only for a label begun before on the queue.
+        self.with_open(|o| {
+            o.scopes.kept(End::Marker);
             let info = vk::DebugUtilsLabelEXT::default().label_name(&text);
             // SAFETY: recording; the label lives across the call.
             unsafe { utils.cmd_begin_debug_utils_label(o.command, &info) };
@@ -588,14 +595,14 @@ impl List {
 
     /// `EndEvent`: the label this list began last ends; nothing without one.
     pub(crate) fn end_event(&self) {
-        let vk = self.device.core.vk.clone();
-        let Some(utils) = vk.debug_utils() else {
+        let Some(utils) = self.device.core.vk.debug_utils() else {
             return;
         };
-        self.record_open(|o| {
+        self.with_open(|o| {
             if o.queries.labels == 0 {
                 return;
             }
+            o.scopes.kept(End::Marker);
             o.queries.labels -= 1;
             // SAFETY: recording; a label this buffer began.
             unsafe { utils.cmd_end_debug_utils_label(o.command) };
@@ -1113,7 +1120,9 @@ mod tests {
             let binary = make_binary(vk.raw()).unwrap();
             let address = buffer.GetGPUVirtualAddress();
             // The first five; the sixth is left as it is.
-            ours.record(|d, command, _| binary_to_bits(d, command, &binary, address, 5));
+            ours.record(End::Foreign, |d, command, _| {
+                binary_to_bits(d, command, &binary, address, 5)
+            });
             list.Close().unwrap();
             let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
             queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);

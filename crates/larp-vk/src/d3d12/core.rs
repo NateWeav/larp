@@ -177,6 +177,9 @@ pub struct Core {
     /// [`Zeroing::timeline`], read without its lock (which is taken
     /// before a queue's, never after).
     zero_timeline: vk::Semaphore,
+    /// The rendering scopes of every list closed so far
+    /// ([`crate::d3d12::draw::scope_counts`]).
+    pub scopes: Mutex<crate::d3d12::draw::ScopeCounts>,
 }
 
 /// A new timeline semaphore at `initial`.
@@ -261,6 +264,7 @@ impl Core {
             thread: Mutex::new(None),
             zeroing: Mutex::new(zeroing),
             zero_timeline,
+            scopes: Mutex::default(),
         };
         let mut families = Vec::new();
         let info = core.buffer_info(1 << 16, false, &mut families);

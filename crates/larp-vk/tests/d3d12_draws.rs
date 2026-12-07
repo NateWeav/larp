@@ -1350,6 +1350,220 @@ fn a_scope_interrupted_by_copies_keeps_every_pixel_drawn_before_and_after() {
     assert_eq!(px(&image, w, 15, 15), [0, 255, 0, 255]);
 }
 
+/// A transition of every subresource of `r` with `flags` (the halves of
+/// a split barrier).
+fn split(
+    list: &ID3D12GraphicsCommandList,
+    r: &ID3D12Resource,
+    before: D3D12_RESOURCE_STATES,
+    after: D3D12_RESOURCE_STATES,
+    flags: D3D12_RESOURCE_BARRIER_FLAGS,
+) {
+    let mut barrier = D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        Flags: flags,
+        ..Default::default()
+    };
+    barrier.Anonymous.Transition = std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+        pResource: std::mem::ManuallyDrop::new(Some(r.clone())),
+        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+        StateBefore: before,
+        StateAfter: after,
+    });
+    // SAFETY: a live list and resource.
+    unsafe {
+        list.ResourceBarrier(std::slice::from_ref(&barrier));
+        std::mem::ManuallyDrop::drop(&mut (*barrier.Anonymous.Transition).pResource);
+    }
+}
+
+#[test]
+fn markers_targets_set_again_and_barriers_vulkan_needs_none_of_keep_one_scope() {
+    use larp_vk::d3d12::draw::{End, list_scope_counts};
+    const SIZE: (u32, u32) = (16, 16);
+    let (vs, ps) = (colored_vs(), colored_ps());
+    let results = run(|host, device| {
+        let rs = ia_root(device);
+        let pso = Pso {
+            vs: Some(&vs),
+            ps: Some(&ps),
+            input: colored_input(),
+            ..Default::default()
+        }
+        .make(device, host, &rs)
+        .expect("a pipeline");
+        let a = render_target(device, DXGI_FORMAT_R8G8B8A8_UNORM, SIZE, 1);
+        let b = render_target(device, DXGI_FORMAT_R8G8B8A8_UNORM, SIZE, 1);
+        let views = rtvs(device, &[&a, &b]);
+        // Read by nothing; its barriers are what the test is about.
+        let sampled = texture(
+            device,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            SIZE,
+            1,
+            D3D12_RESOURCE_FLAG_NONE,
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+        );
+        let mut geometry = quad(-1.0, 1.0, 0.0, 0.0, 0.5, RED);
+        geometry.extend(quad(0.0, 1.0, 1.0, 0.0, 0.5, GREEN));
+        geometry.extend(quad(-1.0, 0.0, 0.0, -1.0, 0.5, BLUE));
+        geometry.extend(quad(0.0, 0.0, 1.0, -1.0, 0.5, WHITE));
+        let (_vb, vb) = vertices(device, &geometry);
+        let (_alloc, list) = list(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+        let text = "marker\0"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<u8>>();
+        // SAFETY: live objects; the marker's bytes live across the calls.
+        let (ra, rb) = unsafe {
+            clear(&list, &views, CLEAR);
+            list.SetGraphicsRootSignature(&rs);
+            list.SetPipelineState(&pso);
+            whole(&list, SIZE);
+            ia(&list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, &vb);
+            list.OMSetRenderTargets(1, Some(&views.handles[0]), false, None);
+            list.DrawInstanced(6, 1, 0, 0);
+            // Markers, and the same target set again.
+            list.BeginEvent(0, Some(text.as_ptr().cast()), text.len() as u32);
+            list.SetMarker(0, Some(text.as_ptr().cast()), text.len() as u32);
+            list.OMSetRenderTargets(1, Some(&views.handles[0]), false, None);
+            list.DrawInstanced(6, 1, 6, 0);
+            list.EndEvent();
+            // A transition from reads to reads, and the begin half of a
+            // split one.
+            barrier(
+                &list,
+                &sampled,
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
+                    | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            );
+            split(
+                &list,
+                &sampled,
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
+                    | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY,
+            );
+            list.DrawInstanced(6, 1, 12, 0);
+            // Another target: a scope of its own.
+            list.OMSetRenderTargets(1, Some(&views.handles[1]), false, None);
+            list.DrawInstanced(6, 1, 18, 0);
+            split(
+                &list,
+                &sampled,
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
+                    | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                D3D12_RESOURCE_BARRIER_FLAG_END_ONLY,
+            );
+            (
+                read_target(device, &list, &a),
+                read_target(device, &list, &b),
+            )
+        };
+        execute(device, &list);
+        if host == Host::Vulkan {
+            let n = list_scope_counts(&list).expect("a list of ours");
+            assert_eq!(n.begun, 2, "{n:?}");
+            assert_eq!(n.ended_by(End::Targets), 1, "{n:?}");
+            assert_eq!(n.ended_by(End::Barrier), 1, "{n:?}");
+            assert_eq!(n.ended(), 2, "{n:?}");
+            assert_eq!(n.kept_by(End::Marker), 3, "{n:?}");
+            assert_eq!(n.kept_by(End::Targets), 1, "{n:?}");
+            assert_eq!(n.kept_by(End::Barrier), 2, "{n:?}");
+        }
+        (ra.pixels(), rb.pixels())
+    });
+    let Some((a, b)) = same("draws between calls that keep a scope", &results) else {
+        return;
+    };
+    let w = SIZE.0;
+    assert_eq!(px(&a, w, 0, 0), [255, 0, 0, 255]);
+    assert_eq!(px(&a, w, 15, 0), [0, 255, 0, 255]);
+    assert_eq!(px(&a, w, 0, 15), [0, 0, 255, 255]);
+    assert_eq!(px(&a, w, 15, 15), [0, 0, 0, 0]);
+    assert_eq!(px(&b, w, 15, 15), [255, 255, 255, 255]);
+    assert_eq!(px(&b, w, 0, 0), [0, 0, 0, 0]);
+}
+
+#[test]
+fn clears_of_the_targets_drawn_to_between_draws_stay_in_the_scope_and_match() {
+    use larp_vk::d3d12::draw::{End, list_scope_counts};
+    const SIZE: (u32, u32) = (16, 16);
+    const DS: DXGI_FORMAT = DXGI_FORMAT_D32_FLOAT;
+    let (vs, ps) = (colored_vs(), colored_ps());
+    let results = run(|host, device| {
+        let rs = ia_root(device);
+        let pso = Pso {
+            vs: Some(&vs),
+            ps: Some(&ps),
+            input: colored_input(),
+            dsv: DS,
+            depth: depth_state(Some(D3D12_COMPARISON_FUNC_LESS), true, None, false),
+            ..Default::default()
+        }
+        .make(device, host, &rs)
+        .expect("a pipeline");
+        let t = render_target(device, DXGI_FORMAT_R8G8B8A8_UNORM, SIZE, 1);
+        let views = rtvs(device, &[&t]);
+        let d = depth_buffer(device, DS, SIZE);
+        let (_dh, dview) = dsv(device, &d, D3D12_DSV_FLAG_NONE);
+        let mut geometry = quad(-1.0, 1.0, 1.0, -1.0, 0.5, RED);
+        geometry.extend(quad(-1.0, 1.0, 1.0, -1.0, 0.7, GREEN));
+        let (_vb, vb) = vertices(device, &geometry);
+        let (_alloc, list) = list(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+        // SAFETY: live objects.
+        let read = unsafe {
+            clear(&list, &views, CLEAR);
+            list.ClearDepthStencilView(dview, D3D12_CLEAR_FLAG_DEPTH, 1.0, 0, None);
+            list.SetGraphicsRootSignature(&rs);
+            list.SetPipelineState(&pso);
+            whole(&list, SIZE);
+            ia(&list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, &vb);
+            list.OMSetRenderTargets(1, Some(&views.handles[0]), false, Some(&dview));
+            // Red at 0.5 everywhere.
+            list.DrawInstanced(6, 1, 0, 0);
+            // The left half's depth back to 1, a blue square on the right.
+            list.ClearDepthStencilView(
+                dview,
+                D3D12_CLEAR_FLAG_DEPTH,
+                1.0,
+                0,
+                Some(&[rect(0, 0, 8, 16)]),
+            );
+            list.ClearRenderTargetView(views.handles[0], &BLUE, Some(&[rect(10, 2, 14, 6)]));
+            // Green at 0.7: drawn on the left only.
+            list.DrawInstanced(6, 1, 6, 0);
+            read_target(device, &list, &t)
+        };
+        execute(device, &list);
+        if host == Host::Vulkan {
+            let n = list_scope_counts(&list).expect("a list of ours");
+            assert_eq!(n.begun, 1, "{n:?}");
+            assert_eq!(n.kept_by(End::Clear), 2, "{n:?}");
+            assert_eq!(n.ended(), 1, "{n:?}");
+        }
+        read.pixels()
+    });
+    let Some(image) = same("clears between draws", &results) else {
+        return;
+    };
+    let w = SIZE.0;
+    assert_eq!(
+        px(&image, w, 2, 8),
+        [0, 255, 0, 255],
+        "drawn past the cleared depth"
+    );
+    assert_eq!(
+        px(&image, w, 15, 15),
+        [255, 0, 0, 255],
+        "kept by the depth test"
+    );
+    assert_eq!(px(&image, w, 11, 3), [0, 0, 255, 255], "the cleared square");
+}
+
 /// `dst[i] = src[i]` with a root SRV and a root UAV: a block of two
 /// addresses.
 fn copy_cs() -> Code {

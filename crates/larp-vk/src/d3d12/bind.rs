@@ -60,6 +60,7 @@ use windows_core::{ComObject, Interface, Ref};
 
 use crate::convert::layout::StageLayout;
 use crate::d3d12::core::Core;
+use crate::d3d12::draw::End;
 use crate::d3d12::list::{List, Open, Pool};
 use crate::d3d12::pso::{self, PipelineState};
 use crate::d3d12::root::{self, Kind, Param, RootInfo, TableHeap};
@@ -1020,7 +1021,7 @@ impl List {
         f: impl FnOnce(&mut Binder, &Held, &Core, vk::CommandBuffer, &Pool) -> Result<()>,
     ) {
         let core = &self.device.core;
-        self.record_open(|o| {
+        self.record_open(End::Dispatch, |o| {
             o.binder.ready = 0;
             if let Err(e) = f(o.binder, o.held, core, o.command, o.pool) {
                 tracing::warn!(error = %format!("{e:#}"), "{what}: dropped");
@@ -1047,7 +1048,7 @@ impl List {
     /// has bound is bound again at the next dispatch or draw.
     pub(super) fn clear_state(&self, pso: Ref<ID3D12PipelineState>) {
         self.bind("ClearState", |o| {
-            o.end_scope();
+            o.end_scope(End::State);
             o.textures.targets = Default::default();
             let initial = match pso.as_ref() {
                 None => None,

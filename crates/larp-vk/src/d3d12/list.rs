@@ -47,7 +47,7 @@ use windows_core::{ComObject, HRESULT, Interface, Ref, implement};
 use crate::d3d12::bind::{Binder, Held};
 use crate::d3d12::core::Core;
 use crate::d3d12::device::Device;
-use crate::d3d12::draw::Scope;
+use crate::d3d12::draw::{End, ScopeCounts, Scopes};
 use crate::d3d12::exclusive::Exclusive;
 use crate::d3d12::object::{Base, device_child, stub};
 use crate::d3d12::query::ListQueryState;
@@ -250,9 +250,9 @@ pub(crate) struct ListState {
     error: Option<HRESULT>,
     /// Textures: the layouts the recording moves, the render targets.
     textures: Textures,
-    /// The rendering scope draws left open ([`crate::d3d12::draw`]): ended
-    /// by every other command before it records.
-    scope: Option<Scope>,
+    /// The rendering scope draws left open ([`crate::d3d12::draw`]), and
+    /// what the recording did with scopes.
+    scopes: Scopes,
     /// Pipeline, root signatures and arguments, heaps, draw state
     /// ([`crate::d3d12::bind`]).
     binder: Binder,
@@ -268,6 +268,7 @@ struct Closed {
     command: vk::CommandBuffer,
     family: u32,
     summary: Arc<crate::d3d12::layout::Summary>,
+    scopes: ScopeCounts,
 }
 
 /// The open list's state as a command records with it.
@@ -276,7 +277,7 @@ pub(crate) struct Open<'a> {
     pub command: vk::CommandBuffer,
     pub pool: &'a Pool,
     pub textures: &'a mut Textures,
-    pub scope: &'a mut Option<Scope>,
+    pub scopes: &'a mut Scopes,
     pub binder: &'a mut Binder,
     pub held: &'a mut Held,
     pub queries: &'a mut ListQueryState,
@@ -285,9 +286,9 @@ pub(crate) struct Open<'a> {
 }
 
 impl Open<'_> {
-    /// Ends the rendering scope draws left open, if any.
-    pub fn end_scope(&mut self) {
-        crate::d3d12::draw::end_scope(self.device, self.command, self.textures, self.scope);
+    /// Ends the rendering scope draws left open, if any, for `why`.
+    pub fn end_scope(&mut self, why: End) {
+        crate::d3d12::draw::end_scope(self.device, self.command, self.textures, self.scopes, why);
     }
 
     /// Notes `e` for `Close` (the first error stays).
@@ -469,7 +470,7 @@ impl List {
                 open: false,
                 error: None,
                 textures: Textures::default(),
-                scope: None,
+                scopes: Scopes::default(),
                 binder: Binder::default(),
                 held: Held::default(),
                 queries: ListQueryState::default(),
@@ -512,7 +513,7 @@ impl List {
             current,
             error,
             textures,
-            scope,
+            scopes,
             binder,
             held,
             queries,
@@ -524,7 +525,7 @@ impl List {
             command: r.command,
             pool: &r.pool,
             textures,
-            scope,
+            scopes,
             binder,
             held,
             queries,
@@ -533,10 +534,10 @@ impl List {
     }
 
     /// [`List::with_open`] outside any rendering scope (an open one is
-    /// ended first: [`crate::d3d12::draw`]).
-    pub(crate) fn record_open<R>(&self, f: impl FnOnce(&mut Open<'_>) -> R) -> Option<R> {
+    /// ended first, for `why`: [`crate::d3d12::draw`]).
+    pub(crate) fn record_open<R>(&self, why: End, f: impl FnOnce(&mut Open<'_>) -> R) -> Option<R> {
         self.with_open(|o| {
-            o.end_scope();
+            o.end_scope(why);
             f(o)
         })
     }
@@ -544,17 +545,23 @@ impl List {
     /// Runs `f` with the open command buffer, its pool and the list's
     /// texture state, outside any rendering scope; nothing where the list
     /// is not open (as [`List::record`]).
-    pub fn with_textures(
+    pub(crate) fn with_textures(
         &self,
+        why: End,
         f: impl FnOnce(&ash::Device, vk::CommandBuffer, &Pool, &mut Textures),
     ) {
-        self.record_open(|o| f(o.device, o.command, o.pool, o.textures));
+        self.record_open(why, |o| f(o.device, o.command, o.pool, o.textures));
     }
 
     /// Records with the open command buffer, outside any rendering scope:
     /// [`List::record_open`] for what needs none of the list's state.
-    pub(crate) fn record(&self, f: impl FnOnce(&ash::Device, vk::CommandBuffer, &Pool)) {
-        self.record_open(|o| f(o.device, o.command, o.pool));
+    pub(crate) fn record(&self, why: End, f: impl FnOnce(&ash::Device, vk::CommandBuffer, &Pool)) {
+        self.record_open(why, |o| f(o.device, o.command, o.pool));
+    }
+
+    /// The scope counts of the recording last closed (zeros before one).
+    pub fn closed_scope_counts(&self) -> ScopeCounts {
+        self.closed().as_ref().map(|c| c.scopes).unwrap_or_default()
     }
 
     pub(crate) fn fail(&self, e: HRESULT) {
@@ -588,7 +595,7 @@ impl List {
         s.open = true;
         s.error = None;
         s.textures.reset();
-        s.scope = None;
+        s.scopes = Scopes::default();
         s.held.clear();
         let initial = state.as_ref().and_then(|p| s.held.hold(p));
         s.binder = Binder::new(initial);
@@ -608,12 +615,12 @@ impl List {
         let ListState {
             current,
             textures,
-            scope,
+            scopes,
             queries,
             ..
         } = &mut *s;
         let r = current.as_ref().expect("an open list records");
-        crate::d3d12::draw::end_scope(device, r.command, textures, scope);
+        crate::d3d12::draw::end_scope(device, r.command, textures, scopes, End::Close);
         let summary = textures.close();
         queries.close(&self.device.core.vk, r.command);
         full_barrier(device, r.command, true);
@@ -623,10 +630,26 @@ impl List {
         if let Err(e) = ended {
             return Err(self.device.core.failed(e).into());
         }
+        let counts = scopes.counts;
+        if counts.begun > 0 {
+            tracing::debug!(
+                begun = counts.begun,
+                ended = ?ScopeCounts::named(&counts.ended),
+                kept = ?ScopeCounts::named(&counts.kept),
+                "d3d12 on vulkan: rendering scopes of a list"
+            );
+        }
+        self.device
+            .core
+            .scopes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .add(&counts);
         *self.closed() = Some(Closed {
             command: r.command,
             family: r.pool.family,
             summary,
+            scopes: counts,
         });
         match s.error.take() {
             Some(e) => Err(e.into()),
@@ -661,7 +684,7 @@ impl List {
         {
             return self.fail(E_INVALIDARG);
         }
-        self.record(|device, command, _| {
+        self.record(End::Copy, |device, command, _| {
             let region = [vk::BufferCopy {
                 src_offset,
                 dst_offset,
@@ -697,6 +720,9 @@ impl List {
         }
         // SAFETY: the caller passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
+        if self.needless_transitions(barriers) {
+            return;
+        }
         let textures = barriers.iter().any(|b| {
             // SAFETY: the union member the barrier's type names.
             let resource = unsafe {
@@ -712,7 +738,9 @@ impl List {
                 .and_then(|r| r.cast_object_ref::<Resource>().ok())
                 .is_some_and(|r| r.desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
         });
-        self.record(|device, command, _| full_barrier(device, command, false));
+        self.record(End::Barrier, |device, command, _| {
+            full_barrier(device, command, false)
+        });
         if textures {
             self.texture_transitions(barriers);
         }
@@ -727,9 +755,12 @@ impl List {
         }
         // SAFETY: the caller passes `count` groups.
         let groups = unsafe { std::slice::from_raw_parts(groups, count as usize) };
+        if self.needless_barrier(groups) {
+            return;
+        }
         let caps = *self.device.core.vk.caps();
         let mut textures: Vec<&[D3D12_TEXTURE_BARRIER]> = Vec::new();
-        self.record(|device, command, pool| {
+        self.record(End::Barrier, |device, command, pool| {
             let mut memory = Vec::new();
             let mut add = |sync_before, sync_after, access_before, access_after| {
                 let (src_access, dst_access) = accesses(access_before, access_after);

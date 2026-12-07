@@ -37,6 +37,7 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_UNKNOWN};
 use windows_core::{Interface, Ref};
 
 use crate::convert::format::{self, Sample};
+use crate::d3d12::draw::End;
 use crate::d3d12::layout::{self, Summary, Tracker, Use};
 use crate::d3d12::list::{List, accesses, stages};
 use crate::d3d12::resource::Resource;
@@ -223,12 +224,195 @@ fn units_of_range(image: &Image, r: &D3D12_BARRIER_SUBRESOURCE_RANGE) -> Vec<u32
     out
 }
 
+/// D3D12's legacy states that only read (`GENERIC_READ` is a sum of them).
+const READ_STATES: i32 = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER.0
+    | D3D12_RESOURCE_STATE_INDEX_BUFFER.0
+    | D3D12_RESOURCE_STATE_DEPTH_READ.0
+    | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0
+    | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0
+    | D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT.0
+    | D3D12_RESOURCE_STATE_COPY_SOURCE.0
+    | D3D12_RESOURCE_STATE_RESOLVE_SOURCE.0
+    | D3D12_RESOURCE_STATE_SHADING_RATE_SOURCE.0;
+
+/// Whether `s` is a state of reads only (`COMMON`, which D3D12 promotes
+/// to writes, is not).
+fn reads(s: D3D12_RESOURCE_STATES) -> bool {
+    s.0 != 0 && s.0 & !READ_STATES == 0
+}
+
+/// D3D12's accesses that only read.
+const READ_ACCESSES: i32 = D3D12_BARRIER_ACCESS_VERTEX_BUFFER.0
+    | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER.0
+    | D3D12_BARRIER_ACCESS_INDEX_BUFFER.0
+    | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ.0
+    | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0
+    | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0
+    | D3D12_BARRIER_ACCESS_COPY_SOURCE.0
+    | D3D12_BARRIER_ACCESS_RESOLVE_SOURCE.0
+    | D3D12_BARRIER_ACCESS_SHADING_RATE_SOURCE.0;
+
+/// Whether `a` is an access of reads only (not `COMMON`, nor
+/// `NO_ACCESS`, which a barrier ordering execution alone names).
+fn reads_access(a: D3D12_BARRIER_ACCESS) -> bool {
+    a.0 != 0 && a.0 & !READ_ACCESSES == 0
+}
+
 impl List {
+    /// Whether a legacy `ResourceBarrier` call needs nothing of Vulkan:
+    /// every barrier the begin half of a split one (its end half orders
+    /// the work), or a transition between states that only read whose
+    /// subresources keep their layout and have no write of the list's own
+    /// commands pending. Such a call records nothing and leaves a
+    /// rendering scope open; its transitions are noted (the tracker learns
+    /// the layouts the title names, which submissions join on: rule 4 of
+    /// [`crate::d3d12::layout`]). D3D12 asks for these barriers; Vulkan
+    /// orders reads after reads without one ("read-after-read" is no
+    /// hazard: *Synchronization and Cache Control*).
+    pub(crate) fn needless_transitions(&self, barriers: &[D3D12_RESOURCE_BARRIER]) -> bool {
+        let live = || {
+            barriers
+                .iter()
+                .filter(|b| b.Flags.0 & D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY.0 == 0)
+        };
+        self.with_open(|o| {
+            let tracker = &o.textures.tracker;
+            for b in live() {
+                if b.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION {
+                    return false;
+                }
+                // SAFETY: the member the barrier's type names.
+                let tr = unsafe { &b.Anonymous.Transition };
+                if !reads(tr.StateBefore) || !reads(tr.StateAfter) {
+                    return false;
+                }
+                let Some(r) = ours_md(&tr.pResource) else {
+                    return false;
+                };
+                if let Some(image) = &r.image {
+                    let kept = units_of_index(image, tr.Subresource).iter().all(|&u| {
+                        let plane = image.unit_split(u).2;
+                        let now = tracker
+                            .current(image, u)
+                            .unwrap_or_else(|| image.of_state(plane, tr.StateBefore));
+                        now == image.of_state(plane, tr.StateAfter) && !tracker.is_written(image, u)
+                    });
+                    if !kept {
+                        return false;
+                    }
+                }
+            }
+            for b in live() {
+                // SAFETY: as above (transitions only, checked).
+                let tr = unsafe { &b.Anonymous.Transition };
+                if let Some(image) = ours_md(&tr.pResource).and_then(|r| r.image.clone()) {
+                    let (before, after) = (tr.StateBefore, tr.StateAfter);
+                    o.textures.tracker.barrier(
+                        &image,
+                        units_of_index(&image, tr.Subresource),
+                        |u| image.of_state(image.unit_split(u).2, before),
+                        |u| image.of_state(image.unit_split(u).2, after),
+                        false,
+                    );
+                }
+            }
+            o.scopes.kept(End::Barrier);
+            true
+        })
+        // A list not open: noted for `Close` already, nothing to record.
+        .unwrap_or(true)
+    }
+
+    /// [`List::needless_transitions`] for an enhanced `Barrier` call:
+    /// global and buffer barriers between accesses that only read (or
+    /// with no sync on either side), texture barriers likewise, keeping
+    /// every layout and discarding nothing; the begin halves of split
+    /// texture barriers.
+    pub(crate) fn needless_barrier(&self, groups: &[D3D12_BARRIER_GROUP]) -> bool {
+        let textures = |g: &D3D12_BARRIER_GROUP| -> &[D3D12_TEXTURE_BARRIER] {
+            // SAFETY: the union member the group's type names, `n` of
+            // them (the caller's word).
+            unsafe {
+                std::slice::from_raw_parts(g.Anonymous.pTextureBarriers, g.NumBarriers as usize)
+            }
+        };
+        let live = |b: &D3D12_TEXTURE_BARRIER| b.SyncAfter.0 & D3D12_BARRIER_SYNC_SPLIT.0 == 0;
+        let free = |before: D3D12_BARRIER_SYNC, after: D3D12_BARRIER_SYNC, a, b| {
+            (before == D3D12_BARRIER_SYNC_NONE && after == D3D12_BARRIER_SYNC_NONE)
+                || (reads_access(a) && reads_access(b))
+        };
+        self.with_open(|o| {
+            let tracker = &o.textures.tracker;
+            for g in groups {
+                let n = g.NumBarriers as usize;
+                let ok = match g.Type {
+                    D3D12_BARRIER_TYPE_GLOBAL => {
+                        // SAFETY: as above.
+                        let list =
+                            unsafe { std::slice::from_raw_parts(g.Anonymous.pGlobalBarriers, n) };
+                        list.iter()
+                            .all(|b| free(b.SyncBefore, b.SyncAfter, b.AccessBefore, b.AccessAfter))
+                    }
+                    D3D12_BARRIER_TYPE_BUFFER => {
+                        // SAFETY: as above.
+                        let list =
+                            unsafe { std::slice::from_raw_parts(g.Anonymous.pBufferBarriers, n) };
+                        list.iter()
+                            .all(|b| free(b.SyncBefore, b.SyncAfter, b.AccessBefore, b.AccessAfter))
+                    }
+                    D3D12_BARRIER_TYPE_TEXTURE => textures(g).iter().filter(|b| live(b)).all(|b| {
+                        let discard = b.Flags.0 & D3D12_TEXTURE_BARRIER_FLAG_DISCARD.0 != 0
+                            || b.LayoutBefore == D3D12_BARRIER_LAYOUT_UNDEFINED;
+                        let Some(image) = ours_md(&b.pResource).and_then(|r| r.image.as_ref())
+                        else {
+                            return false;
+                        };
+                        !discard
+                            && reads_access(b.AccessBefore)
+                            && reads_access(b.AccessAfter)
+                            && units_of_range(image, &b.Subresources).iter().all(|&u| {
+                                let plane = image.unit_split(u).2;
+                                let now = tracker
+                                    .current(image, u)
+                                    .unwrap_or_else(|| image.of_layout(plane, b.LayoutBefore));
+                                now == image.of_layout(plane, b.LayoutAfter)
+                                    && !tracker.is_written(image, u)
+                            })
+                    }),
+                    _ => true,
+                };
+                if !ok {
+                    return false;
+                }
+            }
+            for g in groups
+                .iter()
+                .filter(|g| g.Type == D3D12_BARRIER_TYPE_TEXTURE)
+            {
+                for b in textures(g).iter().filter(|b| live(b)) {
+                    if let Some(image) = ours_md(&b.pResource).and_then(|r| r.image.clone()) {
+                        let (lb, la) = (b.LayoutBefore, b.LayoutAfter);
+                        o.textures.tracker.barrier(
+                            &image,
+                            units_of_range(&image, &b.Subresources),
+                            |u| image.of_layout(image.unit_split(u).2, lb),
+                            |u| image.of_layout(image.unit_split(u).2, la),
+                            false,
+                        );
+                    }
+                }
+            }
+            o.scopes.kept(End::Barrier);
+            true
+        })
+        .unwrap_or(true)
+    }
+
     /// The textures of a legacy `ResourceBarrier` call: transitions (the
     /// end half of a split one, or a whole one) and unordered access
     /// barriers on textures. Buffers' are the caller's.
     pub(crate) fn texture_transitions(&self, barriers: &[D3D12_RESOURCE_BARRIER]) {
-        self.with_textures(|device, command, pool, t| {
+        self.with_textures(End::Barrier, |device, command, pool, t| {
             let mut out = Vec::new();
             for b in barriers {
                 if b.Flags.0 & D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY.0 != 0 {
@@ -297,7 +481,7 @@ impl List {
     /// The texture groups of an enhanced `Barrier` call.
     pub(crate) fn texture_barriers(&self, list: &[D3D12_TEXTURE_BARRIER]) {
         let caps = *self.device.core.vk.caps();
-        self.with_textures(|device, command, pool, t| {
+        self.with_textures(End::Barrier, |device, command, pool, t| {
             let mut out = Vec::new();
             for b in list {
                 // The begin half of a split barrier: nothing yet.
@@ -604,7 +788,7 @@ impl List {
         } else {
             Use::CopySource
         };
-        self.with_textures(|device, command, pool, t| {
+        self.with_textures(End::Copy, |device, command, pool, t| {
             let (l, before, after) = t.tracker.ensure(image, &[unit], use_);
             layout::record_moves(device, command, image, &before);
             if convert {
@@ -725,7 +909,7 @@ impl List {
         regions: &[vk::ImageCopy],
     ) {
         let same = Arc::ptr_eq(dst, src);
-        self.with_textures(|device, command, _, t| {
+        self.with_textures(End::Copy, |device, command, _, t| {
             let (sl, sb, sa) = t.tracker.ensure(src, sunits, Use::CopySource);
             let (dl, db, da) = t.tracker.ensure(dst, dunits, Use::CopyDest);
             if same {
@@ -835,7 +1019,13 @@ impl List {
         // SAFETY: null or a handle.
         let depth =
             unsafe { dsv.as_ref() }.and_then(|h| self.target_at(h, D3D12_DESCRIPTOR_HEAP_TYPE_DSV));
-        self.with_textures(|_, _, _, t| t.targets = Targets { colors, depth });
+        // Records nothing: a scope open stays until a draw finds other
+        // views than it has ([`crate::d3d12::draw::Scopes::targets_set`]).
+        self.with_open(|o| {
+            o.textures.targets = Targets { colors, depth };
+            o.binder.ready = 0;
+            o.scopes.targets_set();
+        });
     }
 
     /// `ClearRenderTargetView`: the view's rects (all of it for none)
@@ -870,7 +1060,39 @@ impl List {
         if rects.is_empty() {
             return;
         }
-        self.with_textures(|device, command, _, t| {
+        let clear = [vk::ClearAttachment {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            color_attachment: 0,
+            clear_value: vk::ClearValue { color: value },
+        }];
+        // A view the open scope draws to: cleared inside it, in order with
+        // its draws ("vkCmdClearAttachments ... performs its operations in
+        // rasterization order", as colour attachment writes, unaffected
+        // by scissors and write masks: *Clearing Images Inside a Render
+        // Pass Instance*).
+        let inside = self.with_open(|o| {
+            let Some(slot) = o
+                .scopes
+                .open
+                .as_ref()
+                .and_then(|s| s.color_slot(target.view, &rects))
+            else {
+                return false;
+            };
+            let clear = [vk::ClearAttachment {
+                color_attachment: slot,
+                ..clear[0]
+            }];
+            // SAFETY: recording inside a scope with the view attached at
+            // `slot`; the rects lie in its area and layers.
+            unsafe { o.device.cmd_clear_attachments(o.command, &clear, &rects) };
+            o.scopes.kept(End::Clear);
+            true
+        });
+        if inside != Some(false) {
+            return;
+        }
+        self.with_textures(End::Clear, |device, command, _, t| {
             let units = target.units(vk::ImageAspectFlags::COLOR);
             let (layout, before, after) =
                 t.tracker
@@ -885,11 +1107,6 @@ impl List {
                 .render_area(whole(&target))
                 .layer_count(target.layers)
                 .color_attachments(&color);
-            let clear = [vk::ClearAttachment {
-                aspect_mask: vk::ImageAspectFlags::COLOR,
-                color_attachment: 0,
-                clear_value: vk::ClearValue { color: value },
-            }];
             // SAFETY: recording outside a rendering scope; the view is of
             // a live image in `layout`; the rects lie inside the area.
             unsafe {
@@ -928,7 +1145,43 @@ impl List {
         if aspects.is_empty() || rects.is_empty() {
             return;
         }
-        self.with_textures(|device, command, _, t| {
+        let value = vk::ClearValue {
+            depth_stencil: vk::ClearDepthStencilValue {
+                depth,
+                stencil: u32::from(stencil),
+            },
+        };
+        // The depth view the open scope draws to, writable: inside it, as
+        // a colour clear.
+        let view = (
+            target.view,
+            target.read_only_depth,
+            target.read_only_stencil,
+        );
+        let inside = self.with_open(|o| {
+            if !o
+                .scopes
+                .open
+                .as_ref()
+                .is_some_and(|s| s.clears_depth(view, aspects, &rects))
+            {
+                return false;
+            }
+            let clear = [vk::ClearAttachment {
+                aspect_mask: aspects,
+                color_attachment: 0,
+                clear_value: value,
+            }];
+            // SAFETY: recording inside a scope with the view attached,
+            // writable, with every aspect cleared; the rects lie in it.
+            unsafe { o.device.cmd_clear_attachments(o.command, &clear, &rects) };
+            o.scopes.kept(End::Clear);
+            true
+        });
+        if inside != Some(false) {
+            return;
+        }
+        self.with_textures(End::Clear, |device, command, _, t| {
             let mut after_all = Vec::new();
             let mut written = Vec::new();
             let mut layouts = [vk::ImageLayout::UNDEFINED; 2];
@@ -969,12 +1222,7 @@ impl List {
             let clear = [vk::ClearAttachment {
                 aspect_mask: aspects,
                 color_attachment: 0,
-                clear_value: vk::ClearValue {
-                    depth_stencil: vk::ClearDepthStencilValue {
-                        depth,
-                        stencil: u32::from(stencil),
-                    },
-                },
+                clear_value: value,
             }];
             // SAFETY: as for a render target's clear.
             unsafe {
@@ -1068,7 +1316,7 @@ impl List {
                 },
             };
             let (su, du) = (s.unit(ssub), d.unit(dsub));
-            self.with_textures(|device, command, _, t| {
+            self.with_textures(End::Resolve, |device, command, _, t| {
                 let (sl, sb, sa) = t.tracker.ensure(&s, &[su], Use::ResolveSource);
                 let (dl, db, da) = t.tracker.ensure(&d, &[du], Use::ResolveDest);
                 layout::record_moves(device, command, &s, &sb);
@@ -1165,7 +1413,7 @@ impl List {
         } else {
             Use::ColorAttachment
         };
-        self.with_textures(|device, command, _, t| {
+        self.with_textures(End::Resolve, |device, command, _, t| {
             let (sl, sb, sa) = t.tracker.ensure(&s, &[su], use_);
             let (dl, db, da) = t.tracker.ensure(&d, &[du], use_);
             layout::record_moves(device, command, &s, &sb);

@@ -14,6 +14,7 @@
 
 use ash::vk;
 
+use crate::d3d12::draw::End;
 use crate::d3d12::list::List;
 
 /// A barrier from all work and its writes to all later work.
@@ -38,7 +39,7 @@ impl List {
     /// record, and gives it; `None` where the list is not open (noted for
     /// `Close`, as any call on a closed list).
     pub fn foreign_begin(&self) -> Option<vk::CommandBuffer> {
-        self.record_open(|o| {
+        self.record_open(End::Foreign, |o| {
             o.binder.interrupt(o.device, o.command);
             all_to_all(o.device, o.command);
             o.command
@@ -49,7 +50,7 @@ impl List {
     /// list's next commands, and the list's bound state taken as gone.
     /// `false` where the list is not open.
     pub fn foreign_end(&self) -> bool {
-        self.record_open(|o| {
+        self.record_open(End::Foreign, |o| {
             all_to_all(o.device, o.command);
             o.binder.interrupt(o.device, o.command);
         })

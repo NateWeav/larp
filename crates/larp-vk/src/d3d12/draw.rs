@@ -7,29 +7,47 @@
 //! bracket, and `larp-gpu` does not use D3D12's render passes. So a list
 //! opens one lazily, at a draw, on the render targets `OMSetRenderTargets`
 //! set (as the pipeline draws to them, below), and leaves it open for the
-//! draws after it. It is ended:
-//! * by every command that is not a draw, before it records: all of them
-//!   reach the command buffer through [`List::record`] or
-//!   [`List::with_textures`], which end it first (copies, barriers,
-//!   clears, resolves, query resets and resolves, buffer writes, markers,
-//!   compute dispatches, `OMSetRenderTargets`, `ClearState`), and `Close`;
-//!   only the binding state's setters, which record nothing, and draws pass
-//!   through [`List::with_scope`], which leaves it;
-//! * by a draw whose pipeline draws to other attachments than the scope
-//!   has (another set of colour slots, depth or stencil, sample count), or
-//!   writes depth or stencil where the scope has them read-only.
+//! draws after it, until a command Vulkan does not allow inside one
+//! ([`End`] names each cause, [`ScopeCounts`] counts them):
+//! * copies, buffer writes and fills, resolves, dispatches, ray tracing
+//!   work, queries (Vulkan resets a query before each use, outside
+//!   rendering, and a query begun outside ends outside:
+//!   VUID-vkCmdEndQuery-None-07007), foreign commands, `ClearState`,
+//!   `Close`: these reach the command buffer through
+//!   [`List::record_open`], which ends the scope first;
+//! * barriers Vulkan needs: a pipeline barrier inside dynamic rendering
+//!   takes only attachment accesses in framebuffer-space stages, with
+//!   `dynamicRenderingLocalRead` (VUID-vkCmdPipelineBarrier2-None-09553,
+//!   -09554, -09586), and moves no layout (-oldLayout-01181);
+//! * a draw whose pipeline draws to other attachments than the scope has
+//!   (another set of colour slots, depth or stencil, sample count), or
+//!   writes depth or stencil where the scope has them read-only, or
+//!   render targets set since with other views than the scope's.
 //!
-//! A scope loads what is there and stores what it drew (`LOAD`, `STORE`),
-//! so one opened again on the same targets keeps every pixel: interrupting
-//! draws costs no data, only time. Each interruption costs an end and a
-//! begin of rendering (on this desktop hardware a flush of the colour and
-//! depth caches the driver may decide to do) and, at the next scope on
-//! the same targets, a barrier from all work to all work on each
-//! attachment, which Vulkan needs between two scopes writing one
-//! attachment (the second's load reads what the first stored); the
-//! layout tracker records it ([`crate::d3d12::layout::Tracker::wrote`]).
-//! A title that interleaves draws with copies or dispatches pays that per
-//! interruption, as it would for its own barriers on D3D12.
+//! What records nothing in Vulkan, or may be recorded inside a scope,
+//! leaves it open (counted in [`ScopeCounts::kept`]): the binding state's
+//! setters; `OMSetRenderTargets`, compared with the scope's views at the
+//! next draw; markers and events (labels have no render-pass rule); a
+//! barrier Vulkan needs none of (reads to reads keeping every layout, the
+//! begin half of a split barrier: `List::needless_transitions`); a clear
+//! of a view the scope draws to (`vkCmdClearAttachments`, in
+//! rasterization order with the draws). Suspending and resuming a scope
+//! would not help: no action or synchronization command may come between
+//! a suspended scope and its resumption (VUID-vkCmdCopyBuffer2-suspended
+//! and every such command's `-suspended` rule), and those are exactly
+//! what ends one here.
+//!
+//! A scope loads what is there and stores what it drew (`LOAD`, `STORE`;
+//! a read-only depth or stencil attachment `NONE`, no write), so one
+//! opened again on the same targets keeps every pixel: interrupting draws
+//! costs no data, only time. Each interruption costs an end and a begin of
+//! rendering and, at the next scope on the same targets, a barrier on each
+//! attachment the first wrote: Vulkan orders nothing between two render
+//! pass instances by itself, and the second's load reads what the first
+//! stored. Where the store is the only write pending on the attachment,
+//! that barrier is narrowed to the attachment's stages and accesses
+//! ([`record_entry`]); else it is from all work to all work, as every move
+//! the layout tracker records ([`crate::d3d12::layout::Tracker::wrote`]).
 //!
 //! **Attachments.** Vulkan wants the scope's attachments to be exactly the
 //! pipeline's (its colour count; a view in each slot where it has a
@@ -67,6 +85,7 @@ use ash::vk;
 use windows::Win32::Foundation::E_INVALIDARG;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R32_UINT};
+use windows_core::Interface;
 
 use crate::convert::state::{self as cs, TopologyClass};
 use crate::d3d12::bind::{Binder, Draw, Held};
@@ -172,34 +191,320 @@ impl Key {
     }
 }
 
-/// A rendering scope open on a list (the list keeps it, [`List::with_scope`]).
+/// A rendering scope open on a list (in its [`Scopes`]).
 pub struct Scope {
     key: Key,
     /// The pipeline state the key was taken for (its index in the
     /// recording's [`Held`]): a draw with the same one needs no check.
     pso: u32,
-    /// Each attachment's image, its subresources, and the moves back to
-    /// the layouts the tracker has them in after the scope.
-    attached: Vec<(Arc<Image>, Vec<u32>, Vec<Move>)>,
+    /// Each attachment's image, its subresources, the moves back to the
+    /// layouts the tracker has them in after the scope, and whether the
+    /// scope writes it (a read-only depth or stencil attachment is not
+    /// stored: `VK_ATTACHMENT_STORE_OP_NONE`).
+    attached: Vec<(Arc<Image>, Vec<u32>, Vec<Move>, bool)>,
+    /// The views attached, by colour slot (null where none), and the depth
+    /// view with its read-only flags: render targets set again with the
+    /// same views keep the scope.
+    colors: [vk::ImageView; COLORS],
+    depth: (vk::ImageView, bool, bool),
+    /// `OMSetRenderTargets` was called since the scope began: the next
+    /// draw compares the targets with the views attached.
+    targets_set: bool,
+    /// The render area (from the origin) and the layers rendered.
+    area: vk::Extent2D,
+    layers: u32,
 }
 
-/// Ends `scope` where one is open: the end of rendering, the moves back,
-/// and the writes noted for the commands after it.
+impl Scope {
+    /// Whether `rects` lie in the scope's render area and layers, as a
+    /// clear inside it needs (VUID-vkCmdClearAttachments-pRects-00016,
+    /// -06937).
+    fn holds(&self, rects: &[vk::ClearRect]) -> bool {
+        rects.iter().all(|r| {
+            r.rect.offset.x >= 0
+                && r.rect.offset.y >= 0
+                && r.rect.offset.x as u64 + u64::from(r.rect.extent.width)
+                    <= u64::from(self.area.width)
+                && r.rect.offset.y as u64 + u64::from(r.rect.extent.height)
+                    <= u64::from(self.area.height)
+                && u64::from(r.base_array_layer) + u64::from(r.layer_count)
+                    <= u64::from(self.layers)
+        })
+    }
+
+    /// The colour attachment index of `view` in the scope, where it is
+    /// attached and `rects` lie in the scope: a clear of it may be
+    /// recorded inside.
+    pub(crate) fn color_slot(&self, view: vk::ImageView, rects: &[vk::ClearRect]) -> Option<u32> {
+        let i = (0..self.key.count as usize)
+            .find(|&i| self.key.colors & (1 << i) != 0 && self.colors[i] == view)?;
+        self.holds(rects).then_some(i as u32)
+    }
+
+    /// Whether a clear of `aspects` of the depth view `view` (with its
+    /// read-only flags) may be recorded inside the scope: attached as
+    /// such, writable, every aspect cleared attached, `rects` inside.
+    pub(crate) fn clears_depth(
+        &self,
+        view: (vk::ImageView, bool, bool),
+        aspects: vk::ImageAspectFlags,
+        rects: &[vk::ClearRect],
+    ) -> bool {
+        let key = &self.key;
+        (key.depth || key.stencil)
+            && key.writes
+            && self.depth == view
+            && (!aspects.contains(vk::ImageAspectFlags::DEPTH) || key.depth)
+            && (!aspects.contains(vk::ImageAspectFlags::STENCIL) || key.stencil)
+            && self.holds(rects)
+    }
+
+    /// Whether `targets` have the views the scope has attached, in the
+    /// slots it uses.
+    fn shows(&self, targets: &Targets) -> bool {
+        let key = &self.key;
+        let colors = (0..key.count as usize).all(|i| {
+            key.colors & (1 << i) == 0
+                || targets
+                    .colors
+                    .get(i)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|t| t.view == self.colors[i])
+        });
+        let depth = !(key.depth || key.stencil)
+            || targets
+                .depth
+                .as_ref()
+                .is_some_and(|t| (t.view, t.read_only_depth, t.read_only_stencil) == self.depth);
+        colors && depth
+    }
+}
+
+/// Why a rendering scope ended; for [`ScopeCounts::kept`], what was
+/// recorded inside one that ended it before.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum End {
+    /// A copy, a buffer write or fill.
+    Copy,
+    /// A barrier Vulkan needs (a layout to move, or work to order).
+    Barrier,
+    /// A clear of a view not drawn to in the scope.
+    Clear,
+    Resolve,
+    /// A query begun, ended or resolved (Vulkan resets a query before its
+    /// use, outside rendering; a query begun outside ends outside:
+    /// VUID-vkCmdEndQuery-None-07007).
+    Query,
+    Dispatch,
+    /// Render targets set that differ from the scope's.
+    Targets,
+    /// A draw whose pipeline draws to other attachments than the scope's.
+    Pipeline,
+    RayTracing,
+    /// Commands of someone else (a vendor library, a pass of the host).
+    Foreign,
+    /// `ClearState`.
+    State,
+    Close,
+    /// A debug marker or event: never ends a scope (labels may be
+    /// recorded inside one), counted as kept.
+    Marker,
+}
+
+impl End {
+    pub const ALL: [End; 13] = [
+        End::Copy,
+        End::Barrier,
+        End::Clear,
+        End::Resolve,
+        End::Query,
+        End::Dispatch,
+        End::Targets,
+        End::Pipeline,
+        End::RayTracing,
+        End::Foreign,
+        End::State,
+        End::Close,
+        End::Marker,
+    ];
+}
+
+/// What a list did with rendering scopes ([`crate::d3d12::draw`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ScopeCounts {
+    pub begun: u64,
+    /// Scopes ended, by [`End`] (its index in [`End::ALL`]).
+    pub ended: [u64; End::ALL.len()],
+    /// Calls recorded inside an open scope that would end it if Vulkan
+    /// needed them outside: markers, the render targets set again,
+    /// barriers Vulkan needs none of, clears of an attachment.
+    pub kept: [u64; End::ALL.len()],
+}
+
+impl ScopeCounts {
+    pub fn ended_by(&self, why: End) -> u64 {
+        self.ended[why as usize]
+    }
+
+    pub fn kept_by(&self, why: End) -> u64 {
+        self.kept[why as usize]
+    }
+
+    /// Every scope ended.
+    pub fn ended(&self) -> u64 {
+        self.ended.iter().sum()
+    }
+
+    /// `other` added to these.
+    pub fn add(&mut self, other: &ScopeCounts) {
+        self.begun += other.begun;
+        for i in 0..End::ALL.len() {
+            self.ended[i] += other.ended[i];
+            self.kept[i] += other.kept[i];
+        }
+    }
+
+    /// The counts by cause, those not zero, for a log.
+    pub fn named(counts: &[u64; End::ALL.len()]) -> Vec<(End, u64)> {
+        End::ALL
+            .iter()
+            .zip(counts)
+            .filter(|(_, n)| **n > 0)
+            .map(|(e, n)| (*e, *n))
+            .collect()
+    }
+}
+
+/// A list's rendering scope, the one open if any, and its counts.
+#[derive(Default)]
+pub struct Scopes {
+    pub(crate) open: Option<Scope>,
+    pub counts: ScopeCounts,
+}
+
+impl Scopes {
+    pub fn is_open(&self) -> bool {
+        self.open.is_some()
+    }
+
+    /// `OMSetRenderTargets`: the next draw compares the targets with the
+    /// scope's views ([`Scope::shows`]) and ends it only where they differ
+    /// (setting targets records nothing in Vulkan).
+    pub fn targets_set(&mut self) {
+        if let Some(s) = self.open.as_mut() {
+            s.pso = u32::MAX;
+            s.targets_set = true;
+        }
+    }
+
+    /// A call that would end the scope was recorded inside it.
+    pub fn kept(&mut self, why: End) {
+        if self.open.is_some() {
+            self.counts.kept[why as usize] += 1;
+        }
+    }
+}
+
+/// The scope counts of the recording `list` last closed; `None` for a
+/// list not of this crate.
+pub fn list_scope_counts(list: &ID3D12GraphicsCommandList) -> Option<ScopeCounts> {
+    let list = list.cast_object_ref::<List>().ok()?;
+    Some(list.closed_scope_counts())
+}
+
+/// The scope counts of every list of `device` closed so far; `None` for a
+/// device not of this crate.
+pub fn scope_counts(device: &ID3D12Device) -> Option<ScopeCounts> {
+    let device = device
+        .cast_object_ref::<crate::d3d12::device::Device>()
+        .ok()?;
+    Some(*device.core.scopes.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// Ends the scope open in `scopes`, if any, for `why`: the end of
+/// rendering, the moves back, and the writes noted for the commands after
+/// it.
 pub fn end_scope(
     device: &ash::Device,
     command: vk::CommandBuffer,
     textures: &mut Textures,
-    scope: &mut Option<Scope>,
+    scopes: &mut Scopes,
+    why: End,
 ) {
-    let Some(s) = scope.take() else {
+    let Some(s) = scopes.open.take() else {
         return;
     };
+    scopes.counts.ended[why as usize] += 1;
     // SAFETY: recording, inside the scope this list began.
     unsafe { device.cmd_end_rendering(command) };
-    for (image, units, after) in &s.attached {
+    for (image, units, after, writes) in &s.attached {
         layout::record_moves(device, command, image, after);
-        textures.tracker.wrote(image, units, after);
+        if *writes {
+            textures.tracker.drew(image, units, after);
+        }
     }
+}
+
+/// Records the moves a scope needs on an attachment before it begins
+/// ([`layout::Tracker::ensure`]'s): a move of layout from all work to all
+/// work, and a move that keeps the layout (a write of the list pending on
+/// the attachment) the same way, unless every such write is the store of
+/// an earlier scope (`drawn`). That is a scope reopened on its targets
+/// after something ended it, and the barrier between the two need only
+/// cover the attachment's own stages and accesses: the earlier scope's
+/// store op writes in `COLOR_ATTACHMENT_OUTPUT` (depth and stencil in the
+/// late fragment tests) and the later one's load op reads in the same
+/// stage (the early fragment tests) with an attachment read (*Render Pass
+/// Load Operations*, *Render Pass Store Operations*). Vulkan orders
+/// nothing between two render pass instances by itself, so the barrier is
+/// needed; all other work is left to run on.
+fn record_entry(
+    device: &ash::Device,
+    command: vk::CommandBuffer,
+    image: &Image,
+    moves: &[Move],
+    drawn: bool,
+    depth: bool,
+) {
+    if !drawn || moves.iter().all(|m| m.old != m.new) {
+        return layout::record_moves(device, command, image, moves);
+    }
+    let (order, relayout): (Vec<Move>, Vec<Move>) = moves.iter().partition(|m| m.old == m.new);
+    layout::record_moves(device, command, image, &relayout);
+    use vk::{AccessFlags2 as A, PipelineStageFlags2 as S};
+    let (stages, write, read) = if depth {
+        (
+            S::EARLY_FRAGMENT_TESTS | S::LATE_FRAGMENT_TESTS,
+            A::DEPTH_STENCIL_ATTACHMENT_WRITE,
+            A::DEPTH_STENCIL_ATTACHMENT_READ,
+        )
+    } else {
+        (
+            S::COLOR_ATTACHMENT_OUTPUT,
+            A::COLOR_ATTACHMENT_WRITE,
+            A::COLOR_ATTACHMENT_READ,
+        )
+    };
+    let b = layout::barriers(
+        image,
+        &order,
+        layout::Scope {
+            stages,
+            access: write,
+        },
+        layout::Scope {
+            stages,
+            access: read | write,
+        },
+    );
+    // SAFETY: recording outside a rendering scope; the image is live (the
+    // title's promise until the list has run).
+    unsafe {
+        device.cmd_pipeline_barrier2(
+            command,
+            &vk::DependencyInfo::default().image_memory_barriers(&b),
+        )
+    };
 }
 
 /// What a pipeline of `desc` draws to among `targets`: its key, or why
@@ -306,24 +611,29 @@ fn begin_scope(
         layers = layers.min(t.layers);
     };
     let mut colors = [vk::RenderingAttachmentInfo::default(); COLORS];
+    let mut color_views = [vk::ImageView::null(); COLORS];
+    let mut depth_view = (vk::ImageView::null(), false, false);
     for (i, info) in colors.iter_mut().enumerate().take(key.count as usize) {
         if key.colors & (1 << i) == 0 {
             continue;
         }
         let t = targets.colors[i].as_ref().expect("checked by the key");
+        color_views[i] = t.view;
         fit(t);
         let units = t.units(vk::ImageAspectFlags::COLOR);
+        let drawn = textures.tracker.only_drawn(&t.image, &units);
         let (l, before, after) = textures
             .tracker
             .ensure(&t.image, &units, Use::ColorAttachment);
-        layout::record_moves(device, command, &t.image, &before);
-        *info = attachment(t.view, l);
-        attached.push((t.image.clone(), units, after));
+        record_entry(device, command, &t.image, &before, drawn, false);
+        *info = attachment(t.view, l, true);
+        attached.push((t.image.clone(), units, after, true));
     }
     let mut depth = vk::RenderingAttachmentInfo::default();
     let mut stencil = vk::RenderingAttachmentInfo::default();
     if key.depth || key.stencil {
         let t = targets.depth.as_ref().expect("checked by the key");
+        depth_view = (t.view, t.read_only_depth, t.read_only_stencil);
         fit(t);
         for (on, aspect, info) in [
             (key.depth, vk::ImageAspectFlags::DEPTH, &mut depth),
@@ -333,13 +643,14 @@ fn begin_scope(
                 continue;
             }
             let units = t.units(aspect);
+            let drawn = textures.tracker.only_drawn(&t.image, &units);
             let (l, before, after) =
                 textures
                     .tracker
                     .ensure(&t.image, &units, Use::DepthStencil { write: key.writes });
-            layout::record_moves(device, command, &t.image, &before);
-            *info = attachment(t.view, l);
-            attached.push((t.image.clone(), units, after));
+            record_entry(device, command, &t.image, &before, drawn, true);
+            *info = attachment(t.view, l, key.writes);
+            attached.push((t.image.clone(), units, after, key.writes));
         }
     }
     if attached.is_empty() {
@@ -358,7 +669,7 @@ fn begin_scope(
     }
     if extent.width == 0 || extent.height == 0 {
         // Nothing is drawn; the moves made are undone at once.
-        for (image, units, after) in &attached {
+        for (image, units, after, _) in &attached {
             layout::record_moves(device, command, image, after);
             textures.tracker.wrote(image, units, after);
         }
@@ -381,16 +692,39 @@ fn begin_scope(
     // image (the title's promise until the list has run), in the layout
     // named; the area lies inside every attachment.
     unsafe { device.cmd_begin_rendering(command, &info) };
-    Some(Scope { key, pso, attached })
+    Some(Scope {
+        key,
+        pso,
+        attached,
+        colors: color_views,
+        depth: depth_view,
+        targets_set: false,
+        area: extent,
+        layers,
+    })
 }
 
 /// An attachment that keeps what is there and what is drawn.
-fn attachment(view: vk::ImageView, l: vk::ImageLayout) -> vk::RenderingAttachmentInfo<'static> {
+///
+/// An attachment the scope does not write (a read-only depth or stencil)
+/// is not stored: `VK_ATTACHMENT_STORE_OP_NONE` leaves it unaccessed "as
+/// long as no values are written to the attachment during the render
+/// pass" (Vulkan 1.3), where `STORE` would count as a write to order
+/// against.
+fn attachment(
+    view: vk::ImageView,
+    l: vk::ImageLayout,
+    writes: bool,
+) -> vk::RenderingAttachmentInfo<'static> {
     vk::RenderingAttachmentInfo::default()
         .image_view(view)
         .image_layout(l)
         .load_op(vk::AttachmentLoadOp::LOAD)
-        .store_op(vk::AttachmentStoreOp::STORE)
+        .store_op(if writes {
+            vk::AttachmentStoreOp::STORE
+        } else {
+            vk::AttachmentStoreOp::NONE
+        })
 }
 
 // ---------------------------------------------------------------------
@@ -784,7 +1118,7 @@ impl Binder {
         command: vk::CommandBuffer,
         pool: &Pool,
         textures: &mut Textures,
-        scope: &mut Option<Scope>,
+        scopes: &mut Scopes,
         shape: Shape,
     ) -> Result<bool> {
         let device = core.vk.raw();
@@ -810,18 +1144,30 @@ impl Binder {
             .context("a graphics pipeline state without a description")?;
 
         // The scope: kept where it serves the pipeline.
-        let open = scope.as_ref().map(|s| (s.pso, s.key));
+        let open = scopes.open.as_ref().map(|s| (s.pso, s.key));
         let key = match open {
             Some((p, k)) if p == pso_key => k,
             _ => {
                 let k = key_of(&textures.targets, desc)?;
-                if let Some((_, open)) = open
-                    && !open.serves(&k)
-                {
-                    end_scope(device, command, textures, scope);
-                }
-                if let Some(s) = scope.as_mut() {
-                    s.pso = pso_key;
+                let verdict = scopes.open.as_ref().map(|s| {
+                    if !s.key.serves(&k) {
+                        Some(End::Pipeline)
+                    } else if !s.shows(&textures.targets) {
+                        Some(End::Targets)
+                    } else {
+                        None
+                    }
+                });
+                match verdict {
+                    Some(Some(why)) => end_scope(device, command, textures, scopes, why),
+                    Some(None) => {
+                        let s = scopes.open.as_mut().expect("open");
+                        if std::mem::take(&mut s.targets_set) {
+                            scopes.counts.kept[End::Targets as usize] += 1;
+                        }
+                        s.pso = pso_key;
+                    }
+                    None => {}
                 }
                 k
             }
@@ -856,7 +1202,7 @@ impl Binder {
         // Root arguments, heaps (allowed inside a scope or out).
         self.flush(held, core, command, pool, true)?;
 
-        if scope.is_none() {
+        if scopes.open.is_none() {
             match begin_scope(
                 device,
                 command,
@@ -866,7 +1212,10 @@ impl Binder {
                 &self.draw,
                 functions.max_framebuffer,
             ) {
-                Some(s) => *scope = Some(s),
+                Some(s) => {
+                    scopes.open = Some(s);
+                    scopes.counts.begun += 1;
+                }
                 None => return Ok(false),
             }
         }
@@ -1085,14 +1434,14 @@ impl List {
         let functions = &self.device.draws;
         self.with_open(|o| {
             let b = &mut *o.binder;
-            let drawn = if b.ready & shape.bit() != 0 && o.scope.is_some() {
+            let drawn = if b.ready & shape.bit() != 0 && o.scopes.is_open() {
                 // Nothing set since a draw of this shape readied the
                 // command buffer, in the scope still open.
                 b.draw_again(o.held, o.device, o.command);
                 f(o.device, functions, o.command, o.pool)
             } else {
                 b.ready_draw(
-                    core, functions, o.held, o.command, o.pool, o.textures, o.scope, shape,
+                    core, functions, o.held, o.command, o.pool, o.textures, o.scopes, shape,
                 )
                 .and_then(|go| {
                     if go {
