@@ -108,6 +108,8 @@ pub(crate) struct Builder {
     variables: Vec<Id>,
     /// The built-ins already declared, by storage class.
     builtins: HashMap<(StorageClass, BuiltIn), Id>,
+    /// The decorations written, for [`Builder::decorate`].
+    decorated: std::collections::HashSet<(Id, u32, Vec<u32>)>,
 }
 
 impl Default for Builder {
@@ -136,6 +138,7 @@ impl Builder {
             constants: HashMap::new(),
             variables: Vec::new(),
             builtins: HashMap::new(),
+            decorated: std::collections::HashSet::new(),
         };
         b.capability(Capability::Shader);
         b
@@ -209,12 +212,16 @@ impl Builder {
         self.processed.push(text);
     }
 
+    /// Decorates `target`, once: a decoration a target already has is not
+    /// written again (SPIR-V refuses most decorations twice).
     pub fn decorate(&mut self, target: Id, d: Decoration, operands: &[u32]) {
-        inst(
-            &mut self.annotations,
-            Op::Decorate,
-            &[&[target, d as u32][..], operands].concat(),
-        );
+        if self.decorated.insert((target, d as u32, operands.to_vec())) {
+            inst(
+                &mut self.annotations,
+                Op::Decorate,
+                &[&[target, d as u32][..], operands].concat(),
+            );
+        }
     }
 
     pub fn member_decorate(&mut self, target: Id, member: u32, d: Decoration, operands: &[u32]) {

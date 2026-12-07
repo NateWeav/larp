@@ -698,7 +698,10 @@ fn check_spirv(words: &[u32], stage: HwStage, t: &mut Tally, label: impl Fn() ->
     let bytes = bytemuck_words(words);
     let dir = std::env::temp_dir().join("larp-spirv");
     let _ = std::fs::create_dir_all(&dir);
-    let file = dir.join(format!("{}.spv", &blake3::hash(&bytes).to_hex()[..16]));
+    // (one file per check: two threads may check the same module at once)
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let file = dir.join(format!("{}-{n}.spv", &blake3::hash(&bytes).to_hex()[..16]));
     if std::fs::write(&file, &bytes).is_err() {
         return t.fail("spirv-val: no temporary file".into(), &label);
     }

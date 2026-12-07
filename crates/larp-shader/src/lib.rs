@@ -74,6 +74,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/spirv/builder.rs"),
         include_str!("emit/spirv/function.rs"),
         include_str!("emit/spirv/interface.rs"),
+        include_str!("emit/spirv/intrinsic_tests.rs"),
         include_str!("emit/spirv/intrinsics.rs"),
         include_str!("emit/spirv/mod.rs"),
         include_str!("emit/spirv/programs.rs"),

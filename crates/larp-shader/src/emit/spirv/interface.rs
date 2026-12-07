@@ -332,9 +332,13 @@ impl Writer<'_> {
                     let x = vertex.ok_or(refuse("a geometry input without its vertex"))?;
                     chain.push(self.val(x)?);
                 } else if self.io.per_vertex.contains(&id) {
-                    // (a plain read of it: the first vertex's, the provoking one)
+                    // (a plain read of it: the first vertex's, the provoking one;
+                    // `attributeAtVertex` names the vertex by an `i8` constant)
                     let x = match vertex {
-                        Some(x) => self.val(x)?,
+                        Some(x) => match self.m.int_value(x) {
+                            Some(k) => self.b.uint(k as u32),
+                            None => self.val(x)?,
+                        },
                         None => self.b.uint(0),
                     };
                     chain.push(x);
@@ -532,7 +536,11 @@ impl Writer<'_> {
         };
         self.b.capability(cap);
         let f = self.b.f32();
-        let arr = self.b.ty(Type::Array(f, total, None));
+        let mut arr = self.b.ty(Type::Array(f, total, None));
+        // (a mesh stage's: one array per vertex)
+        if let Some(n) = self.arrayed(list) {
+            arr = self.b.ty(Type::Array(arr, n, None));
+        }
         let class = if list == List::In {
             StorageClass::Input
         } else {
@@ -608,7 +616,10 @@ impl Writer<'_> {
                 let p = self.emit(SpvOp::AccessChain, p, &chain);
                 self.emit_void(SpvOp::Store, &[p, x]);
             }
-            6 | 7 if model == ExecutionModel::Vertex => {
+            6 | 7
+                if list == List::Out
+                    && matches!(model, ExecutionModel::Vertex | ExecutionModel::MeshEXT) =>
+            {
                 let (v, at) = self.distance_var(List::Out, id)?;
                 let x = if f == value_ty {
                     value
@@ -616,8 +627,12 @@ impl Writer<'_> {
                     self.emit(SpvOp::Bitcast, f, &[value])
                 };
                 let k = self.b.uint(at + col);
+                // (a mesh stage's: at its vertex)
+                let mut chain = vec![v];
+                chain.extend(arrayed(self)?);
+                chain.push(k);
                 let p = self.b.pointer(StorageClass::Output, f);
-                let p = self.emit(SpvOp::AccessChain, p, &[v, k]);
+                let p = self.emit(SpvOp::AccessChain, p, &chain);
                 self.emit_void(SpvOp::Store, &[p, x]);
             }
             10 if model == ExecutionModel::Geometry => {

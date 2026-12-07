@@ -33,6 +33,8 @@
 mod builder;
 mod function;
 mod interface;
+#[cfg(test)]
+mod intrinsic_tests;
 mod intrinsics;
 #[cfg(test)]
 mod programs;
