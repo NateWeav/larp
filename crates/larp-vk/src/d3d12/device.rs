@@ -41,6 +41,9 @@ pub struct Device {
     graphics_queues: AtomicUsize,
     /// Textures, views, samplers and descriptor heaps.
     pub textures: texture::Shared,
+    /// Acceleration structures ([`crate::d3d12::raytracing`]), where the
+    /// device offers ray tracing.
+    pub raytracing: Option<crate::d3d12::raytracing::Raytracing>,
 }
 
 impl Device {
@@ -54,7 +57,9 @@ impl Device {
                         | vk::MemoryPropertyFlags::HOST_CACHED,
                 )
             });
+        let raytracing = crate::d3d12::raytracing::Raytracing::new(&core);
         let facts = Facts {
+            raytracing: raytracing.is_some(),
             caps: *core.vk.caps(),
             uma: types.uma,
             cache_coherent_uma,
@@ -66,6 +71,7 @@ impl Device {
             facts,
             graphics_queues: AtomicUsize::new(0),
             textures: texture::Shared::new(&core),
+            raytracing,
             core,
         }
     }
@@ -771,29 +777,35 @@ impl Device_Impl {
         hand_out(&heap, riid, out)
     }
 
-    /// Every `CreateReservedResource*` comes here.
+    /// Every `CreateReservedResource*` comes here. `structures`: a buffer
+    /// made to hold ray-tracing structures (made in their state, or with
+    /// their flag).
     fn reserved(
         &self,
         desc: &D3D12_RESOURCE_DESC1,
+        structures: bool,
         riid: *const GUID,
         out: *mut *mut core::ffi::c_void,
     ) -> windows_core::Result<()> {
         check_out(riid, out)?;
-        let made: ID3D12Resource2 = Resource::reserved(&self.to_object(), desc)?.into();
+        let structures = structures
+            || (desc.Flags & D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE).0 != 0;
+        let made: ID3D12Resource2 = Resource::reserved(&self.to_object(), desc, structures)?.into();
         hand_out(&made, riid, out)
     }
 
     fn create_reserved_resource(
         &self,
         desc: *const D3D12_RESOURCE_DESC,
-        _state: D3D12_RESOURCE_STATES,
+        state: D3D12_RESOURCE_STATES,
         _clear: *const D3D12_CLEAR_VALUE,
         riid: *const GUID,
         out: *mut *mut core::ffi::c_void,
     ) -> windows_core::Result<()> {
         // SAFETY: the caller passes a description or null.
         let desc = resource::desc1(unsafe { arg(desc) }?);
-        self.reserved(&desc, riid, out)
+        let structures = state == D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE;
+        self.reserved(&desc, structures, riid, out)
     }
 
     fn create_reserved_resource1(
@@ -824,7 +836,7 @@ impl Device_Impl {
         no_session(&session)?;
         // SAFETY: as above.
         let desc = resource::desc1(unsafe { arg(desc) }?);
-        self.reserved(&desc, riid, out)
+        self.reserved(&desc, false, riid, out)
     }
 }
 
@@ -1423,10 +1435,10 @@ impl ID3D12Device5_Impl for Device_Impl {
     }
     fn GetRaytracingAccelerationStructurePrebuildInfo(
         &self,
-        _pdesc: *const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS,
-        _pinfo: *mut D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO,
+        pdesc: *const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS,
+        pinfo: *mut D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO,
     ) {
-        stub!("ID3D12Device5::GetRaytracingAccelerationStructurePrebuildInfo")
+        crate::d3d12::raytracing::prebuild(self, pdesc, pinfo)
     }
     fn CheckDriverMatchingIdentifier(
         &self,

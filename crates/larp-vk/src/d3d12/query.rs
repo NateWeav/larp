@@ -764,6 +764,24 @@ pub mod addresses {
         });
     }
 
+    /// Every buffer whose range holds `address`, with where it starts and
+    /// ends: buffers placed at one offset of a heap share an address.
+    pub fn holding(vk: &crate::Device, address: u64) -> Vec<(vk::Buffer, u64, u64)> {
+        with(|all| {
+            let Some(ranges) = all.get(&key(vk)) else {
+                return Vec::new();
+            };
+            ranges
+                .range(..=address)
+                .flat_map(|(&start, list)| {
+                    list.iter()
+                        .filter(move |&&(stop, _)| stop > address)
+                        .map(move |&(stop, b)| (b, start, stop))
+                })
+                .collect()
+        })
+    }
+
     /// The buffer holding `len` bytes at `address`, and the offset there.
     pub fn find(vk: &crate::Device, address: u64, len: u64) -> Option<(vk::Buffer, u64)> {
         let end = address.checked_add(len)?;

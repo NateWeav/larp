@@ -50,6 +50,9 @@ pub struct Pool {
     /// Memory the lists recorded on it read when they run
     /// ([`crate::d3d12::transient`]).
     pub transient: Mutex<Transient>,
+    /// Query pools of structures' post-build information
+    /// ([`crate::d3d12::raytracing::Queries`]).
+    pub rt: Mutex<crate::d3d12::raytracing::Queries>,
 }
 
 struct PoolState {
@@ -83,6 +86,7 @@ impl Pool {
                 recording: 0,
             }),
             transient: Mutex::default(),
+            rt: Mutex::default(),
         })
     }
 
@@ -150,6 +154,7 @@ impl Pool {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .reset();
+        self.rt.lock().unwrap_or_else(|e| e.into_inner()).reset();
         Ok(())
     }
 }
@@ -157,6 +162,10 @@ impl Pool {
 impl Drop for Pool {
     fn drop(&mut self) {
         self.transient
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .release(&self.core);
+        self.rt
             .get_mut()
             .unwrap_or_else(|e| e.into_inner())
             .release(&self.core);
@@ -1206,27 +1215,35 @@ impl ID3D12GraphicsCommandList4_Impl for List_Impl {
     }
     fn BuildRaytracingAccelerationStructure(
         &self,
-        _pdesc: *const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC,
-        _numpostbuildinfodescs: u32,
-        _ppostbuildinfodescs: *const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC,
+        pdesc: *const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC,
+        numpostbuildinfodescs: u32,
+        ppostbuildinfodescs: *const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC,
     ) {
-        stub!("ID3D12GraphicsCommandList4::BuildRaytracingAccelerationStructure")
+        self.build_structure(pdesc, numpostbuildinfodescs, ppostbuildinfodescs)
     }
     fn EmitRaytracingAccelerationStructurePostbuildInfo(
         &self,
-        _pdesc: *const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC,
-        _numsourceaccelerationstructures: u32,
-        _psourceaccelerationstructuredata: *const u64,
+        pdesc: *const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC,
+        numsourceaccelerationstructures: u32,
+        psourceaccelerationstructuredata: *const u64,
     ) {
-        stub!("ID3D12GraphicsCommandList4::EmitRaytracingAccelerationStructurePostbuildInfo")
+        self.emit_post_build(
+            pdesc,
+            numsourceaccelerationstructures,
+            psourceaccelerationstructuredata,
+        )
     }
     fn CopyRaytracingAccelerationStructure(
         &self,
-        _destaccelerationstructuredata: u64,
-        _sourceaccelerationstructuredata: u64,
-        _mode: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE,
+        destaccelerationstructuredata: u64,
+        sourceaccelerationstructuredata: u64,
+        mode: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE,
     ) {
-        stub!("ID3D12GraphicsCommandList4::CopyRaytracingAccelerationStructure")
+        self.copy_structure(
+            destaccelerationstructuredata,
+            sourceaccelerationstructuredata,
+            mode,
+        )
     }
     fn SetPipelineState1(&self, _pstateobject: windows_core::Ref<ID3D12StateObject>) {
         stub!("ID3D12GraphicsCommandList4::SetPipelineState1")

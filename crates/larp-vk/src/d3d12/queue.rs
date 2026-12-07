@@ -296,15 +296,28 @@ impl Queue {
             }
             resource.holds(heap);
         }
+        // A buffer of structures has its NULL tiles bound to the filler,
+        // one tile each ([`crate::d3d12::raytracing`]).
+        let null_tile = resource.null_tile();
         let memory_binds: Vec<vk::SparseMemoryBind> = binds
             .iter()
-            .map(|&(tile, count, to)| {
+            .flat_map(|&(tile, count, to)| {
                 let bind = vk::SparseMemoryBind::default()
                     .resource_offset(tile * TILE)
                     .size(count * TILE);
-                match (to, heap.as_ref()) {
-                    (To::Heap(h), Some(heap)) => bind.memory(heap.raw).memory_offset(h * TILE),
-                    _ => bind,
+                match (to, heap.as_ref(), null_tile) {
+                    (To::Heap(h), Some(heap), _) => {
+                        vec![bind.memory(heap.raw).memory_offset(h * TILE)]
+                    }
+                    (To::Null, _, Some(filler)) => (tile..tile + count)
+                        .map(|t| {
+                            vk::SparseMemoryBind::default()
+                                .resource_offset(t * TILE)
+                                .size(TILE)
+                                .memory(filler)
+                        })
+                        .collect(),
+                    _ => vec![bind],
                 }
             })
             .collect();
