@@ -518,6 +518,52 @@ fn independent_stencil_refs(device: &ID3D12Device) -> bool {
     .is_ok_and(|()| o.IndependentFrontAndBackStencilRefMaskSupported.as_bool())
 }
 
+#[test]
+fn an_indexed_draw_reads_no_index_past_its_view() {
+    const SIZE: (u32, u32) = (8, 8);
+    let (vs, ps) = (colored_vs(), colored_ps());
+    let results = run(|host, device| {
+        let rs = ia_root(device);
+        let pso = Pso {
+            vs: Some(&vs),
+            ps: Some(&ps),
+            input: colored_input(),
+            ..Default::default()
+        }
+        .make(device, host, &rs)
+        .expect("a pipeline");
+        let t = render_target(device, DXGI_FORMAT_R8G8B8A8_UNORM, SIZE, 1);
+        let views = rtvs(device, &[&t]);
+        let geometry = quad(-1.0, 1.0, 1.0, -1.0, 0.5, RED);
+        let (_vb, vb) = vertices(device, &geometry);
+        // Two triangles' indices in the buffer, one in the view.
+        let indices = upload_bytes(device, &bytes_of(&[0u16, 1, 2, 3, 4, 5]));
+        let view = index_view(&indices, 6, DXGI_FORMAT_R16_UINT);
+        // SAFETY: live objects.
+        drawn(device, |list| unsafe {
+            clear(list, &views, CLEAR);
+            list.SetGraphicsRootSignature(&rs);
+            list.SetPipelineState(&pso);
+            whole(list, SIZE);
+            ia(list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, &vb);
+            list.IASetIndexBuffer(Some(&view));
+            list.OMSetRenderTargets(1, Some(&views.handles[0]), false, None);
+            list.DrawIndexedInstanced(6, 1, 0, 0, 0);
+            // Wholly past the view: nothing.
+            list.DrawIndexedInstanced(3, 1, 3, 0, 0);
+            read_target(device, list, &t)
+        })
+        .pixels()
+    });
+    let Some(image) = same("indices past the view", &results) else {
+        return;
+    };
+    let w = SIZE.0;
+    // The first triangle (top left) only.
+    assert_eq!(px(&image, w, 0, 0), [255, 0, 0, 255]);
+    assert_eq!(px(&image, w, 7, 7), [0, 0, 0, 0]);
+}
+
 /// Whether `device` takes a depth bias from the list (`OPTIONS16`).
 fn dynamic_depth_bias(device: &ID3D12Device) -> bool {
     let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();

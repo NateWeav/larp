@@ -498,7 +498,7 @@ impl List {
                     Argument::DrawIndexed => Shape::Indexed,
                     _ => Shape::Mesh,
                 };
-                self.draw_with("ExecuteIndirect", shape, |device, f, command, _| {
+                self.draw_with("ExecuteIndirect", shape, |device, f, command, _, _| {
                     let mesh = if shape == Shape::Mesh {
                         Some(
                             f.mesh

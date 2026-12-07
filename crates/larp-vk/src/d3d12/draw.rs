@@ -126,6 +126,8 @@ pub struct Functions {
     /// `dynamicRenderingUnusedAttachments`: a scope's attachments need not
     /// be exactly the pipeline's ([`key_of`]).
     pub unused_attachments: bool,
+    /// `VK_KHR_maintenance5`: index buffers bound with their view's size.
+    pub maintenance5: Option<ash::khr::maintenance5::Device>,
     /// `depthBiasClamp`: without it a bias is set unclamped
     /// (VUID-vkCmdSetDepthBias-depthBiasClamp-00790).
     pub depth_bias_clamp: bool,
@@ -161,6 +163,9 @@ impl Functions {
             null_descriptor: caps.null_descriptor,
             unused_attachments: caps.dynamic_rendering_unused_attachments,
             depth_bias_clamp: caps.depth_bias_clamp,
+            maintenance5: caps
+                .maintenance5
+                .then(|| ash::khr::maintenance5::Device::new(vk.instance().raw(), vk.raw())),
             gate: std::sync::OnceLock::new(),
             core: core.clone(),
         }
@@ -806,6 +811,9 @@ pub struct Bound {
     /// The views the pipeline's input slots were bound from, by slot.
     vertex_views: Vec<D3D12_VERTEX_BUFFER_VIEW>,
     index_view: Option<D3D12_INDEX_BUFFER_VIEW>,
+    /// The indices the bound index buffer's view holds (within its
+    /// buffer): an indexed draw is bounded to them.
+    index_limit: u32,
     // What a draw fills before it compares with the above.
     new_viewports: Vec<vk::Viewport>,
     new_scissors: Vec<vk::Rect2D>,
@@ -1080,18 +1088,19 @@ impl Bound {
         }
     }
 
-    /// The index buffer of `view`: buffer, offset, type.
+    /// The index buffer of `view`: buffer, offset, the bytes of whole
+    /// indices the view holds within the buffer, type.
     fn index_buffer(
         &mut self,
         vk: &crate::Device,
         view: &D3D12_INDEX_BUFFER_VIEW,
-    ) -> Result<(vk::Buffer, u64, vk::IndexType)> {
+    ) -> Result<(vk::Buffer, u64, u64, vk::IndexType)> {
         let ty = match view.Format {
             DXGI_FORMAT_R16_UINT => vk::IndexType::UINT16,
             DXGI_FORMAT_R32_UINT => vk::IndexType::UINT32,
             f => bail!("an index buffer of format {}", f.0),
         };
-        let (buffer, offset, _) = self.find(vk, view.BufferLocation).with_context(|| {
+        let (buffer, offset, rest) = self.find(vk, view.BufferLocation).with_context(|| {
             format!(
                 "the index buffer at {:#x}: no buffer of this device there",
                 view.BufferLocation
@@ -1103,7 +1112,9 @@ impl Bound {
             "an index buffer at {:#x}, not aligned to its indices",
             view.BufferLocation
         );
-        Ok((buffer, offset, ty))
+        let unit = if ty == vk::IndexType::UINT16 { 2 } else { 4 };
+        let size = u64::from(view.SizeInBytes).min(rest) / unit * unit;
+        Ok((buffer, offset, size, ty))
     }
 }
 
@@ -1500,11 +1511,23 @@ impl Binder {
         if shape == Shape::Indexed {
             let view = self.draw.index_buffer.context("no index buffer set")?;
             if self.gfx.index_view != Some(view) {
-                let (buffer, offset, ty) = self.gfx.index_buffer(&core.vk, &view)?;
+                let (buffer, offset, size, ty) = self.gfx.index_buffer(&core.vk, &view)?;
                 // SAFETY: recording; a live buffer of this device, the
-                // offset aligned to the type.
-                unsafe { device.cmd_bind_index_buffer(command, buffer, offset, ty) };
+                // offset aligned to the type, `size` whole indices inside
+                // the buffer from there (VUID-vkCmdBindIndexBuffer2-size-
+                // 08767, -08768), and not 0 (a view of nothing binds the
+                // rest, which no draw reads: its limit is 0).
+                unsafe {
+                    match &functions.maintenance5 {
+                        Some(m5) if size > 0 => {
+                            m5.cmd_bind_index_buffer2(command, buffer, offset, size, ty)
+                        }
+                        _ => device.cmd_bind_index_buffer(command, buffer, offset, ty),
+                    }
+                };
                 self.gfx.index_view = Some(view);
+                self.gfx.index_limit = (size / if ty == vk::IndexType::UINT16 { 2 } else { 4 })
+                    .min(u64::from(u32::MAX)) as u32;
             }
         }
         self.ready |= shape.readies();
@@ -1524,7 +1547,7 @@ impl List {
         &self,
         what: &'static str,
         shape: Shape,
-        f: impl FnOnce(&ash::Device, &Functions, vk::CommandBuffer, &Pool) -> Result<()>,
+        f: impl FnOnce(&ash::Device, &Functions, vk::CommandBuffer, &Pool, u32) -> Result<()>,
     ) {
         if self.kind != D3D12_COMMAND_LIST_TYPE_DIRECT {
             // D3D12 draws on direct lists only; the family of another may
@@ -1543,14 +1566,14 @@ impl List {
                 // Nothing set since a draw of this shape readied the
                 // command buffer, in the scope still open.
                 b.draw_again(o.held, o.device, o.command);
-                f(o.device, functions, o.command, o.pool)
+                f(o.device, functions, o.command, o.pool, b.gfx.index_limit)
             } else {
                 b.ready_draw(
                     core, functions, o.held, o.command, o.pool, o.textures, o.scopes, shape,
                 )
                 .and_then(|go| {
                     if go {
-                        f(o.device, functions, o.command, o.pool)
+                        f(o.device, functions, o.command, o.pool, b.gfx.index_limit)
                     } else {
                         Ok(())
                     }
@@ -1567,12 +1590,16 @@ impl List {
         if vertices == 0 || instances == 0 {
             return;
         }
-        self.draw_with("DrawInstanced", Shape::Vertices, |device, _, command, _| {
-            // SAFETY: recording in a scope with everything the pipeline
-            // reads bound.
-            unsafe { device.cmd_draw(command, vertices, instances, first, base) };
-            Ok(())
-        });
+        self.draw_with(
+            "DrawInstanced",
+            Shape::Vertices,
+            |device, _, command, _, _| {
+                // SAFETY: recording in a scope with everything the pipeline
+                // reads bound.
+                unsafe { device.cmd_draw(command, vertices, instances, first, base) };
+                Ok(())
+            },
+        );
     }
 
     pub(super) fn draw_indexed_instanced(
@@ -1589,8 +1616,19 @@ impl List {
         self.draw_with(
             "DrawIndexedInstanced",
             Shape::Indexed,
-            |device, _, command, _| {
-                // SAFETY: as above, with the index buffer bound.
+            |device, _, command, _, limit| {
+                // Within the view: Vulkan reads no index past the range
+                // bound (VUID-vkCmdDrawIndexed-robustBufferAccess2-08798,
+                // the device is not made with robust access), where
+                // D3D12 reads index 0 (the out-of-bounds index fetch of
+                // the D3D11.3 functional specification). The primitives past the
+                // view, of index 0 on D3D12, are not drawn.
+                let indices = indices.min(limit.saturating_sub(first));
+                if indices == 0 {
+                    return Ok(());
+                }
+                // SAFETY: as above, with the index buffer bound and the
+                // indices inside its range.
                 unsafe {
                     device.cmd_draw_indexed(
                         command,
@@ -1610,15 +1648,19 @@ impl List {
         if x == 0 || y == 0 || z == 0 {
             return;
         }
-        self.draw_with("DispatchMesh", Shape::Mesh, |_, functions, command, _| {
-            let mesh = functions
-                .mesh
-                .as_ref()
-                .context("a mesh draw on a device without VK_EXT_mesh_shader")?;
-            // SAFETY: as above, with a mesh pipeline bound.
-            unsafe { mesh.cmd_draw_mesh_tasks(command, x, y, z) };
-            Ok(())
-        });
+        self.draw_with(
+            "DispatchMesh",
+            Shape::Mesh,
+            |_, functions, command, _, _| {
+                let mesh = functions
+                    .mesh
+                    .as_ref()
+                    .context("a mesh draw on a device without VK_EXT_mesh_shader")?;
+                // SAFETY: as above, with a mesh pipeline bound.
+                unsafe { mesh.cmd_draw_mesh_tasks(command, x, y, z) };
+                Ok(())
+            },
+        );
     }
 }
 
