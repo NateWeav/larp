@@ -845,6 +845,14 @@ pub(crate) fn d3d12_debug_on() -> bool {
     *ON.get_or_init(|| larp_core::switch::on("LARP_D3D12_DEBUG"))
 }
 
+/// `LARP_VK_VALIDATION`: whether the Vulkan host is made with the Khronos
+/// validation layer. Its own switch: the D3D12 debug-layer switches name a
+/// layer of the system's D3D12, which a Vulkan run never loads.
+pub(crate) fn vk_validation_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_VK_VALIDATION"))
+}
+
 /// `LARP_D3D12_GBV`: whether GPU-based validation is asked for, which acts
 /// only with the debug layer on ([`d3d12_debug_on`]). Read once per run.
 pub(crate) fn d3d12_gbv_on() -> bool {
@@ -2066,6 +2074,12 @@ fn windows_pipeline_identity_uses_device_instance_across_luid_changes() {
 }
 
 fn create() -> windows::core::Result<Host> {
+    if on_vulkan() {
+        return Err(windows::core::Error::new(
+            windows::Win32::Foundation::E_NOTIMPL,
+            "the Vulkan host's device is not made yet",
+        ));
+    }
     // Before the device: vkd3d-proton reads its options when it is made.
     crate::pipeline::prepare_host();
     // And PIX's capture libraries hook its making.
@@ -12836,6 +12850,89 @@ unsafe extern "system" {
         size: usize,
         written: *mut usize,
     ) -> i32;
+}
+
+/// The host graphics API the layer runs the title's commands on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HostApi {
+    /// The system's D3D12 (or vkd3d-proton's under Wine): the default.
+    D3d12,
+    /// Vulkan, through `larp_vk`'s D3D12 objects.
+    Vulkan,
+}
+
+/// `LARP_HOST`'s value as a host: `vulkan` is Vulkan, unset, empty or
+/// `d3d12` is D3D12 (case and surrounding whitespace ignored); any other
+/// value is D3D12 too, and `Err` carries it for the warning.
+fn host_api_from(value: Option<&str>) -> Result<HostApi, String> {
+    let Some(value) = value else { return Ok(HostApi::D3d12) };
+    match value.trim().to_ascii_lowercase().as_str() {
+        "" | "d3d12" => Ok(HostApi::D3d12),
+        "vulkan" => Ok(HostApi::Vulkan),
+        _ => Err(value.to_owned()),
+    }
+}
+
+/// `LARP_HOST`: which host API this run uses, read once and said once. Every
+/// choice that differs between the hosts asks this (or [`on_vulkan`]), so the
+/// whole run sees one answer, settled before the host device is made.
+pub(crate) fn host_api() -> HostApi {
+    static API: OnceLock<HostApi> = OnceLock::new();
+    *API.get_or_init(|| {
+        let api = match host_api_from(std::env::var("LARP_HOST").ok().as_deref()) {
+            Ok(api) => api,
+            Err(value) => {
+                tracing::warn!("LARP_HOST: {value:?} is no host (d3d12 or vulkan), D3D12 is used");
+                HostApi::D3d12
+            }
+        };
+        match api {
+            HostApi::D3d12 => tracing::info!("host API: D3D12 (LARP_HOST)"),
+            HostApi::Vulkan => tracing::info!("host API: Vulkan (LARP_HOST=vulkan)"),
+        }
+        api
+    })
+}
+
+/// Whether the host is Vulkan (`LARP_HOST=vulkan`, [`host_api`]): the host
+/// device is `larp_vk`'s, its pipelines take SPIR-V, its swap chain is its
+/// own, and what is handed a real D3D12 device (vendor SDKs, PIX, the debug
+/// layer) is off.
+pub(crate) fn on_vulkan() -> bool {
+    host_api() == HostApi::Vulkan
+}
+
+/// Whether the layer's own pass `what` can be made on this host: its code
+/// is DXBC alone, which a Vulkan host refuses (it takes SPIR-V only). On
+/// Vulkan the pass is not made and that is said once, by name, so the
+/// title runs on without it.
+pub(crate) fn own_pass_dxbc_only(what: &'static str) -> bool {
+    if !on_vulkan() {
+        return false;
+    }
+    static SAID: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if !said.contains(&what) {
+        said.push(what);
+        tracing::warn!(pass = what, "layer pass: not made on the Vulkan host, it has no SPIR-V build yet");
+    }
+    true
+}
+
+#[cfg(test)]
+mod host_api_tests {
+    use super::{HostApi, host_api_from};
+
+    #[test]
+    fn host_api_is_d3d12_unless_vulkan_is_named() {
+        assert_eq!(host_api_from(None), Ok(HostApi::D3d12));
+        assert_eq!(host_api_from(Some("")), Ok(HostApi::D3d12));
+        assert_eq!(host_api_from(Some("d3d12")), Ok(HostApi::D3d12));
+        assert_eq!(host_api_from(Some(" D3D12 ")), Ok(HostApi::D3d12));
+        assert_eq!(host_api_from(Some("vulkan")), Ok(HostApi::Vulkan));
+        assert_eq!(host_api_from(Some("Vulkan ")), Ok(HostApi::Vulkan));
+        assert_eq!(host_api_from(Some("vk")), Err("vk".to_owned()));
+    }
 }
 
 /// Whether we run under Wine (ntdll exports `wine_get_version`).
