@@ -223,3 +223,85 @@ fn permutations_made_whole_and_fast_linked_from_libraries() {
     }
     gpu.assert_valid();
 }
+
+fn compute_shader(n: usize, salt: u64) -> Arc<Shader> {
+    let src = format!(
+        "@group(5) @binding(0) var<storage, read_write> out: array<u32>;
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
+    var x = id.x + {n}u;
+    for (var i = 0u; i < 64u; i++) {{ x = x * 1664525u + 1013904223u + (x >> {}u); }}
+    out[id.x] = x + {}u;
+}}",
+        n % 7 + 1,
+        salt % 1_000_000
+    );
+    Arc::new(Shader::new(
+        Stage::Compute,
+        wgsl(&src),
+        block(Stage::Compute, &[]),
+    ))
+}
+
+/// The time to make `shaders`' compute pipelines on `threads` threads.
+fn make_computes(engine: &Engine, shaders: &[Arc<Shader>], threads: usize) -> Duration {
+    let began = Instant::now();
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|t| {
+        for _ in 0..threads {
+            t.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, Relaxed);
+                    let Some(shader) = shaders.get(i) else { break };
+                    engine
+                        .compute(&ComputeDesc {
+                            shader: shader.clone(),
+                        })
+                        .unwrap();
+                }
+            });
+        }
+    });
+    began.elapsed()
+}
+
+#[test]
+#[ignore = "a measurement: run with --ignored --nocapture"]
+fn compute_pipelines_made_cold_and_from_the_store() {
+    let Some(gpu) = gpu() else { return };
+    const N: usize = 96;
+    let salt = nonce();
+    let scratch = Scratch::new("timing-compute");
+    let options = || EngineOptions {
+        link_mode: Some(LinkMode::Whole),
+        pipelines_dir: Some(scratch.0.clone()),
+        ..EngineOptions::default()
+    };
+    for threads in [1, THREADS] {
+        // Shaders of their own for each thread count: the driver's own
+        // cache has none of them.
+        let shaders: Vec<_> = (0..N)
+            .map(|i| compute_shader(i, salt + threads as u64))
+            .collect();
+        let cold = Engine::new(gpu.device.clone(), options()).unwrap();
+        let t_cold = make_computes(&cold, &shaders, threads);
+        cold.flush();
+        let c = cold.counts();
+        drop(cold);
+        let warm = Engine::new(gpu.device.clone(), options()).unwrap();
+        let t_warm = make_computes(&warm, &shaders, threads);
+        let w = warm.counts();
+        let per = |d: Duration| d.as_secs_f64() * 1e3 / N as f64;
+        eprintln!(
+            "{N} compute pipelines on {threads} thread(s): cold {:.2} ms each \
+             ({:.2} ms of compiling each, summed over threads; {} compiled), \
+             from the store {:.2} ms each ({} loaded, {} compiled)",
+            per(t_cold),
+            c.compute.ms() / N as f64,
+            c.compute.compiled.n,
+            per(t_warm),
+            w.compute.loaded.n,
+            w.compute.compiled.n
+        );
+    }
+}

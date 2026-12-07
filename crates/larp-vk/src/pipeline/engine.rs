@@ -83,6 +83,65 @@ pub struct EngineOptions {
     pub no_link_sharing: bool,
 }
 
+/// Things made once while something holds them, by key: one making for
+/// callers asking at once, a [`Weak`] kept so a thing goes with its last
+/// holder.
+type Sharing<V> = Mutex<HashMap<Key, Arc<OnceLock<Result<Weak<V>, Arc<str>>>>>>;
+
+/// The thing of `key` in `map` while one is held, else made by `make`;
+/// whether it was there. Callers asking for one at once wait for one
+/// making; a failure is handed to them and forgotten.
+fn share<V>(
+    map: &Sharing<V>,
+    key: Key,
+    make: impl FnOnce() -> Result<V>,
+) -> Result<(Arc<V>, bool)> {
+    let mut make = Some(make);
+    loop {
+        let slot = map
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(key)
+            .or_default()
+            .clone();
+        let mut strong = None;
+        let result = slot.get_or_init(|| {
+            let make = make.take().expect("made once");
+            match make() {
+                Ok(v) => {
+                    let v = Arc::new(v);
+                    let weak = Arc::downgrade(&v);
+                    strong = Some(v);
+                    Ok(weak)
+                }
+                Err(e) => Err(format!("{e:#}").into()),
+            }
+        });
+        if let Some(v) = strong {
+            return Ok((v, false));
+        }
+        let found = match result {
+            Ok(weak) => weak.upgrade(),
+            Err(_) => None,
+        };
+        if let Some(v) = found {
+            return Ok((v, true));
+        }
+        // Failed, or every holder let it go: forget the slot.
+        let mut held = map.lock().unwrap_or_else(|e| e.into_inner());
+        if held.get(&key).is_some_and(|s| Arc::ptr_eq(s, &slot)) {
+            held.remove(&key);
+        }
+        drop(held);
+        if let Err(e) = result {
+            return Err(anyhow!("{e}"));
+        }
+        if make.is_none() {
+            bail!("a pipeline made here was let go at once");
+        }
+    }
+}
+
 /// Each made thing at most once, however many ask at once.
 struct Slots<V> {
     map: Mutex<HashMap<Key, Arc<OnceLock<Result<Arc<V>, Arc<str>>>>>>,
@@ -249,6 +308,7 @@ struct Counters {
     inline_links: Outcomes,
     whole: Outcomes,
     compute: Outcomes,
+    shared_computes: AtomicU64,
     refused: AtomicU64,
 }
 
@@ -274,6 +334,9 @@ pub struct Counts {
     /// Whole graphics pipelines (`Whole`).
     pub whole: Made,
     pub compute: Made,
+    /// Compute pipelines handed out that share another's `VkPipeline`
+    /// (the same shader and samplers).
+    pub shared_computes: u64,
     /// Stored entries the driver did not take whole.
     pub refused: u64,
     pub store: StoreCounts,
@@ -331,7 +394,10 @@ struct Shared {
     libraries: Slots<Library>,
     /// Linked (or whole) pipelines by the key of their parts, while a
     /// [`Pipeline`] holds them.
-    links: Mutex<HashMap<Key, Arc<OnceLock<Result<Weak<Linked>, Arc<str>>>>>>,
+    links: Sharing<Linked>,
+    /// Compute pipelines by the key of their shader and samplers, while a
+    /// [`Pipeline`] holds them.
+    computes: Sharing<Owned>,
     store: Store,
     /// The data of an empty pipeline cache: what the driver gives for a
     /// cache it kept nothing in.
@@ -448,6 +514,7 @@ impl Engine {
             layouts: Slots::default(),
             libraries: Slots::default(),
             links: Mutex::default(),
+            computes: Mutex::default(),
             store,
             empty_cache,
             counts: Counters::default(),
@@ -583,7 +650,12 @@ impl Engine {
         })
     }
 
-    /// A compute pipeline (`CreateComputePipelineState`).
+    /// A compute pipeline (`CreateComputePipelineState`). Identical
+    /// descriptions (shader and immediate samplers) share one `VkPipeline`
+    /// while one of them is held, as graphics pipelines share a link; its
+    /// compiled data is kept in the store and taken from it by the next
+    /// engine on the scope. Pipelines of different descriptions are made at
+    /// once on the threads that ask, under no shared lock.
     pub fn compute(&self, desc: &ComputeDesc) -> Result<Pipeline> {
         let s = &self.shared;
         let shader = &desc.shader;
@@ -596,17 +668,28 @@ impl Engine {
         let mut h = Hasher::new("compute", s.flavour);
         h.shader(shader);
         h.samplers(&shader.static_samplers);
-        let began = Instant::now();
-        let (raw, origin) =
-            s.cached(h.finish(), |cache| s.create_compute(shader, &layout, cache))?;
-        s.counts.compute.add(origin, began);
+        let key = h.finish();
+        let make = || {
+            let began = Instant::now();
+            let (raw, origin) = s.cached(key, |cache| s.create_compute(shader, &layout, cache))?;
+            s.counts.compute.add(origin, began);
+            Ok(Owned {
+                raw,
+                device: s.device.clone(),
+            })
+        };
+        let (owned, shared) = if s.share_links {
+            share(&s.computes, key, make)?
+        } else {
+            (Arc::new(make()?), false)
+        };
+        if shared {
+            s.counts.shared_computes.fetch_add(1, Relaxed);
+        }
         Ok(Pipeline {
             inner: Arc::new(Inner {
                 layout,
-                kind: Kind::Compute(Owned {
-                    raw,
-                    device: s.device.clone(),
-                }),
+                kind: Kind::Compute(owned),
             }),
         })
     }
@@ -798,6 +881,7 @@ impl Engine {
             inline_links: c.inline_links.get(),
             whole: c.whole.get(),
             compute: c.compute.get(),
+            shared_computes: c.shared_computes.load(Relaxed),
             refused: c.refused.load(Relaxed),
             store: self.shared.store.counts(),
         }
@@ -826,6 +910,8 @@ impl Engine {
             inline_links = c.inline_links.n(),
             whole = c.whole.n(),
             compute = c.compute.n(),
+            compute_ms = format_args!("{:.0}", c.compute.ms()),
+            shared_computes = c.shared_computes,
             refused = c.refused,
             written = c.store.written,
             "vulkan pipelines since the engine was made"
@@ -977,58 +1063,13 @@ impl Shared {
     }
 
     /// The linked pipeline of `key` while one is held, else made by
-    /// `make`; whether it was there. Callers asking for one at once wait
-    /// for one making.
+    /// `make`; whether it was there ([`share`]).
     fn linked(
         &self,
         key: Key,
         make: impl FnOnce() -> Result<Linked>,
     ) -> Result<(Arc<Linked>, bool)> {
-        let mut make = Some(make);
-        loop {
-            let slot = self
-                .links
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .entry(key)
-                .or_default()
-                .clone();
-            let mut strong = None;
-            let result = slot.get_or_init(|| {
-                let make = make.take().expect("made once");
-                match make() {
-                    Ok(linked) => {
-                        let linked = Arc::new(linked);
-                        let weak = Arc::downgrade(&linked);
-                        strong = Some(linked);
-                        Ok(weak)
-                    }
-                    Err(e) => Err(format!("{e:#}").into()),
-                }
-            });
-            if let Some(linked) = strong {
-                return Ok((linked, false));
-            }
-            let found = match result {
-                Ok(weak) => weak.upgrade(),
-                Err(_) => None,
-            };
-            if let Some(linked) = found {
-                return Ok((linked, true));
-            }
-            // Failed, or every holder let it go: forget the slot.
-            let mut links = self.links.lock().unwrap_or_else(|e| e.into_inner());
-            if links.get(&key).is_some_and(|s| Arc::ptr_eq(s, &slot)) {
-                links.remove(&key);
-            }
-            drop(links);
-            if let Err(e) = result {
-                return Err(anyhow!("{e}"));
-            }
-            if make.is_none() {
-                bail!("a linked pipeline made here was let go at once");
-            }
-        }
+        share(&self.links, key, make)
     }
 
     /// Makes the linked (or whole) pipeline of `desc`'s parts.
@@ -1647,7 +1688,7 @@ enum Kind {
         /// `states` as bits.
         mask: States,
     },
-    Compute(Owned),
+    Compute(Arc<Owned>),
 }
 
 struct Inner {
