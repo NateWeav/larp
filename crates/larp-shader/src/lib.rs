@@ -80,6 +80,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/spirv/resources.rs"),
         include_str!("emit/spirv/structure.rs"),
         include_str!("emit/spirv/tests.rs"),
+        include_str!("emit/spirv/vulkan.rs"),
         include_str!("emit/threading.rs"),
         include_str!("emit/validator.rs"),
         include_str!("emit/wave.rs"),

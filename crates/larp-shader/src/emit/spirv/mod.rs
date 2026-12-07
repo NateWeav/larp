@@ -40,6 +40,8 @@ mod resources;
 mod structure;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) mod vulkan;
 
 use std::cell::RefCell;
 

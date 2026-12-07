@@ -236,3 +236,56 @@ pub(crate) fn build(stmts: &[Stmt]) -> Shader {
     }
     s
 }
+
+/// How a run of statements ends.
+enum Flow {
+    Normal,
+    /// Out of this many loops more than the innermost.
+    Break(usize),
+    Continue,
+    Return,
+}
+
+/// `stmts` run for one thread from value `v` on the CPU, as the module
+/// runs: the last value stored, or `None` where a loop goes round more than
+/// `budget` times in all.
+pub(crate) fn evaluate(stmts: &[Stmt], v: u32, budget: u32) -> Option<u32> {
+    fn run(stmts: &[Stmt], v: &mut u32, out: &mut u32, budget: &mut u32) -> Option<Flow> {
+        for st in stmts {
+            match st {
+                Stmt::Work(k) => {
+                    *v = v.wrapping_mul(3).wrapping_add(*k);
+                    *out = *v;
+                }
+                Stmt::If(a, b) => {
+                    let arm = if *v & 1 != 0 { a } else { b };
+                    match run(arm, v, out, budget)? {
+                        Flow::Normal => {}
+                        f => return Some(f),
+                    }
+                }
+                Stmt::Loop(body, test) => loop {
+                    *budget = budget.checked_sub(1)?;
+                    match run(body, v, out, budget)? {
+                        Flow::Normal | Flow::Continue => {}
+                        Flow::Break(0) => break,
+                        Flow::Break(n) => return Some(Flow::Break(n - 1)),
+                        Flow::Return => return Some(Flow::Return),
+                    }
+                    if *test && *v >= 7 {
+                        break;
+                    }
+                },
+                Stmt::Break(n) => return Some(Flow::Break(*n)),
+                Stmt::Continue => return Some(Flow::Continue),
+                Stmt::Return => return Some(Flow::Return),
+            }
+        }
+        Some(Flow::Normal)
+    }
+    let (mut v, mut out, mut budget) = (v, 0, budget);
+    match run(stmts, &mut v, &mut out, &mut budget)? {
+        Flow::Return => Some(out),
+        _ => Some(v),
+    }
+}

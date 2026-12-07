@@ -227,3 +227,50 @@ fn the_dxil_of_hand_built_modules_is_unchanged() {
     // (made by the DXIL writer before the SPIR-V writer came)
     assert_eq!(&h.finalize().to_hex()[..16], "4a2b100d133148b4");
 }
+
+/// Runs the random programs that end on the host's Vulkan driver and
+/// compares what each thread stores with the CPU's run of the program:
+/// the structurisation keeps what the program does, not only its form.
+#[test]
+fn random_structured_programs_compute_on_the_gpu_what_the_cpu_does() {
+    use super::programs::{Rng, build, evaluate, random};
+    use super::vulkan::{Bindings, Gpu, Value, push_constants};
+    let Some(gpu) = Gpu::get() else { return };
+    let gpu = gpu.lock().unwrap_or_else(|e| e.into_inner());
+    let mut rng = Rng(0x0123_4567_89ab_cdef);
+    let inputs: Vec<u32> = (0..64u32)
+        .map(|t| t.wrapping_mul(0x9e37_79b9) >> 7)
+        .collect();
+    let mut ran = 0;
+    for k in 0..400 {
+        let p = random(&mut rng, 1 + k % 4, 0);
+        let expected: Option<Vec<u32>> = inputs.iter().map(|&v| evaluate(&p, v, 64)).collect();
+        let Some(expected) = expected else { continue };
+        let s = build(&p);
+        let bytes = with_spirv(SpirvOptions::default(), || s.finish_target())
+            .unwrap_or_else(|e| panic!("program {k} {p:?}: {e}"));
+        let words = words_of(&bytes);
+        let input = gpu.buffer(&inputs);
+        let output = gpu.buffer(&[0; 64]);
+        // (root SRV 0 by address, root UAV 1 a table of one view)
+        let args = super::root_args(0, &[], &[0], &[1], |_| false);
+        let push = push_constants(
+            larp_bind::Stage::Compute,
+            &args,
+            &[Value::Address(input.address), Value::Index(0)],
+        );
+        let bind = Bindings {
+            push,
+            storage: vec![&output],
+        };
+        gpu.run(&words, 64, None, [1, 1, 1], &bind)
+            .unwrap_or_else(|e| panic!("program {k}: {e}"));
+        let got = gpu.read(&output);
+        gpu.free(input);
+        gpu.free(output);
+        assert_eq!(got, expected, "program {k} {p:?}");
+        ran += 1;
+    }
+    eprintln!("{ran} random programs ran on {}", gpu.name);
+    assert!(ran > 100);
+}

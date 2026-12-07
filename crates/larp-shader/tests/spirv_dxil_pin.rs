@@ -3,6 +3,7 @@
 //! these; a deliberate change to the DXIL translation updates them.
 
 #[path = "page_boundaries/page_boundary_input.rs"]
+#[allow(dead_code)]
 mod page_boundary_input;
 
 use page_boundary_input::boundary_container;

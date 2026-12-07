@@ -167,14 +167,45 @@ struct Checks {
     host: Option<(Host, emit::HostShader)>,
 }
 
+/// With `--spirv`: SPIR-V in place of DXIL, and spirv-val if validating.
+static SPIRV: std::sync::OnceLock<Option<Option<PathBuf>>> = std::sync::OnceLock::new();
+
+/// The SDK's `spirv-val`.
+fn spirv_val() -> Result<PathBuf> {
+    let sdk = std::env::var_os("VULKAN_SDK").map(PathBuf::from).or_else(|| {
+        std::fs::read_dir(r"C:\VulkanSDK").ok()?.filter_map(Result::ok).map(|e| e.path()).max()
+    });
+    let exe = sdk.map(|d| d.join("Bin").join("spirv-val.exe")).filter(|p| p.is_file());
+    exe.ok_or_else(|| anyhow::anyhow!("no spirv-val (set VULKAN_SDK)"))
+}
+
 pub fn run(
     paths: Vec<PathBuf>,
     validate: bool,
     pipelines: bool,
     list: bool,
     jobs: Option<usize>,
+    spirv: bool,
 ) -> Result<()> {
     let paths = crate::default_paths(paths)?;
+    if spirv {
+        let val = if validate { Some(spirv_val()?) } else { None };
+        if let Some(v) = &val {
+            println!("validator    {}", v.display());
+        }
+        let _ = SPIRV.set(Some(val));
+        return run_inner(paths, false, false, list, jobs);
+    }
+    run_inner(paths, validate, pipelines, list, jobs)
+}
+
+fn run_inner(
+    paths: Vec<PathBuf>,
+    validate: bool,
+    pipelines: bool,
+    list: bool,
+    jobs: Option<usize>,
+) -> Result<()> {
     // As the layer does, with our replacements (`shader_replace`).
     shader_replace::open().map_err(anyhow::Error::msg)?;
     // `LARP_HOST_MAX_WAVE=32`: translate as for a host whose waves have
@@ -475,7 +506,14 @@ fn translate_program(
             if let (Some(r), Some(i), Some(s)) = (res, raised, structured) {
                 let label = || format!("{} {:?}", example(), p.stage);
                 *counter(t, p.stage, 0) += 1;
-                match emit::emit(container, p, &program, &s, &i, &r) {
+                let target = match SPIRV.get() {
+                    Some(Some(_)) => emit::Target::Spirv(emit::SpirvOptions {
+                        max_subgroup: 64,
+                        ..Default::default()
+                    }),
+                    _ => emit::Target::Dxil,
+                };
+                match emit::emit_for(&target, container, p, &program, &s, &i, &r) {
                     Ok(mut shader) => {
                         *counter(t, p.stage, 1) += 1;
                         emitted = true;
@@ -503,7 +541,9 @@ fn translate_program(
                         }
                         // As the layer does, our own code in place of
                         // the translation's; the checks below are then of it.
+                        // (No replacements for SPIR-V: they are DXIL.)
                         let replaced = shader_replace::stage_name(shader.stage)
+                            .filter(|_| shader.spirv().is_none())
                             .and_then(|stage| shader_replace::apply(hash, stage, &mut shader));
                         if let Some(file) = replaced {
                             t.replaced += 1;
@@ -529,7 +569,10 @@ fn translate_program(
             t.fail(reason, || format!("{} {:?}", example(), p.stage));
         }
     }
-    if !emitted && let Some(stage) = shader_replace::stage_name(p.stage) {
+    if !emitted
+        && SPIRV.get().is_none()
+        && let Some(stage) = shader_replace::stage_name(p.stage)
+    {
         // As the layer does: a replacement with an interface of its own made from the layout.
         let replaced = shader_replace::without_translation(hash, stage, p).and_then(|mut shader| {
             shader_replace::apply(hash, stage, &mut shader).map(|file| (shader, file))
@@ -573,6 +616,9 @@ fn check(
     }
     if t.list && shader.root_srvs.contains(&emit::SLOT_SHIFTS) {
         t.lines.push(format!("{}  adds raw view shifts (t253)", label()));
+    }
+    if let Some(words) = shader.spirv() {
+        return check_spirv(&words, shader.stage, t, label);
     }
     // `LARP_EMIT_DUMP` with `--list`: every emitted shader as a file.
     if t.list
@@ -645,6 +691,53 @@ fn check(
 
 /// Emission counts of `stage`'s kind: 0 programs, 1 emitted, 2 validated,
 /// 3 pipelines.
+/// Checks a SPIR-V module with spirv-val, where `--validate` asks for it:
+/// the module goes to a file under the temporary directory and back out.
+fn check_spirv(words: &[u32], stage: HwStage, t: &mut Tally, label: impl Fn() -> String) {
+    let Some(Some(Some(val))) = SPIRV.get() else { return };
+    let bytes = bytemuck_words(words);
+    let dir = std::env::temp_dir().join("larp-spirv");
+    let _ = std::fs::create_dir_all(&dir);
+    let file = dir.join(format!("{}.spv", &blake3::hash(&bytes).to_hex()[..16]));
+    if std::fs::write(&file, &bytes).is_err() {
+        return t.fail("spirv-val: no temporary file".into(), &label);
+    }
+    let out = std::process::Command::new(val)
+        .args(["--target-env", "vulkan1.3"])
+        .arg(&file)
+        .output();
+    let keep = std::env::var_os("LARP_SPIRV_KEEP").is_some();
+    match out {
+        Ok(o) if o.status.success() => {
+            *counter(t, stage, 2) += 1;
+            if !keep {
+                let _ = std::fs::remove_file(&file);
+            }
+        }
+        Ok(o) => {
+            let text = String::from_utf8_lossy(&o.stderr).into_owned() + &String::from_utf8_lossy(&o.stdout);
+            let first = text.lines().find(|l| l.contains("error")).unwrap_or("").to_owned();
+            // (ids and names differ between modules: one reason for all)
+            let reason: String = first
+                .split(['\'', '%'])
+                .enumerate()
+                .filter(|(k, _)| k % 2 == 0)
+                .map(|(_, s)| s)
+                .collect::<Vec<_>>()
+                .join("_")
+                .chars()
+                .map(|c| if c.is_ascii_digit() { 'N' } else { c })
+                .collect();
+            t.fail(format!("spirv-val: {reason}"), || format!("{} {}", label(), file.display()));
+        }
+        Err(e) => t.fail(format!("spirv-val: {e}"), &label),
+    }
+}
+
+fn bytemuck_words(words: &[u32]) -> Vec<u8> {
+    words.iter().flat_map(|w| w.to_le_bytes()).collect()
+}
+
 fn counter(t: &mut Tally, stage: HwStage, k: usize) -> &mut usize {
     let [a, b, c, d] = match stage {
         HwStage::Cs => [

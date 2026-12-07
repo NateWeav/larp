@@ -577,6 +577,19 @@ fn translate_structured(c: &Container, native: &NativeProgram, p: &ir::Program) 
     emit(c, native, p, &st, &io, &res)
 }
 
+/// [`emit`] for `target`.
+pub fn emit_for(
+    target: &Target,
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<HostShader, ShaderError> {
+    for_target(target, || emit(c, native, p, st, io, res))
+}
+
 /// Emits a program whose earlier stages already ran.
 pub fn emit(
     c: &Container,
