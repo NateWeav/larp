@@ -34,7 +34,7 @@ use crate::caps::Caps;
 
 /// Changed whenever what a key covers changes, so that a library kept on
 /// disk under an older scheme is never taken for a newer one.
-const KEY_VERSION: u32 = 1;
+const KEY_VERSION: u32 = 2;
 
 /// A key: BLAKE3 of what a library or pipeline is made from.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -115,10 +115,10 @@ impl Dynamics {
     /// What `caps` lets be dynamic.
     ///
     /// Left static even where the device could set them: polygon mode,
-    /// logic op, alpha-to-one and line rasterisation mode. The device is
-    /// made without `fillModeNonSolid`, `logicOp`, `alphaToOne` and
-    /// `VK_EXT_line_rasterization`, so they have one value and declaring
-    /// them dynamic only adds calls.
+    /// logic op, alpha-to-one and line rasterisation mode. A title's
+    /// wireframe, logic op and line modes are rare enough that a library
+    /// of their own costs less than a call at every draw; they are in the
+    /// keys ([`split`]).
     pub fn of(caps: &Caps) -> Self {
         let d = caps.dynamic_state3;
         Self {
@@ -305,6 +305,7 @@ pub fn split(desc: &GraphicsDesc, dynamics: &Dynamics, flavour: Flavour) -> Part
                 for b in &input.bindings {
                     h.u32(b.binding);
                     h.i32(b.rate.as_raw());
+                    h.u32(b.divisor);
                 }
                 h.u32(input.attributes.len() as u32);
                 for a in &input.attributes {
@@ -342,6 +343,15 @@ pub fn split(desc: &GraphicsDesc, dynamics: &Dynamics, flavour: Flavour) -> Part
         if !d.conservative {
             h.bool(desc.raster.conservative);
         }
+        h.i32(desc.raster.polygon_mode.as_raw());
+        // The line mode drawn, which the output state can turn off
+        // (`engine::line_mode_allowed`).
+        h.i32(
+            desc.raster
+                .line
+                .filter(|&l| super::engine::line_mode_allowed(l, desc))
+                .map_or(-1, |l| l.vk().as_raw()),
+        );
         h.finish()
     };
 
@@ -372,6 +382,7 @@ pub fn split(desc: &GraphicsDesc, dynamics: &Dynamics, flavour: Flavour) -> Part
         }
         h.i32(t.depth.as_raw());
         h.i32(t.stencil.as_raw());
+        h.i32(desc.blend.logic_op.map_or(-1, |op| op.as_raw()));
         h.bool(ms.sample_shading);
         if ms.sample_shading {
             multisample(&mut h, desc);
@@ -541,6 +552,7 @@ mod tests {
                     bindings: vec![VertexBinding {
                         binding: 0,
                         rate: vk::VertexInputRate::VERTEX,
+                        divisor: 1,
                     }],
                     attributes: vec![VertexAttribute {
                         location: 0,
@@ -697,6 +709,30 @@ mod tests {
                     d
                 },
                 vec![Part::PreRaster],
+            ),
+            (
+                {
+                    let mut d = desc();
+                    d.raster.polygon_mode = vk::PolygonMode::LINE;
+                    d
+                },
+                vec![Part::PreRaster],
+            ),
+            (
+                {
+                    let mut d = desc();
+                    d.raster.line = Some(crate::convert::state::LineMode::AlphaAntialiased);
+                    d
+                },
+                vec![Part::PreRaster],
+            ),
+            (
+                {
+                    let mut d = desc();
+                    d.blend.logic_op = Some(vk::LogicOp::XOR);
+                    d
+                },
+                vec![Part::Output],
             ),
             (
                 {
