@@ -207,6 +207,16 @@ pub struct Caps {
     /// `multiview` (core 1.1): D3D12's view instancing would be made of
     /// it; the pipeline engine makes every pipeline with a view mask of 0.
     pub multiview: bool,
+    /// `vulkanMemoryModel` (and its device scope), `variablePointers` (and
+    /// its storage-buffer form) and `storageBuffer16BitAccess` (cores 1.2
+    /// and 1.1, optional): not used by the translator; enabled where offered
+    /// because FidelityFX's shaders declare them (`crate::vendor::amd`), and
+    /// a core feature is the host's to enable.
+    pub vulkan_memory_model: bool,
+    pub vulkan_memory_model_device_scope: bool,
+    pub variable_pointers_storage_buffer: bool,
+    pub variable_pointers: bool,
+    pub storage_buffer_16bit_access: bool,
     /// `maintenance5` (vertex buffers bound with `VK_WHOLE_SIZE` beside
     /// sized ones) and `maintenance6`.
     pub maintenance5: bool,
