@@ -570,13 +570,16 @@ impl List {
         at: u64,
         count: Option<(&Resource, u64)>,
     ) {
+        if self.kind == D3D12_COMMAND_LIST_TYPE_COPY {
+            tracing::error!("ExecuteIndirect of dispatches on a copy list: dropped");
+            return self.fail(E_INVALIDARG);
+        }
         let functions = &self.device.draws;
         self.bind_outside("ExecuteIndirect", |b, core, command, pool| {
             let device = core.vk.raw();
             let (buffer, from, step) = match count {
                 None => (args.buffer, at, u64::from(stride)),
                 Some((c, count_at)) => {
-                    ensure!(pool.graphics, "a counted dispatch on a copy list");
                     let g = functions
                         .gate
                         .get_or_init(|| make_gate(device))

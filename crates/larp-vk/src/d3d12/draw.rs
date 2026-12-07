@@ -989,6 +989,15 @@ impl List {
         shape: Shape,
         f: impl FnOnce(&ash::Device, &Functions, vk::CommandBuffer, &Pool) -> Result<()>,
     ) {
+        if self.kind != D3D12_COMMAND_LIST_TYPE_DIRECT {
+            // D3D12 draws on direct lists only; the family of another may
+            // not run graphics work at all.
+            tracing::error!(
+                kind = self.kind.0,
+                "{what} on a list that is not direct: dropped"
+            );
+            return self.fail(E_INVALIDARG);
+        }
         let core = &self.device.core;
         let functions = &self.device.draws;
         let mut failed = false;
