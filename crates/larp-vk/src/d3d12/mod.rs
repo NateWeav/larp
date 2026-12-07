@@ -58,6 +58,7 @@ pub mod descriptor;
 pub mod device;
 pub mod features;
 pub mod fence;
+pub mod foreign;
 pub mod layout;
 pub mod list;
 pub mod memory;
