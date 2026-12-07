@@ -1799,7 +1799,8 @@ fn say_drained() {
 
 /// Breakable-glass alpha prepass pixel shader that crashes AMD's `amdxc64`
 /// shader compiler on RX 9060 XT / 9070 XT (RDNA 3/4). Skipped automatically
-/// on AMD GPUs unless `LARP_AMD_GLASS_PREPASS=1`.
+/// on AMD GPUs under D3D12 unless `LARP_AMD_GLASS_PREPASS=1`. The Vulkan host
+/// compiles with AMD's Vulkan compiler, not `amdxc64`, and keeps it.
 const AMD_GLASS_PREPASS: &str = "cad3ecfdcdcf2a7d";
 
 /// Parses `LARP_LEAVE_OUT` hashes (with an optional `0x` prefix) and invalid entries.
@@ -1851,7 +1852,13 @@ fn amd_glass_left_out(shaders: &[Arc<Shader>]) -> bool {
     }
     static IS_AMD: OnceLock<bool> = OnceLock::new();
     let is_amd = *IS_AMD.get_or_init(|| crate::host::host().is_some_and(|h| h.is_amd()));
-    is_amd && shaders.iter().any(|s| s.hash.eq_ignore_ascii_case(AMD_GLASS_PREPASS))
+    glass_left_out(is_amd, crate::host::on_vulkan(), shaders)
+}
+
+/// Whether the glass prepass is among `shaders` where it crashes the
+/// compiler: on an AMD card, on D3D12.
+fn glass_left_out(amd: bool, vulkan: bool, shaders: &[Arc<Shader>]) -> bool {
+    amd && !vulkan && shaders.iter().any(|s| s.hash.eq_ignore_ascii_case(AMD_GLASS_PREPASS))
 }
 
 fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
@@ -2193,5 +2200,27 @@ mod leave_out_tests {
         assert_eq!(invalid, ["all", "not-a-hash", "0x", "1234"]);
         assert_eq!(parse_leave_out(None), (Vec::new(), Vec::new()));
         assert_eq!(parse_leave_out(Some(" , ")), (Vec::new(), Vec::new()));
+    }
+
+    /// `amdxc64` is AMD's D3D12 compiler: the Vulkan host compiles the glass
+    /// prepass with AMD's Vulkan compiler and draws it.
+    #[test]
+    fn the_glass_prepass_is_left_out_on_amd_under_d3d12_only() {
+        use super::{AMD_GLASS_PREPASS, Shader, glass_left_out};
+        use std::sync::{Arc, OnceLock};
+        let shader = |hash: &str| {
+            Arc::new(Shader {
+                stage: "pixel",
+                hash: hash.to_owned(),
+                container: Default::default(),
+                translated: OnceLock::new(),
+                quad: OnceLock::new(),
+            })
+        };
+        let glass = [shader("0123456789abcdef"), shader(&AMD_GLASS_PREPASS.to_uppercase())];
+        assert!(glass_left_out(true, false, &glass));
+        assert!(!glass_left_out(true, true, &glass));
+        assert!(!glass_left_out(false, false, &glass));
+        assert!(!glass_left_out(true, false, &glass[..1]));
     }
 }
