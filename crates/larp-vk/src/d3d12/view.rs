@@ -32,9 +32,9 @@
 //! What is not carried: `ResourceMinLODClamp` (Vulkan needs
 //! `VK_EXT_image_view_min_lod`), a 3D texture's unordered access view of
 //! some of its depth slices (`FirstWSlice`: the whole depth is viewed),
-//! the counter of an append buffer view, and views of acceleration
-//! structures are their address read as the structure's (the ray tracing
-//! part decides what a structure's address is).
+//! the counter of an append buffer view. Views of acceleration structures
+//! are their address, which is the structure's
+//! ([`crate::d3d12::raytracing`]).
 
 use std::sync::Arc;
 
@@ -1030,7 +1030,17 @@ impl Device {
     ) {
         // SAFETY: the caller passes a description or null.
         let desc = unsafe { desc.as_ref() };
-        let made = srv(&self.textures, ours(&resource), desc);
+        let made = match desc {
+            // A structure view names an address, no resource (D3D12 wants
+            // the resource null): the object there, made where none is
+            // ([`crate::d3d12::raytracing::view`]).
+            Some(d) if d.ViewDimension == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE => {
+                // SAFETY: the member the dimension names.
+                let location = unsafe { d.Anonymous.RaytracingAccelerationStructure.Location };
+                crate::d3d12::raytracing::view(self, location)
+            }
+            _ => srv(&self.textures, ours(&resource), desc),
+        };
         let null = Desc::Null(match &made {
             Ok(d) => d.kind().unwrap_or(HeapKind::SampledImage),
             Err(_) => HeapKind::SampledImage,
