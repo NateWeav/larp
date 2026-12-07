@@ -509,7 +509,17 @@ pub struct StaticSet {
 }
 
 impl StaticSet {
-    pub(crate) fn new(device: Arc<Device>, heaps: &Heaps, list: &[StaticSampler]) -> Result<Self> {
+    /// The samplers of `list` for the shader stages `stages`: a stage's
+    /// own only, never `ALL`. With independent sets, a set the other
+    /// library leaves null must have no bindings for that library's
+    /// stages (VUID-VkGraphicsPipelineCreateInfo-pLibraries-06681 and
+    /// -flags-06679).
+    pub(crate) fn new(
+        device: Arc<Device>,
+        heaps: &Heaps,
+        list: &[StaticSampler],
+        stages: vk::ShaderStageFlags,
+    ) -> Result<Self> {
         let raw = device.raw();
         let count = list.len() as u32;
         if heaps.mode == DescriptorMode::Buffer {
@@ -541,7 +551,7 @@ impl StaticSet {
                     .binding(i as u32)
                     .descriptor_type(vk::DescriptorType::SAMPLER)
                     .descriptor_count(1)
-                    .stage_flags(vk::ShaderStageFlags::ALL)
+                    .stage_flags(stages)
                     .immutable_samplers(std::slice::from_ref(s))
             })
             .collect();

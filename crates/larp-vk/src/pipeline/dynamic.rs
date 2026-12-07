@@ -18,7 +18,10 @@ use super::desc::{Geometry, GraphicsDesc};
 pub struct VertexBuffer {
     pub buffer: vk::Buffer,
     pub offset: u64,
-    /// `vk::WHOLE_SIZE` for the rest of the buffer.
+    /// The bytes bound (D3D12's `SizeInBytes`). `vk::WHOLE_SIZE` is taken
+    /// only where every buffer of the draw has it: without `maintenance5`
+    /// it is not a valid size (VUID-vkCmdBindVertexBuffers2-pSizes-03358),
+    /// and the sizes are then left out.
     pub size: u64,
     pub stride: u64,
 }
@@ -275,6 +278,7 @@ pub unsafe fn record(
         let buffers: Vec<vk::Buffer> = draw.vertex_buffers.iter().map(|b| b.buffer).collect();
         let offsets: Vec<u64> = draw.vertex_buffers.iter().map(|b| b.offset).collect();
         let sizes: Vec<u64> = draw.vertex_buffers.iter().map(|b| b.size).collect();
+        let whole = sizes.iter().all(|&s| s == vk::WHOLE_SIZE);
         let strides: Vec<u64> = draw.vertex_buffers.iter().map(|b| b.stride).collect();
         // With `VERTEX_INPUT_BINDING_STRIDE` the strides are set here;
         // with `VERTEX_INPUT_EXT` they were set above and none is given.
@@ -286,7 +290,7 @@ pub unsafe fn record(
                 0,
                 &buffers,
                 &offsets,
-                Some(&sizes),
+                (!whole).then_some(sizes.as_slice()),
                 with_strides.then_some(strides.as_slice()),
             )
         };

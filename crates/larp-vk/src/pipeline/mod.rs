@@ -29,7 +29,7 @@ pub use desc::{
     VertexAttribute, VertexBinding, VertexInput,
 };
 pub use dynamic::{DrawValues, VertexBuffer};
-pub use engine::{Count, Counts, Engine, EngineOptions, Pipeline};
+pub use engine::{Count, Counts, Engine, EngineOptions, Made, Origin, Pipeline};
 pub use layout::{AccelerationHeap, DescriptorMode, HeapCapacity, Heaps, PipelineLayout};
 pub use split::{Dynamics, Flavour, Key, Part, Parts};
 pub use store::{CacheIdentity, Found, Store, StoreCounts};
