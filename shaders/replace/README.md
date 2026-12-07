@@ -2,8 +2,9 @@
 
 HLSL of our own for title programs whose translation is the wrong shape: written by hand, or made from
 the translation (below, "From a translation"). Each file here,
-`<hash>.<stage>.hlsl`, compiles to `target/shader-replace/<hash>.<stage>.dxil`; every run uses the compiled
-container in place of the translator's code for that program. The layer finds that folder from its executable's
+`<hash>.<stage>.hlsl`, compiles to `target/shader-replace/<hash>.<stage>.dxil` for the D3D12 host and, where
+the build finds DXC's SPIR-V back end, to `<hash>.<stage>.spv` beside it for the Vulkan host (below, "Both
+hosts"); every run uses the compiled code of its host in place of the translator's for that program. The layer finds that folder from its executable's
 place (or `shader-replace` beside it, a distribution's), and `LARP_SHADER_REPLACE=<folder, as a Windows path>`
 names another. The mechanism, the folder's lookup and what it checks: `crates/larp-gpu/src/shader_replace.rs`.
 
@@ -283,6 +284,58 @@ dxc with the build script's flags (validated, so the container's digest is set, 
 reflection stripped). A container compiled without
 validation (`-Vd`, digest zero) is accepted: the layer sets the digest native D3D12 checks and says so in the
 log line.
+
+## Both hosts
+
+One source serves both. Every replacement includes `larp_bindings.hlsli` after `view_heap_layout.hlsli` and
+names its bindings once, in a list given to `LARP_BINDINGS`, in place of declarations by register:
+
+```hlsl
+#include "view_heap_layout.hlsli"
+#include "larp_bindings.hlsli"
+#define BINDINGS(X)     X(USER, UserData, uint4, ud, 3)                              /* cbuffer UserData : register(b0, space0) { uint4 ud[3]; } */     X(SRV_TABLE, ByteAddressBuffer, table_lists, 252)            /* t252 space1, a table of one view */     X(SRV, ByteAddressBuffer, view_shifts, 253)                  /* t253 space1, a root descriptor */     X(UAV, RWByteAddressBuffer, rt_pool, 254)                    /* u254 space1, a root descriptor */     X(STRUCTURE, RaytracingAccelerationStructure, scene0, 248)   /* t248 space1 */     X(SAMPLER, SamplerState, samp0, 0)                           /* s0 space0 */
+LARP_BINDINGS(BINDINGS)
+```
+
+The items: `USER(cb, type, member, rows)` (`USER_PACKED` adds `: packoffset(c0)`), `SRV`, `SRV_TABLE`, `UAV`,
+`UAV_TABLE`, `STRUCTURE` and `SAMPLER` (`type, name, register`). A root view is a `_TABLE` where the host binds
+it as a table of one view: `t252`, and every root UAV but `u253`, `u252` and the positions' `u248`..`u251`,
+`u254` (`larp_shader::emit::root_view_is_table`); the loader refuses the other form by name.
+
+- **D3D12** (DXIL, as before): each item is the declaration by register it stands for, nothing else, so the
+  container is the same byte for byte.
+- **Vulkan** (SPIR-V, `LARP_VULKAN` defined, laid out by `crates/larp-bind`): the items are members of the
+  stage's one push constant block, `larp_user` the user data and `larp_t<n>`, `larp_u<n>` (`larp_b<n>`) a root
+  view, and the names the code reads are taken from it: the user data as the array it was; a root view the host
+  binds by address as a raw buffer (`Load`, `Load<T>`, `Load2`-`4`, `Store`, `Store2`-`4`, `InterlockedAdd`,
+  `InterlockedMax`, `InterlockedOr`) through `vk::RawBufferLoad`/`Store` and `vk::BufferPointer`; a table as
+  `ResourceDescriptorHeap[index]`; a structure by `OpConvertUToAccelerationStructureKHR` of its address;
+  immediate samplers at binding `n` of the stage's set. `ResourceDescriptorHeap[]` and
+  `SamplerDescriptorHeap[]` are DXC's own arrays, which the build moves to the set of their kind.
+
+Two more macros where the hosts differ: `LARP_LOCATION(n)` before a pixel or vertex stage's input or output (its
+signature register: DXC would number them in order) and `LARP_HEAP_R32UI(RWTexture2D, i)` (or `RWTexture3D`) for
+a texture an atomic reaches, `ResourceDescriptorHeap[i]` on D3D12 and an R32ui storage image on Vulkan. Pass a
+scalar, not `x.x`, as an `out` argument: DXC's SPIR-V back end crashes on a swizzle of a scalar there.
+
+The build (`apps/larp/build.rs`) compiles each source to `<hash>.<stage>.spv` beside the `.dxil`, and in
+`heap-2097152/` (not `nvidia-od/`, a D3D12 driver's): DXC with `-spirv -fspv-target-env=vulkan1.3 -HV 2021 -O3
+-fspv-use-unknown-image-format` (and `-fvk-use-dx-position-w` for a pixel stage), checked by `spirv-val
+--target-env vulkan1.3`, entry `main`, with the `larp_bind::Notes` the build knows (`larp.wave 32` for a source
+with `[WaveSize(32)]`, which DXC's SPIR-V drops; `larp.samplers n`). The DXC is the Vulkan SDK's
+(`VULKAN_SDK`), else a `dxc` on the path that compiles the header's needs; without one no `.spv` is written and
+the DXIL is built as before. A `.spv` is a little-endian SPIR-V 1.6 module; to replace a program on the Vulkan
+host alone, a `.spv` written so (and its `.views` / `.interface`) is enough.
+
+The member offsets are the loader's: when the program is first used (`crates/larp-gpu/src/shader_replace.rs`,
+`lay_out`) it puts each member where `larp_bind::block` puts that root argument of the translation's interface,
+checking that the interface has it, that it has the argument's form (a 64-bit address, a 32-bit heap index, the
+user data within its dwords), that a structure is read exactly at `t248`..`t251`, that every descriptor lies where
+larp-bind lays them out for the stage (the heap's kinds in sets 0 to 6 at binding 0, the sampler heap in set 7, the
+stage's immediate samplers the translation has in set 8, or 9 for a pixel stage), that its inputs and outputs are
+the translation's, and gives the module the block's size in its notes. A program whose SPIR-V translation fails
+while its DXIL one does is laid out by the DXIL one's interface. A block larger than the stage's share of the push
+constants (read through an address) is refused.
 
 ## What the log says
 
