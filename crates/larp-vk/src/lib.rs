@@ -1,0 +1,24 @@
+//! The host side on Vulkan.
+//!
+//! `larp-gpu` runs the title's command streams on a host graphics API;
+//! this crate is that host on Vulkan, in place of D3D12. [`instance`]
+//! lists the adapters and reads what each offers into [`caps`],
+//! [`device`] makes the logical device.
+//!
+//! Graphics pipelines are the reason for it. The title creates every
+//! permutation of its materials (tens of thousands of pipelines over a
+//! few thousand shaders), and a host that compiles each pipeline whole
+//! compiles the same shaders over and over. Here a pipeline's parts are
+//! compiled once into libraries (`VK_EXT_graphics_pipeline_library`) and
+//! a pipeline is linked from them, without compiling where the driver
+//! links fast ([`caps::LinkMode`]); the optimised pipeline is made behind
+//! it and takes its place.
+
+pub mod caps;
+pub mod device;
+pub mod instance;
+
+pub use ash;
+pub use caps::{Caps, LinkMode};
+pub use device::Device;
+pub use instance::{Adapter, Identity, Instance};

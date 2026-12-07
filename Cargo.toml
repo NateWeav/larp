@@ -21,6 +21,8 @@ larp-formats = { path = "crates/larp-formats" }
 larp-pipeline = { path = "crates/larp-pipeline" }
 larp-game = { path = "crates/larp-game" }
 larp-tracy = { path = "crates/larp-tracy" }
+larp-vk = { path = "crates/larp-vk" }
+larp-bind = { path = "crates/larp-bind" }
 
 # External crates
 anyhow = "1.0.104"
@@ -33,6 +35,9 @@ windows-sys = "0.61.2"
 windows = "0.62.2"
 windows-core = "0.62.2"
 blake3 = "1.8.7"
+# Vulkan bindings for the Vulkan host (`larp-vk`); the loader is found at
+# run time, so nothing links against the SDK (MIT OR Apache-2.0).
+ash = { version = "0.38.0", default-features = false, features = ["loaded", "std"] }
 memchr = "2.8.3"
 # x86-64 instruction decoding, for the loader's search of title code (MIT).
 iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "instr_info"] }

@@ -1,0 +1,13 @@
+[package]
+name = "larp-bind"
+description = "How a translated shader's bindings lie on a Vulkan host: the one layout the shader emitter and the host both go by."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

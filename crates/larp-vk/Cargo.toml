@@ -1,0 +1,17 @@
+[package]
+name = "larp-vk"
+description = "The host side on Vulkan: adapters, the device, and pipelines linked from libraries."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+ash.workspace = true
+blake3.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true
