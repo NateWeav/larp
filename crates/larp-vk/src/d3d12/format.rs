@@ -1,0 +1,208 @@
+//! The little of formats `CheckFeatureSupport` needs before the format
+//! tables of [`crate::convert`] exist: which Vulkan format a DXGI format
+//! is, for the formats a host texture or typed buffer view is made in,
+//! and how many planes it has. Private to this module, and replaced by
+//! `convert`'s table when that lands.
+
+use ash::vk;
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::*;
+
+/// The Vulkan format of `f`, `None` for one not listed (or `UNKNOWN`).
+/// Typeless formats are their unsigned-integer or unorm sibling, as a
+/// texture made in them is.
+pub fn vk_format(f: DXGI_FORMAT) -> Option<vk::Format> {
+    use vk::Format as V;
+    Some(match f {
+        DXGI_FORMAT_R32G32B32A32_TYPELESS | DXGI_FORMAT_R32G32B32A32_UINT => V::R32G32B32A32_UINT,
+        DXGI_FORMAT_R32G32B32A32_FLOAT => V::R32G32B32A32_SFLOAT,
+        DXGI_FORMAT_R32G32B32A32_SINT => V::R32G32B32A32_SINT,
+        DXGI_FORMAT_R32G32B32_TYPELESS | DXGI_FORMAT_R32G32B32_UINT => V::R32G32B32_UINT,
+        DXGI_FORMAT_R32G32B32_FLOAT => V::R32G32B32_SFLOAT,
+        DXGI_FORMAT_R32G32B32_SINT => V::R32G32B32_SINT,
+        DXGI_FORMAT_R16G16B16A16_TYPELESS | DXGI_FORMAT_R16G16B16A16_UINT => V::R16G16B16A16_UINT,
+        DXGI_FORMAT_R16G16B16A16_FLOAT => V::R16G16B16A16_SFLOAT,
+        DXGI_FORMAT_R16G16B16A16_UNORM => V::R16G16B16A16_UNORM,
+        DXGI_FORMAT_R16G16B16A16_SNORM => V::R16G16B16A16_SNORM,
+        DXGI_FORMAT_R16G16B16A16_SINT => V::R16G16B16A16_SINT,
+        DXGI_FORMAT_R32G32_TYPELESS | DXGI_FORMAT_R32G32_UINT => V::R32G32_UINT,
+        DXGI_FORMAT_R32G32_FLOAT => V::R32G32_SFLOAT,
+        DXGI_FORMAT_R32G32_SINT => V::R32G32_SINT,
+        DXGI_FORMAT_D32_FLOAT_S8X24_UINT | DXGI_FORMAT_R32G8X24_TYPELESS => V::D32_SFLOAT_S8_UINT,
+        DXGI_FORMAT_R10G10B10A2_TYPELESS | DXGI_FORMAT_R10G10B10A2_UNORM => {
+            V::A2B10G10R10_UNORM_PACK32
+        }
+        DXGI_FORMAT_R10G10B10A2_UINT => V::A2B10G10R10_UINT_PACK32,
+        DXGI_FORMAT_R11G11B10_FLOAT => V::B10G11R11_UFLOAT_PACK32,
+        DXGI_FORMAT_R8G8B8A8_TYPELESS | DXGI_FORMAT_R8G8B8A8_UNORM => V::R8G8B8A8_UNORM,
+        DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => V::R8G8B8A8_SRGB,
+        DXGI_FORMAT_R8G8B8A8_UINT => V::R8G8B8A8_UINT,
+        DXGI_FORMAT_R8G8B8A8_SNORM => V::R8G8B8A8_SNORM,
+        DXGI_FORMAT_R8G8B8A8_SINT => V::R8G8B8A8_SINT,
+        DXGI_FORMAT_R16G16_TYPELESS | DXGI_FORMAT_R16G16_UINT => V::R16G16_UINT,
+        DXGI_FORMAT_R16G16_FLOAT => V::R16G16_SFLOAT,
+        DXGI_FORMAT_R16G16_UNORM => V::R16G16_UNORM,
+        DXGI_FORMAT_R16G16_SNORM => V::R16G16_SNORM,
+        DXGI_FORMAT_R16G16_SINT => V::R16G16_SINT,
+        DXGI_FORMAT_R32_TYPELESS | DXGI_FORMAT_R32_UINT => V::R32_UINT,
+        DXGI_FORMAT_D32_FLOAT => V::D32_SFLOAT,
+        DXGI_FORMAT_R32_FLOAT => V::R32_SFLOAT,
+        DXGI_FORMAT_R32_SINT => V::R32_SINT,
+        DXGI_FORMAT_R24G8_TYPELESS | DXGI_FORMAT_D24_UNORM_S8_UINT => V::D24_UNORM_S8_UINT,
+        DXGI_FORMAT_R8G8_TYPELESS | DXGI_FORMAT_R8G8_UNORM => V::R8G8_UNORM,
+        DXGI_FORMAT_R8G8_UINT => V::R8G8_UINT,
+        DXGI_FORMAT_R8G8_SNORM => V::R8G8_SNORM,
+        DXGI_FORMAT_R8G8_SINT => V::R8G8_SINT,
+        DXGI_FORMAT_R16_TYPELESS | DXGI_FORMAT_R16_UINT => V::R16_UINT,
+        DXGI_FORMAT_R16_FLOAT => V::R16_SFLOAT,
+        DXGI_FORMAT_D16_UNORM => V::D16_UNORM,
+        DXGI_FORMAT_R16_UNORM => V::R16_UNORM,
+        DXGI_FORMAT_R16_SNORM => V::R16_SNORM,
+        DXGI_FORMAT_R16_SINT => V::R16_SINT,
+        DXGI_FORMAT_R8_TYPELESS | DXGI_FORMAT_R8_UNORM => V::R8_UNORM,
+        DXGI_FORMAT_R8_UINT => V::R8_UINT,
+        DXGI_FORMAT_R8_SNORM => V::R8_SNORM,
+        DXGI_FORMAT_R8_SINT => V::R8_SINT,
+        DXGI_FORMAT_R9G9B9E5_SHAREDEXP => V::E5B9G9R9_UFLOAT_PACK32,
+        DXGI_FORMAT_BC1_TYPELESS | DXGI_FORMAT_BC1_UNORM => V::BC1_RGBA_UNORM_BLOCK,
+        DXGI_FORMAT_BC1_UNORM_SRGB => V::BC1_RGBA_SRGB_BLOCK,
+        DXGI_FORMAT_BC2_TYPELESS | DXGI_FORMAT_BC2_UNORM => V::BC2_UNORM_BLOCK,
+        DXGI_FORMAT_BC2_UNORM_SRGB => V::BC2_SRGB_BLOCK,
+        DXGI_FORMAT_BC3_TYPELESS | DXGI_FORMAT_BC3_UNORM => V::BC3_UNORM_BLOCK,
+        DXGI_FORMAT_BC3_UNORM_SRGB => V::BC3_SRGB_BLOCK,
+        DXGI_FORMAT_BC4_TYPELESS | DXGI_FORMAT_BC4_UNORM => V::BC4_UNORM_BLOCK,
+        DXGI_FORMAT_BC4_SNORM => V::BC4_SNORM_BLOCK,
+        DXGI_FORMAT_BC5_TYPELESS | DXGI_FORMAT_BC5_UNORM => V::BC5_UNORM_BLOCK,
+        DXGI_FORMAT_BC5_SNORM => V::BC5_SNORM_BLOCK,
+        DXGI_FORMAT_B5G6R5_UNORM => V::R5G6B5_UNORM_PACK16,
+        DXGI_FORMAT_B5G5R5A1_UNORM => V::A1R5G5B5_UNORM_PACK16,
+        DXGI_FORMAT_B8G8R8A8_TYPELESS | DXGI_FORMAT_B8G8R8A8_UNORM => V::B8G8R8A8_UNORM,
+        DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => V::B8G8R8A8_SRGB,
+        DXGI_FORMAT_B8G8R8X8_TYPELESS | DXGI_FORMAT_B8G8R8X8_UNORM => V::B8G8R8A8_UNORM,
+        DXGI_FORMAT_B8G8R8X8_UNORM_SRGB => V::B8G8R8A8_SRGB,
+        DXGI_FORMAT_BC6H_TYPELESS | DXGI_FORMAT_BC6H_UF16 => V::BC6H_UFLOAT_BLOCK,
+        DXGI_FORMAT_BC6H_SF16 => V::BC6H_SFLOAT_BLOCK,
+        DXGI_FORMAT_BC7_TYPELESS | DXGI_FORMAT_BC7_UNORM => V::BC7_UNORM_BLOCK,
+        DXGI_FORMAT_BC7_UNORM_SRGB => V::BC7_SRGB_BLOCK,
+        DXGI_FORMAT_B4G4R4A4_UNORM => V::A4R4G4B4_UNORM_PACK16,
+        _ => return None,
+    })
+}
+
+/// `D3D12_FEATURE_FORMAT_INFO`'s planes: two for the depth-stencil
+/// formats with stencil and the two-plane video formats, one for the rest
+/// D3D12 knows. `None` past the last format D3D12 lists.
+pub fn plane_count(f: DXGI_FORMAT) -> Option<u8> {
+    match f {
+        DXGI_FORMAT_R32G8X24_TYPELESS
+        | DXGI_FORMAT_D32_FLOAT_S8X24_UINT
+        | DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS
+        | DXGI_FORMAT_X32_TYPELESS_G8X24_UINT
+        | DXGI_FORMAT_R24G8_TYPELESS
+        | DXGI_FORMAT_D24_UNORM_S8_UINT
+        | DXGI_FORMAT_R24_UNORM_X8_TYPELESS
+        | DXGI_FORMAT_X24_TYPELESS_G8_UINT
+        | DXGI_FORMAT_NV12
+        | DXGI_FORMAT_P010
+        | DXGI_FORMAT_P016
+        | DXGI_FORMAT_420_OPAQUE
+        | DXGI_FORMAT_NV11
+        | DXGI_FORMAT_P208 => Some(2),
+        DXGI_FORMAT_UNKNOWN => None,
+        f if f.0 <= DXGI_FORMAT_A4B4G4R4_UNORM.0 => Some(1),
+        _ => None,
+    }
+}
+
+/// What D3D12 says a format supports (`D3D12_FORMAT_SUPPORT1` and `2`),
+/// read from the Vulkan format's features: for a texture of optimal
+/// tiling, and for a buffer.
+pub fn support(
+    optimal: vk::FormatFeatureFlags2,
+    buffer: vk::FormatFeatureFlags2,
+    format: DXGI_FORMAT,
+) -> (D3D12_FORMAT_SUPPORT1, D3D12_FORMAT_SUPPORT2) {
+    use vk::FormatFeatureFlags2 as F;
+    let mut one = 0;
+    let mut two = 0;
+    if optimal.contains(F::SAMPLED_IMAGE) {
+        one |= D3D12_FORMAT_SUPPORT1_TEXTURE1D.0
+            | D3D12_FORMAT_SUPPORT1_TEXTURE2D.0
+            | D3D12_FORMAT_SUPPORT1_TEXTURE3D.0
+            | D3D12_FORMAT_SUPPORT1_TEXTURECUBE.0
+            | D3D12_FORMAT_SUPPORT1_SHADER_LOAD.0
+            | D3D12_FORMAT_SUPPORT1_MIP.0
+            | D3D12_FORMAT_SUPPORT1_CAST_WITHIN_BIT_LAYOUT.0;
+        if optimal.contains(F::SAMPLED_IMAGE_FILTER_LINEAR) {
+            one |= D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE.0 | D3D12_FORMAT_SUPPORT1_SHADER_GATHER.0;
+        }
+        if optimal.contains(F::SAMPLED_IMAGE_DEPTH_COMPARISON) {
+            one |= D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE_COMPARISON.0
+                | D3D12_FORMAT_SUPPORT1_SHADER_GATHER_COMPARISON.0;
+        }
+    }
+    if optimal.contains(F::COLOR_ATTACHMENT) {
+        one |= D3D12_FORMAT_SUPPORT1_RENDER_TARGET.0;
+        if optimal.contains(F::COLOR_ATTACHMENT_BLEND) {
+            one |= D3D12_FORMAT_SUPPORT1_BLENDABLE.0;
+        }
+    }
+    if optimal.contains(F::DEPTH_STENCIL_ATTACHMENT) {
+        one |= D3D12_FORMAT_SUPPORT1_DEPTH_STENCIL.0;
+    }
+    if optimal.contains(F::STORAGE_IMAGE) || buffer.contains(F::STORAGE_TEXEL_BUFFER) {
+        one |= D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0;
+        two |= D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE.0;
+        if optimal.contains(F::STORAGE_READ_WITHOUT_FORMAT) {
+            two |= D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD.0;
+        }
+    }
+    if optimal.contains(F::STORAGE_IMAGE_ATOMIC) || buffer.contains(F::STORAGE_TEXEL_BUFFER_ATOMIC)
+    {
+        two |= D3D12_FORMAT_SUPPORT2_UAV_ATOMIC_ADD.0
+            | D3D12_FORMAT_SUPPORT2_UAV_ATOMIC_BITWISE_OPS.0
+            | D3D12_FORMAT_SUPPORT2_UAV_ATOMIC_COMPARE_STORE_OR_COMPARE_EXCHANGE.0
+            | D3D12_FORMAT_SUPPORT2_UAV_ATOMIC_EXCHANGE.0
+            | D3D12_FORMAT_SUPPORT2_UAV_ATOMIC_SIGNED_MIN_OR_MAX.0
+            | D3D12_FORMAT_SUPPORT2_UAV_ATOMIC_UNSIGNED_MIN_OR_MAX.0;
+    }
+    if buffer.contains(F::UNIFORM_TEXEL_BUFFER) {
+        one |= D3D12_FORMAT_SUPPORT1_BUFFER.0 | D3D12_FORMAT_SUPPORT1_SHADER_LOAD.0;
+    }
+    if buffer.contains(F::VERTEX_BUFFER) {
+        one |= D3D12_FORMAT_SUPPORT1_IA_VERTEX_BUFFER.0;
+    }
+    if matches!(format, DXGI_FORMAT_R16_UINT | DXGI_FORMAT_R32_UINT) {
+        one |= D3D12_FORMAT_SUPPORT1_IA_INDEX_BUFFER.0;
+    }
+    (D3D12_FORMAT_SUPPORT1(one), D3D12_FORMAT_SUPPORT2(two))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn depth_stencil_formats_have_two_planes_and_colour_one() {
+        assert_eq!(plane_count(DXGI_FORMAT_D24_UNORM_S8_UINT), Some(2));
+        assert_eq!(plane_count(DXGI_FORMAT_R32G8X24_TYPELESS), Some(2));
+        assert_eq!(plane_count(DXGI_FORMAT_D32_FLOAT), Some(1));
+        assert_eq!(plane_count(DXGI_FORMAT_R8G8B8A8_UNORM), Some(1));
+        assert_eq!(plane_count(DXGI_FORMAT_UNKNOWN), None);
+    }
+
+    #[test]
+    fn a_format_that_renders_and_is_stored_says_so() {
+        use vk::FormatFeatureFlags2 as F;
+        let (one, two) = support(
+            F::SAMPLED_IMAGE | F::COLOR_ATTACHMENT | F::STORAGE_IMAGE,
+            F::UNIFORM_TEXEL_BUFFER,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+        );
+        let both = D3D12_FORMAT_SUPPORT1_RENDER_TARGET.0
+            | D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0;
+        assert_eq!(one.0 & both, both);
+        assert_ne!(two.0 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE.0, 0);
+        assert_eq!(two.0 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD.0, 0);
+    }
+}

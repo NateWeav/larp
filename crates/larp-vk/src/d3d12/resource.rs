@@ -1,0 +1,631 @@
+//! `ID3D12Resource` for buffers: committed (memory of its own), placed
+//! (in a heap at an offset, aliasing whatever else lies there) and
+//! reserved (tiles bound to heaps by `UpdateTileMappings`).
+//!
+//! A buffer is a `VkBuffer` made for every use a D3D12 buffer has
+//! ([`Core::buffer_info`]); its GPU address is its device address. A
+//! texture is the textures part's: making one answers `E_NOTIMPL`.
+
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use ash::vk;
+use windows::Win32::Foundation::E_INVALIDARG;
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
+use windows_core::{ComObject, HRESULT, Interface, implement};
+
+use crate::d3d12::core::Core;
+use crate::d3d12::device::Device;
+use crate::d3d12::memory::{self, Heap, Memory};
+use crate::d3d12::object::{Base, device_child, stub};
+
+/// D3D12's tile: 64 KiB (`D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES`).
+pub const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
+
+/// What a buffer's bytes are.
+enum Place {
+    Committed {
+        props: D3D12_HEAP_PROPERTIES,
+        flags: D3D12_HEAP_FLAGS,
+        memory: Option<Memory>,
+    },
+    Placed {
+        heap: ComObject<Heap>,
+    },
+    /// Tiles bound to heaps, which it holds while it may be bound to them.
+    Reserved {
+        heaps: Mutex<Vec<ComObject<Heap>>>,
+    },
+}
+
+/// `ID3D12Resource`.
+#[implement(ID3D12Resource2)]
+pub struct Resource {
+    pub base: Base,
+    pub device: ComObject<Device>,
+    pub desc: D3D12_RESOURCE_DESC1,
+    pub buffer: vk::Buffer,
+    pub address: u64,
+    /// Where the CPU sees the buffer's first byte, null where it does not.
+    ptr: *mut u8,
+    place: Place,
+    /// `Map`s not yet `Unmap`ped. The memory stays mapped regardless
+    /// ([`crate::d3d12::memory`]); the count is kept as D3D12 keeps it.
+    maps: AtomicU32,
+}
+
+// SAFETY: `ptr` points into memory mapped for the buffer's life; writes
+// through it are the title's to order, as on D3D12.
+unsafe impl Send for Resource {}
+// SAFETY: as above.
+unsafe impl Sync for Resource {}
+
+/// A buffer's description as D3D12 checks it: `E_INVALIDARG` for a
+/// buffer described wrong; `Ok(false)` for a texture.
+fn is_buffer(desc: &D3D12_RESOURCE_DESC1) -> Result<bool, HRESULT> {
+    if desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER {
+        return Ok(false);
+    }
+    let alignment_ok =
+        desc.Alignment == 0 || desc.Alignment == D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT as u64;
+    let ok = desc.Width > 0
+        && desc.Height == 1
+        && desc.DepthOrArraySize == 1
+        && desc.MipLevels == 1
+        && desc.Format == DXGI_FORMAT_UNKNOWN
+        && desc.SampleDesc.Count == 1
+        && desc.SampleDesc.Quality == 0
+        && desc.Layout == D3D12_TEXTURE_LAYOUT_ROW_MAJOR
+        && alignment_ok;
+    if ok { Ok(true) } else { Err(E_INVALIDARG) }
+}
+
+/// A buffer's description as D3D12 gives it back: the alignment filled in.
+fn normal(desc: &D3D12_RESOURCE_DESC1) -> D3D12_RESOURCE_DESC1 {
+    D3D12_RESOURCE_DESC1 {
+        Alignment: D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT as u64,
+        ..*desc
+    }
+}
+
+/// A `D3D12_RESOURCE_DESC` as the `DESC1` the creation calls share.
+pub fn desc1(d: &D3D12_RESOURCE_DESC) -> D3D12_RESOURCE_DESC1 {
+    D3D12_RESOURCE_DESC1 {
+        Dimension: d.Dimension,
+        Alignment: d.Alignment,
+        Width: d.Width,
+        Height: d.Height,
+        DepthOrArraySize: d.DepthOrArraySize,
+        MipLevels: d.MipLevels,
+        Format: d.Format,
+        SampleDesc: d.SampleDesc,
+        Layout: d.Layout,
+        Flags: d.Flags,
+        SamplerFeedbackMipRegion: Default::default(),
+    }
+}
+
+/// `ID3D12Device::GetResourceAllocationInfo` of one description: a buffer
+/// takes its size in 64 KiB, aligned to 64 KiB, as on D3D12; anything else
+/// is the textures part's and answers as D3D12 does a description it
+/// refuses (`SizeInBytes` `u64::MAX`).
+pub fn allocation_info(desc: &D3D12_RESOURCE_DESC1) -> D3D12_RESOURCE_ALLOCATION_INFO {
+    match is_buffer(desc) {
+        Ok(true) => D3D12_RESOURCE_ALLOCATION_INFO {
+            SizeInBytes: desc.Width.next_multiple_of(TILE),
+            Alignment: TILE,
+        },
+        _ => D3D12_RESOURCE_ALLOCATION_INFO {
+            SizeInBytes: u64::MAX,
+            Alignment: TILE,
+        },
+    }
+}
+
+impl Core {
+    /// A buffer of `size` bytes and what its memory must be.
+    fn make_buffer(
+        &self,
+        size: u64,
+        sparse: bool,
+    ) -> Result<(vk::Buffer, vk::MemoryRequirements), HRESULT> {
+        let device = self.vk.raw();
+        let mut families = Vec::new();
+        let info = self.buffer_info(size, sparse, &mut families);
+        // SAFETY: a live device and a valid description.
+        let buffer = unsafe { device.create_buffer(&info, None) }.map_err(|r| self.failed(r))?;
+        // SAFETY: the buffer was just made.
+        let needs = unsafe { device.get_buffer_memory_requirements(buffer) };
+        Ok((buffer, needs))
+    }
+
+    fn address(&self, buffer: vk::Buffer) -> u64 {
+        let info = vk::BufferDeviceAddressInfo::default().buffer(buffer);
+        // SAFETY: a buffer made for device addresses, bound to memory (or
+        // sparse).
+        unsafe { self.vk.raw().get_buffer_device_address(&info) }
+    }
+}
+
+impl Resource {
+    fn new(
+        device: &ComObject<Device>,
+        desc: &D3D12_RESOURCE_DESC1,
+        buffer: vk::Buffer,
+        ptr: *mut u8,
+        place: Place,
+    ) -> Self {
+        Self {
+            base: Base::default(),
+            device: device.clone(),
+            desc: normal(desc),
+            address: device.core.address(buffer),
+            buffer,
+            ptr,
+            place,
+            maps: AtomicU32::new(0),
+        }
+    }
+
+    /// A committed buffer: memory of its own of the kind `props` names,
+    /// zeroed unless `flags` says not to, as D3D12 makes them.
+    pub fn committed(
+        device: &ComObject<Device>,
+        props: &D3D12_HEAP_PROPERTIES,
+        flags: D3D12_HEAP_FLAGS,
+        desc: &D3D12_RESOURCE_DESC1,
+    ) -> windows_core::Result<Self> {
+        if !is_buffer(desc)? {
+            return stub!("ID3D12Device::CreateCommittedResource of a texture");
+        }
+        let core = &device.core;
+        let kind = memory::kind(props, core.memory.uma)?;
+        let (buffer, needs) = core.make_buffer(desc.Width, false)?;
+        let zeroed = (flags & D3D12_HEAP_FLAG_CREATE_NOT_ZEROED).0 == 0;
+        let made = core
+            .allocate(needs.size, kind, needs.memory_type_bits, zeroed)
+            .and_then(|memory| {
+                // SAFETY: memory of a type the buffer takes, at 0.
+                unsafe { core.vk.raw().bind_buffer_memory(buffer, memory.raw, 0) }
+                    .map(|()| memory)
+                    .map_err(|r| core.failed(r))
+            });
+        let memory = match made {
+            Ok(memory) => memory,
+            Err(e) => {
+                // SAFETY: just made, never used.
+                unsafe { core.vk.raw().destroy_buffer(buffer, None) };
+                return Err(e.into());
+            }
+        };
+        Ok(Self::new(
+            device,
+            desc,
+            buffer,
+            memory.ptr,
+            Place::Committed {
+                props: memory::normal_properties(props),
+                flags,
+                memory: Some(memory),
+            },
+        ))
+    }
+
+    /// A buffer placed at `offset` in `heap`: it has the heap's bytes from
+    /// there, shared with every other resource placed over them. D3D12's
+    /// rules: the offset a multiple of 64 KiB, the buffer inside the heap,
+    /// a heap that takes buffers.
+    pub fn placed(
+        device: &ComObject<Device>,
+        heap: &ID3D12Heap,
+        offset: u64,
+        desc: &D3D12_RESOURCE_DESC1,
+    ) -> windows_core::Result<Self> {
+        if !is_buffer(desc)? {
+            return stub!("ID3D12Device::CreatePlacedResource of a texture");
+        }
+        let heap = heap.cast_object::<Heap>().map_err(|_| E_INVALIDARG)?;
+        if !offset.is_multiple_of(TILE)
+            || (heap.desc.Flags & D3D12_HEAP_FLAG_DENY_BUFFERS).0 != 0
+            || offset.saturating_add(desc.Width) > heap.desc.SizeInBytes
+        {
+            return Err(E_INVALIDARG.into());
+        }
+        let core = &device.core;
+        let (buffer, needs) = core.make_buffer(desc.Width, false)?;
+        let fits = needs.memory_type_bits & (1 << heap.memory_type()) != 0
+            && offset.is_multiple_of(needs.alignment)
+            && offset + needs.size <= heap.desc.SizeInBytes;
+        // SAFETY: the heap's memory, of a type the buffer takes, with room.
+        let bound =
+            fits && unsafe { core.vk.raw().bind_buffer_memory(buffer, heap.raw, offset) }.is_ok();
+        if !bound {
+            tracing::warn!(
+                offset,
+                size = needs.size,
+                alignment = needs.alignment,
+                heap = heap.desc.SizeInBytes,
+                "d3d12 on vulkan: a placed buffer does not fit its heap as Vulkan has it"
+            );
+            // SAFETY: just made, never used.
+            unsafe { core.vk.raw().destroy_buffer(buffer, None) };
+            return Err(E_INVALIDARG.into());
+        }
+        let ptr = if heap.ptr.is_null() {
+            std::ptr::null_mut()
+        } else {
+            // SAFETY: inside the heap's mapping (checked above).
+            unsafe { heap.ptr.add(offset as usize) }
+        };
+        Ok(Self::new(device, desc, buffer, ptr, Place::Placed { heap }))
+    }
+
+    /// A reserved buffer: an address range with no memory until tiles of
+    /// heaps are bound to it (`UpdateTileMappings`). Needs sparse binding
+    /// with 64 KiB pages ([`Core::sparse`]).
+    pub fn reserved(
+        device: &ComObject<Device>,
+        desc: &D3D12_RESOURCE_DESC1,
+    ) -> windows_core::Result<Self> {
+        if !is_buffer(desc)? {
+            return stub!("ID3D12Device::CreateReservedResource of a texture");
+        }
+        let core = &device.core;
+        if core.sparse.is_none() {
+            return Err(E_INVALIDARG.into());
+        }
+        let (buffer, _) = core.make_buffer(desc.Width.next_multiple_of(TILE), true)?;
+        Ok(Self::new(
+            device,
+            desc,
+            buffer,
+            std::ptr::null_mut(),
+            Place::Reserved {
+                heaps: Mutex::default(),
+            },
+        ))
+    }
+
+    /// Whether this is a reserved buffer.
+    pub fn is_reserved(&self) -> bool {
+        matches!(self.place, Place::Reserved { .. })
+    }
+
+    /// Holds `heap` while the buffer may have tiles of it.
+    pub fn holds(&self, heap: &ComObject<Heap>) {
+        if let Place::Reserved { heaps } = &self.place {
+            let mut heaps = heaps.lock().unwrap_or_else(|e| e.into_inner());
+            if !heaps.iter().any(|h| h.raw == heap.raw) {
+                heaps.push(heap.clone());
+            }
+        }
+    }
+
+    fn map(
+        &self,
+        subresource: u32,
+        _read: *const D3D12_RANGE,
+        data: *mut *mut core::ffi::c_void,
+    ) -> windows_core::Result<()> {
+        if subresource != 0 || self.ptr.is_null() {
+            return Err(E_INVALIDARG.into());
+        }
+        self.maps.fetch_add(1, Ordering::AcqRel);
+        if !data.is_null() {
+            // SAFETY: the caller passes a place for the pointer.
+            unsafe { *data = self.ptr.cast() };
+        }
+        Ok(())
+    }
+
+    fn unmap(&self, subresource: u32, _written: *const D3D12_RANGE) {
+        if subresource != 0 || self.ptr.is_null() {
+            return;
+        }
+        let was = self
+            .maps
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
+        if was.is_err() {
+            tracing::debug!("d3d12 on vulkan: a buffer unmapped more often than mapped");
+        }
+    }
+
+    /// `Map`s not yet `Unmap`ped.
+    pub fn map_count(&self) -> u32 {
+        self.maps.load(Ordering::Acquire)
+    }
+
+    fn get_desc(&self) -> D3D12_RESOURCE_DESC {
+        let d = &self.desc;
+        D3D12_RESOURCE_DESC {
+            Dimension: d.Dimension,
+            Alignment: d.Alignment,
+            Width: d.Width,
+            Height: d.Height,
+            DepthOrArraySize: d.DepthOrArraySize,
+            MipLevels: d.MipLevels,
+            Format: d.Format,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: d.SampleDesc.Count,
+                Quality: d.SampleDesc.Quality,
+            },
+            Layout: d.Layout,
+            Flags: d.Flags,
+        }
+    }
+
+    fn get_desc1(&self) -> D3D12_RESOURCE_DESC1 {
+        self.desc
+    }
+
+    fn get_gpu_virtual_address(&self) -> u64 {
+        self.address
+    }
+
+    fn get_heap_properties(
+        &self,
+        props: *mut D3D12_HEAP_PROPERTIES,
+        flags: *mut D3D12_HEAP_FLAGS,
+    ) -> windows_core::Result<()> {
+        let (p, f) = match &self.place {
+            Place::Committed { props, flags, .. } => (*props, *flags),
+            Place::Placed { heap } => (heap.desc.Properties, heap.desc.Flags),
+            Place::Reserved { .. } => return Err(E_INVALIDARG.into()),
+        };
+        // SAFETY: each is null or a place for the answer.
+        unsafe {
+            if let Some(props) = props.as_mut() {
+                *props = p;
+            }
+            if let Some(flags) = flags.as_mut() {
+                *flags = f;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Heap {
+    /// The memory type of the heap's allocation.
+    pub fn memory_type(&self) -> u32 {
+        self.memory
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map_or(u32::MAX, |m| m.type_index)
+    }
+}
+
+impl Drop for Resource {
+    fn drop(&mut self) {
+        let core = self.device.core.clone();
+        let private = self.base.take();
+        let buffer = self.buffer;
+        let (memory, heaps) = match &mut self.place {
+            Place::Committed { memory, .. } => (memory.take(), Vec::new()),
+            Place::Placed { heap } => (None, vec![heap.clone()]),
+            Place::Reserved { heaps } => (
+                None,
+                std::mem::take(heaps.get_mut().unwrap_or_else(|e| e.into_inner())),
+            ),
+        };
+        let memory = memory.map(|m| {
+            core.forget_zero(m.raw);
+            m.raw
+        });
+        // The buffer, then its memory, then its private data, then the
+        // heaps it lies in: the order D3D12 releases them in.
+        core.retire(move |device| {
+            // SAFETY: nothing submitted uses them any more.
+            unsafe {
+                device.destroy_buffer(buffer, None);
+                if let Some(memory) = memory {
+                    device.free_memory(memory, None);
+                }
+            }
+            drop(private);
+            drop(heaps);
+        });
+    }
+}
+
+device_child!(Resource_Impl);
+
+impl ID3D12Pageable_Impl for Resource_Impl {}
+
+impl ID3D12Resource_Impl for Resource_Impl {
+    fn Map(
+        &self,
+        subresource: u32,
+        preadrange: *const D3D12_RANGE,
+        ppdata: *mut *mut core::ffi::c_void,
+    ) -> windows_core::Result<()> {
+        self.map(subresource, preadrange, ppdata)
+    }
+    fn Unmap(&self, subresource: u32, pwrittenrange: *const D3D12_RANGE) {
+        self.unmap(subresource, pwrittenrange)
+    }
+    fn GetDesc(&self) -> D3D12_RESOURCE_DESC {
+        self.get_desc()
+    }
+    fn GetGPUVirtualAddress(&self) -> u64 {
+        self.get_gpu_virtual_address()
+    }
+    fn WriteToSubresource(
+        &self,
+        _dstsubresource: u32,
+        _pdstbox: *const D3D12_BOX,
+        _psrcdata: *const core::ffi::c_void,
+        _srcrowpitch: u32,
+        _srcdepthpitch: u32,
+    ) -> windows_core::Result<()> {
+        stub!("ID3D12Resource::WriteToSubresource")
+    }
+    fn ReadFromSubresource(
+        &self,
+        _pdstdata: *mut core::ffi::c_void,
+        _dstrowpitch: u32,
+        _dstdepthpitch: u32,
+        _srcsubresource: u32,
+        _psrcbox: *const D3D12_BOX,
+    ) -> windows_core::Result<()> {
+        stub!("ID3D12Resource::ReadFromSubresource")
+    }
+    fn GetHeapProperties(
+        &self,
+        pheapproperties: *mut D3D12_HEAP_PROPERTIES,
+        pheapflags: *mut D3D12_HEAP_FLAGS,
+    ) -> windows_core::Result<()> {
+        self.get_heap_properties(pheapproperties, pheapflags)
+    }
+}
+
+impl ID3D12Resource1_Impl for Resource_Impl {
+    fn GetProtectedResourceSession(
+        &self,
+        _riid: *const windows_core::GUID,
+        _ppprotectedsession: *mut *mut core::ffi::c_void,
+    ) -> windows_core::Result<()> {
+        stub!("ID3D12Resource1::GetProtectedResourceSession")
+    }
+}
+
+impl ID3D12Resource2_Impl for Resource_Impl {
+    fn GetDesc1(&self) -> D3D12_RESOURCE_DESC1 {
+        self.get_desc1()
+    }
+}
+
+/// How one tile of a reserved resource is to be mapped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum To {
+    /// To tile `n` of the heap.
+    Heap(u64),
+    Null,
+}
+
+/// The binds one `UpdateTileMappings` makes, in the order D3D12 walks it:
+/// the regions' tiles one after another (`regions`: first tile and count),
+/// against the ranges' (`ranges`: flag, first heap tile, count), each run
+/// as (first resource tile, count, where to). Runs of consecutive tiles to
+/// consecutive heap tiles are joined; skipped tiles make none. `None`
+/// where the two sides do not have the same number of tiles.
+pub fn tile_binds(
+    regions: &[(u64, u64)],
+    ranges: &[(D3D12_TILE_RANGE_FLAGS, u64, u64)],
+) -> Option<Vec<(u64, u64, To)>> {
+    let tiles: u64 = regions.iter().map(|r| r.1).sum();
+    if ranges.iter().map(|r| r.2).sum::<u64>() != tiles {
+        return None;
+    }
+    let mut walk = regions.iter().flat_map(|&(start, n)| start..start + n);
+    let mut out: Vec<(u64, u64, To)> = Vec::new();
+    let mut push = |tile: u64, to: To| {
+        if let Some(last) = out.last_mut() {
+            let next = match last.2 {
+                To::Heap(h) => To::Heap(h + last.1),
+                To::Null => To::Null,
+            };
+            if last.0 + last.1 == tile && next == to {
+                last.1 += 1;
+                return;
+            }
+        }
+        out.push((tile, 1, to));
+    };
+    for &(flag, offset, count) in ranges {
+        for i in 0..count {
+            let tile = walk.next()?;
+            match flag {
+                D3D12_TILE_RANGE_FLAG_SKIP => {}
+                D3D12_TILE_RANGE_FLAG_NULL => push(tile, To::Null),
+                D3D12_TILE_RANGE_FLAG_REUSE_SINGLE_TILE => push(tile, To::Heap(offset)),
+                _ => push(tile, To::Heap(offset + i)),
+            }
+        }
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn buffer(width: u64) -> D3D12_RESOURCE_DESC1 {
+        D3D12_RESOURCE_DESC1 {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: width,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_buffer_takes_whole_tiles_and_a_wrong_description_is_refused() {
+        let info = allocation_info(&buffer(65537));
+        assert_eq!((info.SizeInBytes, info.Alignment), (2 * TILE, TILE));
+        let tall = D3D12_RESOURCE_DESC1 {
+            Height: 2,
+            ..buffer(16)
+        };
+        assert_eq!(is_buffer(&tall), Err(E_INVALIDARG));
+        assert_eq!(allocation_info(&tall).SizeInBytes, u64::MAX);
+        let texture = D3D12_RESOURCE_DESC1 {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            ..buffer(16)
+        };
+        assert_eq!(is_buffer(&texture), Ok(false));
+    }
+
+    #[test]
+    fn tile_mappings_are_walked_as_d3d12_walks_them() {
+        use To::*;
+        // Microsoft's example, on a buffer: 3 regions of 6, 9 and 7
+        // tiles; 3 tiles from heap tile 9, 8 skipped, 2 to null, 5 to heap
+        // tile 17, then 2, 9, 4 and 17.
+        let regions = [(10, 6), (100, 9), (200, 7)];
+        let ranges = [
+            (D3D12_TILE_RANGE_FLAG_NONE, 9, 3),
+            (D3D12_TILE_RANGE_FLAG_SKIP, 0, 8),
+            (D3D12_TILE_RANGE_FLAG_NULL, 0, 2),
+            (D3D12_TILE_RANGE_FLAG_REUSE_SINGLE_TILE, 17, 5),
+            (D3D12_TILE_RANGE_FLAG_NONE, 2, 1),
+            (D3D12_TILE_RANGE_FLAG_NONE, 9, 1),
+            (D3D12_TILE_RANGE_FLAG_NONE, 4, 1),
+            (D3D12_TILE_RANGE_FLAG_NONE, 17, 1),
+        ];
+        let binds = tile_binds(&regions, &ranges).unwrap();
+        assert_eq!(
+            binds,
+            [
+                (10, 3, Heap(9)),
+                (105, 2, Null),
+                (107, 1, Heap(17)),
+                (108, 1, Heap(17)),
+                (200, 1, Heap(17)),
+                (201, 1, Heap(17)),
+                (202, 1, Heap(17)),
+                (203, 1, Heap(2)),
+                (204, 1, Heap(9)),
+                (205, 1, Heap(4)),
+                (206, 1, Heap(17)),
+            ]
+        );
+        assert_eq!(
+            tile_binds(&[(0, 4)], &[(D3D12_TILE_RANGE_FLAG_NONE, 0, 3)]),
+            None
+        );
+        assert_eq!(
+            tile_binds(&[(0, 4)], &[(D3D12_TILE_RANGE_FLAG_NONE, 8, 4)]).unwrap(),
+            [(0, 4, Heap(8))]
+        );
+    }
+}

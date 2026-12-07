@@ -1,0 +1,775 @@
+//! What the objects of one device share: the Vulkan device, its queues and
+//! their submissions, memory, and when a Vulkan object may be destroyed.
+//!
+//! **Submissions.** Each Vulkan queue has a timeline semaphore of its own
+//! that every submission to the queue signals, one value higher each time
+//! ([`Core::submit`]): what a queue has run is that semaphore's value.
+//!
+//! **Deferred destruction.** D3D12 lets the title let go of an object as
+//! soon as the work that uses it is submitted; Vulkan wants the object
+//! alive until that work is done (`vkDestroyBuffer`: "All submitted
+//! commands that refer to buffer ... must have completed execution"). The
+//! rule here: *what an object owns of Vulkan is destroyed once every queue
+//! has run everything submitted to it before the object's last reference
+//! went* ([`Core::retire`]). Nothing tracks which work uses which object,
+//! so an object may wait for work that never touched it, never for less.
+//! Where every queue has already run all of it, the object goes at once,
+//! inside the final `Release`, as on D3D12; otherwise the watcher thread
+//! destroys it when the queues get there. The object's private data is
+//! released with it, after its memory is given back.
+//!
+//! **The watcher** is one thread per device that waits on the queues'
+//! timelines and the fences that have an event to set
+//! (`ID3D12Fence::SetEventOnCompletion`), and runs what has become due. It
+//! is woken by a timeline of its own, which whoever adds work signals.
+//!
+//! **Zeroed memory.** D3D12 gives new heaps and committed resources zeroed
+//! unless asked not to (`D3D12_HEAP_FLAG_CREATE_NOT_ZEROED`); Vulkan says
+//! nothing of new memory's contents. Memory the CPU maps is zeroed by the
+//! CPU when made; other memory is filled with zeros on the first queue, in
+//! a submission made before the next submission to any queue, and every
+//! queue waits for it ([`Core::zero`]).
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+
+use anyhow::{Context, Result};
+use ash::vk;
+use windows_core::HRESULT;
+
+use crate::d3d12::memory::Types;
+use crate::d3d12::object::hresult;
+
+/// One Vulkan queue and what has been submitted to it.
+pub struct Slot {
+    /// The queue's place in [`crate::Device::queues`].
+    pub queue: usize,
+    pub family: u32,
+    pub flags: vk::QueueFlags,
+    /// The timeline every submission to the queue signals.
+    pub timeline: vk::Semaphore,
+    /// The value of the last submission. Written with the queue held, so
+    /// values go to the queue in order.
+    submitted: AtomicU64,
+    /// The value of a sparse binding not yet waited for: the queue's next
+    /// submission waits for it (sparse binding is not ordered with the
+    /// queue's other work by submission order, unlike D3D12's
+    /// `UpdateTileMappings`). Written with the queue held.
+    bound: AtomicU64,
+    /// The zeroing value this queue's submissions already wait for.
+    zero_waited: AtomicU64,
+}
+
+/// What is to happen once the queues have run what was submitted before:
+/// one value per slot, and the destruction.
+struct Doomed {
+    after: Vec<u64>,
+    run: Box<dyn FnOnce(&ash::Device) + Send>,
+}
+
+/// A fence's timeline semaphore. Destroyed with its last reference, which
+/// the fence ([`crate::d3d12::fence`]) hands to [`Core::retire`] and the
+/// watcher holds while it waits on it.
+pub struct Timeline {
+    pub raw: vk::Semaphore,
+    /// The highest value a signal was issued for, from a queue or the CPU:
+    /// D3D12's fence value only rises here, and a signal at or below a
+    /// value already issued adds nothing ([`crate::d3d12::fence`]).
+    pub issued: AtomicU64,
+    vk: Arc<crate::Device>,
+}
+
+impl Timeline {
+    pub fn new(vk: Arc<crate::Device>, initial: u64) -> windows_core::Result<Self> {
+        let raw = timeline(&vk, initial).map_err(crate::d3d12::object::vk_error)?;
+        Ok(Self {
+            raw,
+            issued: AtomicU64::new(initial),
+            vk,
+        })
+    }
+
+    /// The value the GPU and CPU have reached.
+    pub fn value(&self) -> std::result::Result<u64, vk::Result> {
+        // SAFETY: a live semaphore of this device.
+        unsafe { self.vk.raw().get_semaphore_counter_value(self.raw) }
+    }
+}
+
+impl Drop for Timeline {
+    fn drop(&mut self) {
+        // SAFETY: the last reference: no queue operation is pending on it
+        // (the fence retired it) and the watcher waits on it no more.
+        unsafe { self.vk.raw().destroy_semaphore(self.raw, None) };
+    }
+}
+
+/// What the watcher thread waits for.
+#[derive(Default)]
+struct Items {
+    /// Fences with a Win32 event to set at a value: the event as a number
+    /// (a `HANDLE` is not `Send`).
+    events: Vec<(Arc<Timeline>, u64, isize)>,
+    doomed: Vec<Doomed>,
+}
+
+/// The watcher's state, shared with its thread.
+struct Watch {
+    vk: Arc<crate::Device>,
+    /// The slots' timelines, as [`Slot::timeline`].
+    slots: Vec<vk::Semaphore>,
+    /// What the queues have run, as last read.
+    completed: Vec<AtomicU64>,
+    /// The watcher's own timeline, signalled one higher to wake it.
+    wake: vk::Semaphore,
+    woken: Mutex<u64>,
+    items: Mutex<Items>,
+    stop: AtomicBool,
+    /// The device was lost: every wait ends and everything is due.
+    lost: AtomicBool,
+}
+
+/// Memory waiting to be filled with zeros ([`Core::zero`]).
+struct Zeroing {
+    pool: vk::CommandPool,
+    timeline: vk::Semaphore,
+    /// The value of the last fill submitted.
+    flushed: u64,
+    /// The memory to fill, through a buffer made over it.
+    pending: Vec<(vk::DeviceMemory, vk::Buffer, u64)>,
+    /// Fills submitted: their value, command buffer and buffers, reused
+    /// and destroyed once the timeline has passed the value.
+    in_flight: Vec<(u64, vk::CommandBuffer, Vec<vk::Buffer>)>,
+    free: Vec<vk::CommandBuffer>,
+}
+
+/// The device's shared state ([`crate::d3d12::device::Device`] holds it,
+/// and every object holds the device).
+pub struct Core {
+    pub vk: Arc<crate::Device>,
+    pub slots: Vec<Slot>,
+    /// The slots of the graphics family, in order, and the slot of a
+    /// family that only copies, if there is one.
+    pub graphics: Vec<usize>,
+    pub copies: Option<usize>,
+    pub memory: Types,
+    /// The families of the slots, each once: buffers are shared by all of
+    /// them (`VK_SHARING_MODE_CONCURRENT`), as D3D12 has no ownership of a
+    /// resource by a queue.
+    pub families: Vec<u32>,
+    /// The memory types a buffer of [`Core::buffer_info`] may be bound to.
+    pub buffer_bits: u32,
+    /// For reserved buffers: the memory types a sparse buffer takes, where
+    /// the device binds buffers sparsely in pages of D3D12's 64 KiB tile
+    /// (or a size it divides).
+    pub sparse: Option<u32>,
+    watch: Arc<Watch>,
+    thread: Mutex<Option<JoinHandle<()>>>,
+    zeroing: Mutex<Zeroing>,
+    /// [`Zeroing::timeline`], read without its lock (which is taken
+    /// before a queue's, never after).
+    zero_timeline: vk::Semaphore,
+}
+
+/// A new timeline semaphore at `initial`.
+fn timeline(vk: &crate::Device, initial: u64) -> std::result::Result<vk::Semaphore, vk::Result> {
+    let mut kind = vk::SemaphoreTypeCreateInfo::default()
+        .semaphore_type(vk::SemaphoreType::TIMELINE)
+        .initial_value(initial);
+    let info = vk::SemaphoreCreateInfo::default().push_next(&mut kind);
+    // SAFETY: a live device and a plain creation.
+    unsafe { vk.raw().create_semaphore(&info, None) }
+}
+
+impl Core {
+    pub fn new(vk: Arc<crate::Device>) -> Result<Arc<Self>> {
+        let mut slots = Vec::new();
+        let mut graphics = Vec::new();
+        let mut copies = None;
+        for (i, q) in vk.queues().iter().enumerate() {
+            if q.flags.contains(vk::QueueFlags::GRAPHICS) {
+                graphics.push(i);
+            } else if copies.is_none() {
+                copies = Some(i);
+            }
+            slots.push(Slot {
+                queue: i,
+                family: q.family,
+                flags: q.flags,
+                timeline: timeline(&vk, 0).context("a queue's timeline")?,
+                submitted: AtomicU64::new(0),
+                bound: AtomicU64::new(0),
+                zero_waited: AtomicU64::new(0),
+            });
+        }
+        let mut families: Vec<u32> = slots.iter().map(|s| s.family).collect();
+        families.sort_unstable();
+        families.dedup();
+        let memory = Types::read(&vk);
+        let watch = Arc::new(Watch {
+            slots: slots.iter().map(|s| s.timeline).collect(),
+            completed: slots.iter().map(|_| AtomicU64::new(0)).collect(),
+            wake: timeline(&vk, 0).context("the watcher's timeline")?,
+            woken: Mutex::new(0),
+            items: Mutex::default(),
+            stop: AtomicBool::new(false),
+            lost: AtomicBool::new(false),
+            vk: vk.clone(),
+        });
+        let pool_info = vk::CommandPoolCreateInfo::default()
+            .queue_family_index(slots[0].family)
+            .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
+        // SAFETY: a live device and a plain creation.
+        let pool = unsafe { vk.raw().create_command_pool(&pool_info, None) }?;
+        let zero_timeline = timeline(&vk, 0).context("the zeroing timeline")?;
+        let zeroing = Zeroing {
+            pool,
+            timeline: zero_timeline,
+            flushed: 0,
+            pending: Vec::new(),
+            in_flight: Vec::new(),
+            free: Vec::new(),
+        };
+        let mut core = Self {
+            vk,
+            slots,
+            graphics,
+            copies,
+            memory,
+            families,
+            buffer_bits: 0,
+            sparse: None,
+            watch: watch.clone(),
+            thread: Mutex::new(None),
+            zeroing: Mutex::new(zeroing),
+            zero_timeline,
+        };
+        let mut families = Vec::new();
+        let info = core.buffer_info(1 << 16, false, &mut families);
+        let ask = vk::DeviceBufferMemoryRequirements::default().create_info(&info);
+        let mut needs = vk::MemoryRequirements2::default();
+        // SAFETY: a live device; `ask` describes a valid buffer (1.3 core).
+        unsafe {
+            core.vk
+                .raw()
+                .get_device_buffer_memory_requirements(&ask, &mut needs)
+        };
+        core.buffer_bits = needs.memory_requirements.memory_type_bits;
+        let caps = *core.vk.caps();
+        if caps.sparse_binding && caps.sparse_residency_buffer {
+            let info = core.buffer_info(1 << 16, true, &mut families);
+            let ask = vk::DeviceBufferMemoryRequirements::default().create_info(&info);
+            let mut needs = vk::MemoryRequirements2::default();
+            // SAFETY: as above, for a sparse buffer the device offers.
+            unsafe {
+                core.vk
+                    .raw()
+                    .get_device_buffer_memory_requirements(&ask, &mut needs)
+            };
+            let page = needs.memory_requirements.alignment;
+            if page != 0 && (1 << 16) % page == 0 {
+                core.sparse = Some(needs.memory_requirements.memory_type_bits);
+            }
+        }
+        let thread = std::thread::Builder::new()
+            .name("vulkan d3d12 watcher".into())
+            .spawn(move || watch.run())
+            .context("the watcher thread")?;
+        *core.thread.lock().unwrap_or_else(|e| e.into_inner()) = Some(thread);
+        Ok(Arc::new(core))
+    }
+
+    /// The description of a buffer of `size` bytes: every use a D3D12
+    /// buffer can be put to, since D3D12 names none when one is made, and
+    /// shared by every queue family. `sparse` for a reserved buffer.
+    /// `families` keeps the family list the description points to.
+    pub fn buffer_info<'a>(
+        &self,
+        size: u64,
+        sparse: bool,
+        families: &'a mut Vec<u32>,
+    ) -> vk::BufferCreateInfo<'a> {
+        let caps = self.vk.caps();
+        let mut usage = vk::BufferUsageFlags::TRANSFER_SRC
+            | vk::BufferUsageFlags::TRANSFER_DST
+            | vk::BufferUsageFlags::UNIFORM_TEXEL_BUFFER
+            | vk::BufferUsageFlags::STORAGE_TEXEL_BUFFER
+            | vk::BufferUsageFlags::UNIFORM_BUFFER
+            | vk::BufferUsageFlags::STORAGE_BUFFER
+            | vk::BufferUsageFlags::INDEX_BUFFER
+            | vk::BufferUsageFlags::VERTEX_BUFFER
+            | vk::BufferUsageFlags::INDIRECT_BUFFER
+            | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
+        if caps.acceleration_structure {
+            usage |= vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR
+                | vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR;
+        }
+        let mut flags = vk::BufferCreateFlags::empty();
+        if sparse {
+            flags |= vk::BufferCreateFlags::SPARSE_BINDING;
+            if caps.sparse_residency_buffer {
+                flags |= vk::BufferCreateFlags::SPARSE_RESIDENCY;
+            }
+            if caps.sparse_residency_aliased {
+                flags |= vk::BufferCreateFlags::SPARSE_ALIASED;
+            }
+        }
+        families.clone_from(&self.families);
+        let info = vk::BufferCreateInfo::default()
+            .size(size)
+            .usage(usage)
+            .flags(flags);
+        if families.len() > 1 {
+            info.sharing_mode(vk::SharingMode::CONCURRENT)
+                .queue_family_indices(families)
+        } else {
+            info.sharing_mode(vk::SharingMode::EXCLUSIVE)
+        }
+    }
+
+    /// Whether the device was lost.
+    pub fn lost(&self) -> bool {
+        self.watch.lost.load(Ordering::Acquire)
+    }
+
+    /// Notes a Vulkan error: a lost device is lost for good.
+    pub fn failed(&self, r: vk::Result) -> HRESULT {
+        if r == vk::Result::ERROR_DEVICE_LOST {
+            self.watch.lost.store(true, Ordering::Release);
+            self.watch.wake();
+        }
+        hresult(r)
+    }
+
+    /// Submits to slot `slot`: waits, command buffers, signals, and the
+    /// slot's own timeline signalled one higher, whose value it returns.
+    /// Waits and signals are for every stage: a D3D12 fence wait holds all
+    /// the queue's later work, a signal follows all its earlier work
+    /// (`vkQueueSubmit2`: the first synchronization scope of a signal
+    /// "includes every command in the same batch ... and all commands that
+    /// occur earlier in submission order"; the second scope of a wait,
+    /// those in the batch "and all commands that occur later").
+    pub fn submit(
+        &self,
+        slot: usize,
+        waits: &[(vk::Semaphore, u64)],
+        commands: &[vk::CommandBuffer],
+        signals: &[(vk::Semaphore, u64)],
+    ) -> std::result::Result<u64, HRESULT> {
+        let zeroed = self.flush_zeroing()?;
+        let s = &self.slots[slot];
+        let device = self.vk.raw();
+        let info = |(semaphore, value): (vk::Semaphore, u64)| {
+            vk::SemaphoreSubmitInfo::default()
+                .semaphore(semaphore)
+                .value(value)
+                .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+        };
+        self.vk.queues()[s.queue].with(|queue| {
+            let value = s.submitted.load(Ordering::Relaxed) + 1;
+            let mut wait: Vec<_> = waits.iter().copied().map(info).collect();
+            let bound = s.bound.load(Ordering::Relaxed);
+            if bound != 0 {
+                wait.push(info((s.timeline, bound)));
+            }
+            let zero_waited = s.zero_waited.load(Ordering::Relaxed);
+            if zeroed > zero_waited {
+                wait.push(info((self.zeroing_timeline(), zeroed)));
+            }
+            let mut signal: Vec<_> = signals.iter().copied().map(info).collect();
+            signal.push(info((s.timeline, value)));
+            let buffers: Vec<_> = commands
+                .iter()
+                .map(|&c| vk::CommandBufferSubmitInfo::default().command_buffer(c))
+                .collect();
+            let submit = vk::SubmitInfo2::default()
+                .wait_semaphore_infos(&wait)
+                .command_buffer_infos(&buffers)
+                .signal_semaphore_infos(&signal);
+            // SAFETY: the queue is held; every handle is live, and the
+            // command buffers are executable (closed lists).
+            unsafe { device.queue_submit2(queue, &[submit], vk::Fence::null()) }
+                .map_err(|r| self.failed(r))?;
+            s.submitted.store(value, Ordering::Release);
+            s.bound.store(0, Ordering::Relaxed);
+            s.zero_waited
+                .store(zero_waited.max(zeroed), Ordering::Relaxed);
+            Ok(value)
+        })
+    }
+
+    /// Binds memory to sparse buffers on slot `slot`, after everything
+    /// submitted to it before and before everything submitted after
+    /// ([`Slot::bound`]), as `UpdateTileMappings` is on D3D12.
+    pub fn bind_sparse(
+        &self,
+        slot: usize,
+        binds: &[vk::SparseBufferMemoryBindInfo],
+    ) -> std::result::Result<(), HRESULT> {
+        let zeroed = self.flush_zeroing()?;
+        let s = &self.slots[slot];
+        let device = self.vk.raw();
+        self.vk.queues()[s.queue].with(|queue| {
+            let before = s.submitted.load(Ordering::Relaxed);
+            let value = before + 1;
+            let mut waits = vec![s.timeline];
+            let mut wait_values = vec![before];
+            if zeroed > s.zero_waited.load(Ordering::Relaxed) {
+                waits.push(self.zeroing_timeline());
+                wait_values.push(zeroed);
+            }
+            let signals = [s.timeline];
+            let signal_values = [value];
+            let mut values = vk::TimelineSemaphoreSubmitInfo::default()
+                .wait_semaphore_values(&wait_values)
+                .signal_semaphore_values(&signal_values);
+            let info = vk::BindSparseInfo::default()
+                .wait_semaphores(&waits)
+                .buffer_binds(binds)
+                .signal_semaphores(&signals)
+                .push_next(&mut values);
+            // SAFETY: the queue is held and supports sparse binding (the
+            // caller checks); every handle is live.
+            unsafe { device.queue_bind_sparse(queue, &[info], vk::Fence::null()) }
+                .map_err(|r| self.failed(r))?;
+            s.submitted.store(value, Ordering::Release);
+            s.bound.store(value, Ordering::Relaxed);
+            s.zero_waited.fetch_max(zeroed, Ordering::Relaxed);
+            Ok(())
+        })
+    }
+
+    /// The value of the last submission to slot `slot`.
+    pub fn submitted(&self, slot: usize) -> u64 {
+        self.slots[slot].submitted.load(Ordering::Acquire)
+    }
+
+    /// Runs `run` once every queue has run all that was submitted to it so
+    /// far: now, where that is so already, else on the watcher thread when
+    /// it is. The deferred-destruction rule of this module.
+    pub fn retire(&self, run: impl FnOnce(&ash::Device) + Send + 'static) {
+        let after: Vec<u64> = self
+            .slots
+            .iter()
+            .map(|s| s.submitted.load(Ordering::Acquire))
+            .collect();
+        if self.watch.reached(&after) {
+            run(self.vk.raw());
+            return;
+        }
+        self.watch.add(|items| {
+            items.doomed.push(Doomed {
+                after,
+                run: Box::new(run),
+            })
+        });
+    }
+
+    /// Sets `event` once `timeline` reaches `value`.
+    pub fn set_event_at(&self, timeline: Arc<Timeline>, value: u64, event: isize) {
+        self.watch
+            .add(|items| items.events.push((timeline, value, event)));
+    }
+
+    /// Fills `size` bytes of `memory` (of a type the CPU does not map)
+    /// with zeros before any queue runs what is submitted next. `false`
+    /// where no buffer can be made over the memory (its type takes none):
+    /// it is left as the driver gave it.
+    pub fn zero(&self, memory: vk::DeviceMemory, size: u64, type_index: u32) -> bool {
+        if self.buffer_bits & (1 << type_index) == 0 {
+            return false;
+        }
+        let device = self.vk.raw();
+        let mut families = Vec::new();
+        let info = self.buffer_info(size, false, &mut families);
+        // SAFETY: a live device; the buffer is bound to the memory, whose
+        // type it takes, at 0, and destroyed after the fill.
+        let buffer = unsafe {
+            let Ok(buffer) = device.create_buffer(&info, None) else {
+                return false;
+            };
+            if device.bind_buffer_memory(buffer, memory, 0).is_err() {
+                device.destroy_buffer(buffer, None);
+                return false;
+            }
+            buffer
+        };
+        self.zeroing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending
+            .push((memory, buffer, size));
+        true
+    }
+
+    /// Forgets the fill of `memory` that is not submitted yet: the memory
+    /// is being given back.
+    pub fn forget_zero(&self, memory: vk::DeviceMemory) {
+        let mut zeroing = self.zeroing.lock().unwrap_or_else(|e| e.into_inner());
+        zeroing.pending.retain(|&(m, buffer, _)| {
+            if m == memory {
+                // SAFETY: the buffer was never submitted.
+                unsafe { self.vk.raw().destroy_buffer(buffer, None) };
+            }
+            m != memory
+        });
+    }
+
+    fn zeroing_timeline(&self) -> vk::Semaphore {
+        self.zero_timeline
+    }
+
+    /// Submits the fills waiting ([`Core::zero`]) on the first slot: the
+    /// zeroing timeline's value every submission is to wait for.
+    fn flush_zeroing(&self) -> std::result::Result<u64, HRESULT> {
+        let mut z = self.zeroing.lock().unwrap_or_else(|e| e.into_inner());
+        if z.pending.is_empty() {
+            return Ok(z.flushed);
+        }
+        let device = self.vk.raw();
+        // SAFETY: a live semaphore.
+        let done = unsafe { device.get_semaphore_counter_value(z.timeline) }
+            .map_err(|r| self.failed(r))?;
+        let (finished, running): (Vec<_>, Vec<_>) =
+            z.in_flight.drain(..).partition(|(v, _, _)| *v <= done);
+        z.in_flight = running;
+        for (_, command, buffers) in finished {
+            for b in buffers {
+                // SAFETY: the fill that used it has run.
+                unsafe { device.destroy_buffer(b, None) };
+            }
+            z.free.push(command);
+        }
+        let command = match z.free.pop() {
+            Some(c) => c,
+            None => {
+                let info = vk::CommandBufferAllocateInfo::default()
+                    .command_pool(z.pool)
+                    .level(vk::CommandBufferLevel::PRIMARY)
+                    .command_buffer_count(1);
+                // SAFETY: the pool is ours and held under the lock.
+                unsafe { device.allocate_command_buffers(&info) }.map_err(|r| self.failed(r))?[0]
+            }
+        };
+        let pending = std::mem::take(&mut z.pending);
+        // SAFETY: the pool is held under the lock; the command buffer is
+        // not pending (new, or its fill has run).
+        unsafe {
+            device
+                .begin_command_buffer(
+                    command,
+                    &vk::CommandBufferBeginInfo::default()
+                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                )
+                .map_err(|r| self.failed(r))?;
+            for &(_, buffer, size) in &pending {
+                device.cmd_fill_buffer(command, buffer, 0, size & !3, 0);
+            }
+            let barrier = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)];
+            device.cmd_pipeline_barrier2(
+                command,
+                &vk::DependencyInfo::default().memory_barriers(&barrier),
+            );
+            device
+                .end_command_buffer(command)
+                .map_err(|r| self.failed(r))?;
+        }
+        let value = z.flushed + 1;
+        let s = &self.slots[0];
+        let timeline = z.timeline;
+        self.vk.queues()[s.queue].with(|queue| {
+            let signal = [vk::SemaphoreSubmitInfo::default()
+                .semaphore(timeline)
+                .value(value)
+                .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
+            let commands = [vk::CommandBufferSubmitInfo::default().command_buffer(command)];
+            let submit = vk::SubmitInfo2::default()
+                .command_buffer_infos(&commands)
+                .signal_semaphore_infos(&signal);
+            // SAFETY: the queue is held; the command buffer is executable.
+            unsafe { device.queue_submit2(queue, &[submit], vk::Fence::null()) }
+                .map_err(|r| self.failed(r))
+        })?;
+        z.flushed = value;
+        z.in_flight
+            .push((value, command, pending.into_iter().map(|p| p.1).collect()));
+        Ok(value)
+    }
+}
+
+impl Drop for Core {
+    fn drop(&mut self) {
+        self.watch.stop.store(true, Ordering::Release);
+        self.watch.wake();
+        if let Some(thread) = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = thread.join();
+        }
+        let _ = self.vk.wait_idle();
+        let device = self.vk.raw();
+        // What is due runs now, the queues being idle; running it may add
+        // more (a heap's last placed buffer lets the heap go).
+        loop {
+            let items = std::mem::take(&mut *self.watch.items());
+            if items.events.is_empty() && items.doomed.is_empty() {
+                break;
+            }
+            for d in items.doomed {
+                (d.run)(device);
+            }
+        }
+        let z = self.zeroing.get_mut().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: the device is idle and nothing else holds these.
+        unsafe {
+            for &(_, buffer, _) in &z.pending {
+                device.destroy_buffer(buffer, None);
+            }
+            for (_, _, buffers) in &z.in_flight {
+                for &b in buffers {
+                    device.destroy_buffer(b, None);
+                }
+            }
+            device.destroy_command_pool(z.pool, None);
+            device.destroy_semaphore(z.timeline, None);
+            for s in &self.slots {
+                device.destroy_semaphore(s.timeline, None);
+            }
+            device.destroy_semaphore(self.watch.wake, None);
+        }
+    }
+}
+
+impl Watch {
+    fn items(&self) -> std::sync::MutexGuard<'_, Items> {
+        self.items.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Wakes the watcher: its timeline one higher. Under a lock, as a
+    /// timeline's host signals must rise.
+    fn wake(&self) {
+        let mut woken = self.woken.lock().unwrap_or_else(|e| e.into_inner());
+        *woken += 1;
+        let info = vk::SemaphoreSignalInfo::default()
+            .semaphore(self.wake)
+            .value(*woken);
+        // SAFETY: a live semaphore; the value rises.
+        let _ = unsafe { self.vk.raw().signal_semaphore(&info) };
+    }
+
+    fn add(&self, f: impl FnOnce(&mut Items)) {
+        f(&mut self.items());
+        self.wake();
+    }
+
+    /// Whether every slot has run up to `after`, reading the counters it
+    /// does not know to be there yet.
+    fn reached(&self, after: &[u64]) -> bool {
+        if self.lost.load(Ordering::Acquire) {
+            return true;
+        }
+        after.iter().enumerate().all(|(i, &v)| {
+            if self.completed[i].load(Ordering::Acquire) >= v {
+                return true;
+            }
+            // SAFETY: a live semaphore.
+            match unsafe { self.vk.raw().get_semaphore_counter_value(self.slots[i]) } {
+                Ok(now) => {
+                    self.completed[i].fetch_max(now, Ordering::AcqRel);
+                    now >= v
+                }
+                Err(_) => {
+                    self.lost.store(true, Ordering::Release);
+                    true
+                }
+            }
+        })
+    }
+
+    /// Sets the events that are due and takes the destruction that is.
+    fn due(&self) -> Vec<Doomed> {
+        let lost = self.lost.load(Ordering::Acquire);
+        let mut items = self.items();
+        items.events.retain(|(timeline, value, event)| {
+            let reached = lost || timeline.value().map_or(true, |v| v >= *value);
+            if reached {
+                // SAFETY: the title's event handle, as it passed it.
+                let _ = unsafe {
+                    windows::Win32::System::Threading::SetEvent(windows::Win32::Foundation::HANDLE(
+                        *event as *mut core::ffi::c_void,
+                    ))
+                };
+            }
+            !reached
+        });
+        let doomed = std::mem::take(&mut items.doomed);
+        drop(items);
+        let (due, wait): (Vec<_>, Vec<_>) =
+            doomed.into_iter().partition(|d| self.reached(&d.after));
+        self.items().doomed.extend(wait);
+        due
+    }
+
+    fn run(&self) {
+        loop {
+            if self.stop.load(Ordering::Acquire) {
+                return;
+            }
+            let woken = *self.woken.lock().unwrap_or_else(|e| e.into_inner());
+            let due = self.due();
+            if !due.is_empty() {
+                for d in due {
+                    (d.run)(self.vk.raw());
+                }
+                continue;
+            }
+            if self.lost.load(Ordering::Acquire) {
+                // No wait ends on a lost device; what is added is due at
+                // once, and is looked at this often.
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                continue;
+            }
+            // The semaphores to wait on, any of them: the watcher's own,
+            // each event's fence, each slot at the least value something
+            // waits for. The fences are held across the wait.
+            let mut held = Vec::new();
+            let mut semaphores = vec![self.wake];
+            let mut values = vec![woken + 1];
+            {
+                let items = self.items();
+                for (timeline, value, _) in &items.events {
+                    semaphores.push(timeline.raw);
+                    values.push(*value);
+                    held.push(timeline.clone());
+                }
+                for (i, &slot) in self.slots.iter().enumerate() {
+                    let done = self.completed[i].load(Ordering::Acquire);
+                    if let Some(least) = items
+                        .doomed
+                        .iter()
+                        .map(|d| d.after[i])
+                        .filter(|&v| v > done)
+                        .min()
+                    {
+                        semaphores.push(slot);
+                        values.push(least);
+                    }
+                }
+            }
+            let info = vk::SemaphoreWaitInfo::default()
+                .flags(vk::SemaphoreWaitFlags::ANY)
+                .semaphores(&semaphores)
+                .values(&values);
+            // SAFETY: every semaphore is live: the slots' and the
+            // watcher's live as long as the thread, the fences are held.
+            if let Err(e) = unsafe { self.vk.raw().wait_semaphores(&info, u64::MAX) } {
+                tracing::error!(error = ?e, "vulkan d3d12: the watcher's wait failed; the device is lost");
+                self.lost.store(true, Ordering::Release);
+            }
+            drop(held);
+        }
+    }
+}
