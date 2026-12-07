@@ -331,12 +331,18 @@ impl Heap {
             return Err(E_INVALIDARG);
         }
         let kind = kind(&desc.Properties, core.memory.uma)?;
-        // A heap that takes buffers takes the types buffers are bound to;
-        // one for textures alone, any (the textures part narrows this).
+        // A heap takes the memory types every resource it may hold is
+        // bound to: buffers' where it takes buffers, and textures' of the
+        // kinds it takes ([`crate::d3d12::texture::heap_bits`]); where no
+        // type serves both, buffers'.
+        let textures = crate::d3d12::texture::heap_bits(&device.textures, desc.Flags);
         let bits = if (desc.Flags & D3D12_HEAP_FLAG_DENY_BUFFERS).0 == 0 {
-            core.buffer_bits
+            match core.buffer_bits & textures {
+                0 => core.buffer_bits,
+                both => both,
+            }
         } else {
-            !0
+            textures
         };
         let zeroed = (desc.Flags & D3D12_HEAP_FLAG_CREATE_NOT_ZEROED).0 == 0;
         let memory = core.allocate(desc.SizeInBytes, kind, bits, zeroed)?;

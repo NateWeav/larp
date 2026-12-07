@@ -874,6 +874,29 @@ impl DescriptorHeap {
         })
     }
 
+    /// Buffer mode: the descriptor bytes slot `slot` holds now (and the
+    /// acceleration structure's, where those lie apart). For checks and
+    /// tools; `None` in classic mode and past the slots.
+    pub fn slot_bytes(&self, slot: u32) -> Option<(Vec<u8>, Vec<u8>)> {
+        let s = &self.slots;
+        if slot >= s.count {
+            return None;
+        }
+        if let Some(g) = &s.gpu {
+            let accel = s
+                .gpu_accel
+                .as_ref()
+                .map(|a| Slots::gpu_at(a, slot).to_vec())
+                .unwrap_or_default();
+            return Some((Slots::gpu_at(g, slot).to_vec(), accel));
+        }
+        let main = s.bytes_at(slot)?.to_vec();
+        Some((
+            main,
+            s.accel_at(slot).map(|a| a.to_vec()).unwrap_or_default(),
+        ))
+    }
+
     /// Classic mode: the heap's sets, by set number.
     pub fn sets(&self) -> Option<[vk::DescriptorSet; 8]> {
         self.slots.classic.as_ref().map(|c| c.sets)

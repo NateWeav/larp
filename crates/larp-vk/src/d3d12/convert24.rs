@@ -14,8 +14,13 @@
 //!
 //! The conversions are D3D12's: a 24-bit integer `v` is the depth
 //! `v / (2^24 - 1)`, and a depth `d` is `round(clamp(d, 0, 1) * (2^24 - 1))`
-//! rounded to even, which gives every integer back after the float.
-//! (`floor(x + 0.5)` in 32-bit floats does not: the half rounds.)
+//! rounded to even, which gives every integer back after the float (checked
+//! for all 2^24). Vulkan rounds a division within 2.5 ULP, which loses the
+//! last bit, so the quotient is made exactly: `v / (2^24 - 1)` is
+//! `v * (2^24 + 1) / (2^48 - 1)`, and `v * (2^24 + 1)` as a 64-bit integer
+//! converted to a float (correctly rounded, as Vulkan rounds conversions)
+//! then scaled by `2^-48` (exact) is it, correctly rounded. (`floor(x +
+//! 0.5)` in 32-bit floats does not round-trip either: the half rounds.)
 //!
 //! Lists on a queue family that runs no compute (the copy queue) cannot
 //! convert: such a copy is made unconverted and said at error level.
@@ -214,7 +219,7 @@ pub fn copy(
     let start = regions.iter().map(|r| span(r).0).min().unwrap_or(0);
     let end = regions.iter().map(|r| span(r).1).max().unwrap_or(0);
     let made = (graphics && end > start)
-        .then(|| converter.as_ref())
+        .then_some(converter.as_ref())
         .flatten()
         .and_then(|c| {
             Scratch::new(&shared.core, (end - start).next_multiple_of(4)).map(|s| (c, s))
@@ -304,7 +309,7 @@ pub fn copy(
 ///     if (i < count) {
 ///         uint* p = (uint*)(address + i * 4);   // a physical storage pointer
 ///         uint w = *p;
-///         uint to_float = floatBitsToUint(float(w & 0xffffff) / 16777215.0);
+///         uint to_float = floatBitsToUint(float(uint64_t(w & 0xffffff) * 16777217ul) * 0x1p-48);
 ///         uint to_unorm = uint(roundEven(nclamp(uintBitsToFloat(w), 0.0, 1.0) * 16777215.0));
 ///         *p = mode == 0 ? to_float : to_unorm;
 ///     }
@@ -345,8 +350,9 @@ pub fn spirv() -> Vec<u32> {
         modep,
         mode,
     ] = [50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63];
-    let [low, lf, fl, fw, wf, cl, sc, rd, uw, isz, out] =
-        [70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80];
+    let [low, lf, fl, fw, wf, cl, sc, rd, uw, isz, out, low64, q] =
+        [70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82];
+    let [c_q, c_scale] = [38, 39];
     let bound = 100;
     w.0 = vec![0x0723_0203, 0x0001_0500, 0, bound, 0];
     w.op(17, &[1]); // OpCapability Shader
@@ -383,6 +389,8 @@ pub fn spirv() -> Vec<u32> {
     w.op(43, &[float, fmax, 16_777_215f32.to_bits()]);
     w.op(43, &[float, f0, 0f32.to_bits()]);
     w.op(43, &[float, f1, 1f32.to_bits()]);
+    w.op(43, &[ulong, c_q, (1 << 24) + 1, 0]);
+    w.op(43, &[float, c_scale, (2f32).powi(-48).to_bits()]);
     w.op(59, &[p_in_v3, gid, 1]); // OpVariable Input
     w.op(59, &[p_pc, pc, 9]); // OpVariable PushConstant
     w.op(54, &[void, main, 0, func]); // OpFunction
@@ -405,8 +413,10 @@ pub fn spirv() -> Vec<u32> {
     w.op(65, &[p_pc_uint, modep, pc, c2]);
     w.op(61, &[uint, mode, modep]);
     w.op(199, &[uint, low, w_, mask]); // OpBitwiseAnd
-    w.op(112, &[float, lf, low]); // OpConvertUToF
-    w.op(136, &[float, fl, lf, fmax]); // OpFDiv
+    w.op(113, &[ulong, low64, low]); // OpUConvert
+    w.op(132, &[ulong, q, low64, c_q]); // OpIMul
+    w.op(112, &[float, lf, q]); // OpConvertUToF
+    w.op(133, &[float, fl, lf, c_scale]); // OpFMul
     w.op(124, &[uint, fw, fl]); // OpBitcast
     w.op(124, &[float, wf, w_]);
     w.op(12, &[float, cl, glsl, 81, wf, f0, f1]); // NClamp
@@ -438,7 +448,7 @@ impl Words {
     fn op_str(&mut self, code: u32, before: &[u32], s: &str, after: &[u32]) {
         let mut bytes = s.as_bytes().to_vec();
         bytes.push(0);
-        while bytes.len() % 4 != 0 {
+        while !bytes.len().is_multiple_of(4) {
             bytes.push(0);
         }
         let words: Vec<u32> = bytes

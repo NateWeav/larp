@@ -1320,3 +1320,106 @@ fn legacy_and_enhanced_barriers_on_one_texture_across_two_lists_run_in_either_or
         same(&format!("two lists in order {order:?}"), &results);
     }
 }
+
+#[test]
+fn descriptors_copied_into_a_shader_visible_heap_are_the_bytes_written_there_directly() {
+    use larp_vk::d3d12::descriptor::DescriptorHeap;
+    on_vulkan_alone(|device| {
+        let cpu = view_heap(&device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 8);
+        // SAFETY: plain object creation.
+        let gpu: ID3D12DescriptorHeap = unsafe {
+            device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 64,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            })
+        }
+        .expect("a shader-visible heap");
+        let ours = gpu
+            .cast_object_ref::<DescriptorHeap>()
+            .expect("a heap of this crate");
+        let t = texture(
+            &device,
+            &tex(T2, 16, 16, 2, 2, DXGI_FORMAT_R8G8B8A8_UNORM, NONE),
+            D3D12_RESOURCE_STATE_COMMON,
+            None,
+        );
+        let b = committed(
+            &device,
+            D3D12_HEAP_TYPE_DEFAULT,
+            4096,
+            D3D12_RESOURCE_STATE_COMMON,
+        );
+        // SAFETY: live resources; handles inside the heaps.
+        unsafe {
+            let inc = device
+                .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+                as usize;
+            let c0 = cpu.GetCPUDescriptorHandleForHeapStart().ptr;
+            let g0 = gpu.GetCPUDescriptorHandleForHeapStart().ptr;
+            let at = |base: usize, i: usize| D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: base + i * inc,
+            };
+            // Each view written into the CPU heap at i and the visible
+            // heap at 40 + i directly; then copied to 10 + i.
+            let write = |base: usize, i: usize| match i {
+                0 => device.CreateShaderResourceView(&t, None, at(base, i)),
+                1 => device.CreateConstantBufferView(
+                    Some(&D3D12_CONSTANT_BUFFER_VIEW_DESC {
+                        BufferLocation: b.GetGPUVirtualAddress() + 256,
+                        SizeInBytes: 256,
+                    }),
+                    at(base, i),
+                ),
+                2 => {
+                    let mut d = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                        Format: DXGI_FORMAT_R32_TYPELESS,
+                        ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                        ..Default::default()
+                    };
+                    d.Anonymous.Buffer = D3D12_BUFFER_SRV {
+                        FirstElement: 16,
+                        NumElements: 64,
+                        StructureByteStride: 0,
+                        Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                    };
+                    device.CreateShaderResourceView(&b, Some(&d), at(base, i))
+                }
+                _ => device.CreateConstantBufferView(None, at(base, i)),
+            };
+            for i in 0..4 {
+                write(c0, i);
+                write(g0 + 40 * inc, i);
+            }
+            device.CopyDescriptorsSimple(
+                4,
+                at(g0, 10),
+                at(c0, 0),
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            );
+            for i in 0..4u32 {
+                let copied = ours.slot_bytes(10 + i).expect("bytes");
+                let direct = ours.slot_bytes(40 + i).expect("bytes");
+                assert_eq!(
+                    copied, direct,
+                    "slot {i}: a copy differs from a direct write"
+                );
+                if i < 3 {
+                    assert!(
+                        copied.0.iter().any(|&x| x != 0),
+                        "slot {i}: an empty descriptor"
+                    );
+                }
+            }
+            // Handles: slot i is i increments from the start, CPU and GPU.
+            assert_eq!(
+                ours.index_of(D3D12_GPU_DESCRIPTOR_HANDLE {
+                    ptr: gpu.GetGPUDescriptorHandleForHeapStart().ptr + 13 * inc as u64
+                }),
+                Some(13)
+            );
+        }
+    });
+}
