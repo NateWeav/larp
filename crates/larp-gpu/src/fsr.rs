@@ -26,11 +26,28 @@
 //! ([`crate::barriers::title_transition`]). Not known, the SDK having no
 //! backend source: whether the runtime records barriers of its own on what
 //! it is handed.
+//!
+//! **On the Vulkan host** the context is made on the Vulkan backend
+//! ([`ffx::Backend`]) by AMD's Vulkan runtime, and a dispatch is the same
+//! description with the host list's `VkCommandBuffer` lent out for it
+//! ([`ffx::on_vk_list`]) and each resource named by its `VkImage`
+//! ([`ffx::vk_resource`]). The structure around it is the D3D12 path's: the
+//! title's masks moved by a transition of the title's kind and back, the
+//! list's state set again after ([`crate::draw::State::after_foreign`]), the
+//! context held by the list until it has run. That backend's source is in
+//! the SDK, and says what the D3D12 one could not: it records its own
+//! barriers from the state it is told to what it needs and back
+//! (`backend/vk/ffx_vk.cpp`), so each resource is told the state that is
+//! its layout in the list at the dispatch, and one in a layout no state
+//! names is moved into one first and back after ([`ffx::Moved`]). What the
+//! context allocates of the card is the runtime's own, outside the layer's
+//! accounting: its own query says how much, logged when it is made.
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_STATES, ID3D12GraphicsCommandList, ID3D12Resource};
 use windows::core::Interface;
 
 use crate::ffx::{self, Header};
@@ -176,10 +193,14 @@ pub fn version(library: ffx::Library) -> Option<String> {
 /// ([`crate::host::HostList::hold`]), let go once it has run: the runtime
 /// releases its resources at once.
 struct Runtime {
-    /// The runtime that made it.
+    /// The runtime that made it, and its calls.
     library: ffx::Library,
+    api: &'static ffx::Api,
     /// One caller at a time (`crate::ffx::Api`).
     context: Mutex<ffx::Context>,
+    /// Made on the Vulkan backend: its dispatches record into a list's
+    /// `VkCommandBuffer` and name `VkImage`s.
+    vulkan: bool,
 }
 
 // SAFETY: the runtime's handle, used under its lock.
@@ -189,10 +210,13 @@ unsafe impl Sync for Runtime {}
 
 impl Drop for Runtime {
     fn drop(&mut self) {
-        let Some(api) = ffx::api(self.library) else { return };
+        let api = self.api;
         let context = self.context.get_mut().unwrap_or_else(|e| e.into_inner());
-        // SAFETY: a context the runtime made, used by nothing still to run.
-        let result = unsafe { (api.destroy)(context, std::ptr::null()) };
+        // SAFETY: a context the runtime made, used by nothing still to run
+        // (every list that recorded a dispatch of it held it until it ran;
+        // on Vulkan the runtime's destruction frees its images, views and
+        // pipelines at once, waiting for nothing: `DestroyBackendContextVK`).
+        let result = ffx::sdk(|| unsafe { (api.destroy)(context, std::ptr::null()) });
         if result != ffx::OK {
             tracing::warn!(result, upscaler = self.library.name(), "upscaler: a FidelityFX context could not be destroyed");
         }
@@ -260,27 +284,42 @@ fn title_version(desc: *const u8) -> Option<u32> {
 /// has no runtime, and its dispatches record nothing.
 pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
     let _zone = larp_tracy::zone!("upscaler: FidelityFX context");
-    let name = library.name();
     // SAFETY: the title's description of this type.
     let title = unsafe { desc.cast::<CreateUpscale>().read_unaligned() };
-    let refused = |why: &str, result: u32| {
-        REFUSED.fetch_add(1, Relaxed);
-        tracing::error!(
-            result,
-            "{name}: the title's upscaler context was not made: {why}; its dispatches record nothing and the output \
-             keeps what it had"
-        );
-        (Context { runtime: None }, if result == ffx::OK { ffx::ERROR } else { result })
-    };
-    let Some(api) = ffx::api(library) else { return refused("no FidelityFX runtime", ffx::ERROR) };
-    let Some(mut backend) = ffx::backend() else { return refused("no host device", ffx::ERROR) };
-    let version = title_version(desc);
+    let Some(api) = ffx::api(library) else { return refused(library, "no FidelityFX runtime", ffx::ERROR) };
+    let Some(backend) = ffx::backend() else { return refused(library, "no host device", ffx::ERROR) };
+    make(api, library, backend, &title, title_version(desc))
+}
+
+/// A refused context: no runtime, its dispatches record nothing.
+fn refused(library: ffx::Library, why: &str, result: u32) -> (Context, u32) {
+    REFUSED.fetch_add(1, Relaxed);
+    tracing::error!(
+        result,
+        "{}: the title's upscaler context was not made: {why}; its dispatches record nothing and the output \
+         keeps what it had",
+        library.name()
+    );
+    (Context { runtime: None }, if result == ffx::OK { ffx::ERROR } else { result })
+}
+
+/// [`create`]'s context made by runtime `api` on `backend`, from the
+/// title's description and the version its chain names.
+fn make(
+    api: &'static ffx::Api,
+    library: ffx::Library,
+    mut backend: ffx::Backend,
+    title: &CreateUpscale,
+    version: Option<u32>,
+) -> (Context, u32) {
+    let name = library.name();
+    let vulkan = backend.is_vulkan();
     let mut version_desc = UpscaleVersion { header: Header::new(ffx::CREATE_UPSCALE_VERSION), version: version.unwrap_or(0) };
     if version.is_some() {
-        backend.header.next = &mut version_desc.header;
+        backend.header().next = &mut version_desc.header;
     }
     let mut create = CreateUpscale {
-        header: Header { kind: ffx::CREATE_UPSCALE, next: &mut backend.header },
+        header: Header { kind: ffx::CREATE_UPSCALE, next: backend.header() },
         flags: if library == ffx::Library::Amd && without_auto_exposure() {
             title.flags & !AUTO_EXPOSURE
         } else {
@@ -301,13 +340,25 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
     memory("right before the upscaler's FidelityFX context is made");
     // SAFETY: the runtime's call with a chain of our descriptions, alive
     // for the call.
-    let result = unsafe { (api.create)(&mut context, &mut create.header, std::ptr::null()) };
+    let result = ffx::sdk(|| unsafe { (api.create)(&mut context, &mut create.header, std::ptr::null()) });
     memory("right after the upscaler's FidelityFX context is made");
     if result != ffx::OK || context.is_null() {
-        return refused("the runtime refused it", result);
+        return refused(library, "the runtime refused it", result);
     }
     CREATED.fetch_add(1, Relaxed);
-    let running = ffx::provider(library, &mut context);
+    let running = ffx::provider_of(api, &mut context);
+    if vulkan {
+        // The card memory the Vulkan runtime allocated for the context, by
+        // its own count: in no pool of the layer's (the system's figures
+        // above say it on D3D12, where the runtime's memory is the D3D12
+        // runtime's to report).
+        let bytes = gpu_memory(api, &mut context);
+        tracing::info!(
+            bytes,
+            mib = format_args!("{:.1}", bytes as f64 / (1u64 << 20) as f64),
+            "{name} (Vulkan): the upscaler's context took this much of the card, outside the layer's accounting"
+        );
+    }
     tracing::info!(
         flags = format_args!("{:#x}", create.flags),
         title_flags = format_args!("{:#x}", title.flags),
@@ -324,7 +375,24 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
         "{name}: the title's upscaler context made"
     );
     *RUNNING[library as usize].lock().unwrap_or_else(|e| e.into_inner()) = running;
-    (Context { runtime: Some(Arc::new(Runtime { library, context: Mutex::new(context) })) }, ffx::OK)
+    (Context { runtime: Some(Arc::new(Runtime { library, api, context: Mutex::new(context), vulkan })) }, ffx::OK)
+}
+
+/// `ffxQueryDescUpscaleGetGPUMemoryUsage`: a header and a pointer to the
+/// `FfxApiEffectMemoryUsage` (total, aliasable) the runtime fills.
+#[repr(C)]
+struct MemoryQuery {
+    header: Header,
+    usage: *mut [u64; 2],
+}
+
+/// The card memory a made context took, by the runtime's count (0: not
+/// said).
+fn gpu_memory(api: &ffx::Api, context: &mut ffx::Context) -> u64 {
+    let mut usage = [0u64; 2];
+    let mut q = MemoryQuery { header: Header::new(ffx::QUERY_UPSCALE_GPU_MEMORY), usage: &mut usage };
+    // SAFETY: a context the runtime made; it writes the usage.
+    if unsafe { (api.query)(context, &mut q.header) } == ffx::OK { usage[0] } else { 0 }
 }
 
 /// `ffxQuery` on an FSR context: the jitter phase count, jitter offset and
@@ -381,6 +449,94 @@ fn once_failed(what: &str, result: u32) {
     }
 }
 
+/// The Vulkan host's dispatch recorded nothing: said once, counted as
+/// failed by the caller.
+fn once_vk_refused(why: &str) {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if !SAID.swap(true, Relaxed) {
+        tracing::error!(
+            "upscaler (FidelityFX, Vulkan): a dispatch was not recorded: {why}; the title's upscaled picture is not \
+             written (said once; counted)"
+        );
+    }
+}
+
+/// Records the runtime's dispatch of `d` into `list` with the host's
+/// textures `named` in place of the title's (each with the state stated
+/// for it), its other fields as they are: the one call both hosts' paths
+/// make ([`dispatch`] around it, and the tests).
+///
+/// On D3D12 each texture is described as the host texture is and stated
+/// as the title states it ([`ffx::resource`]), and the list is the D3D12
+/// list. On the Vulkan host the list's `VkCommandBuffer` is lent out for
+/// the call ([`ffx::on_vk_list`]) and each texture is its `VkImage`, told
+/// in the state its layout in the list is, moved into one first where it
+/// has none and back after ([`ffx::Moved`]). Err: the Vulkan host could
+/// not name a texture or lend the command buffer, and nothing of the
+/// runtime's was recorded.
+fn record(
+    runtime: &Runtime,
+    list: &ID3D12GraphicsCommandList,
+    mut d: DispatchUpscale,
+    named: [Option<(&ID3D12Resource, u32)>; 7],
+) -> Result<u32, String> {
+    let api = runtime.api;
+    d.header.next = std::ptr::null_mut();
+    if !runtime.vulkan {
+        d.command_list = list.as_raw();
+        for (resource, named) in d.resources.iter_mut().zip(named) {
+            *resource = match named {
+                Some((h, stated)) => ffx::resource(h, stated),
+                None => ffx::Resource::NONE,
+            };
+        }
+        let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: the runtime's context, an open host list and live
+        // host resources.
+        return Ok(unsafe { (api.dispatch)(&mut *context, &d.header) });
+    }
+    // The state the runtime uses each in: a read but for the output.
+    let needs = |i: usize| if i == OUTPUT { ffx::STATE_UNORDERED_ACCESS } else { ffx::STATE_COMPUTE_READ };
+    let mut moved = ffx::Moved::default();
+    let mut failed = None;
+    for (i, (resource, named)) in d.resources.iter_mut().zip(named).enumerate() {
+        *resource = match named {
+            Some((h, stated)) => {
+                let now = D3D12_RESOURCE_STATES(legacy_state(stated) as i32);
+                match moved.resource(list, h, now, needs(i)) {
+                    Ok(r) => r,
+                    Err(why) if REQUIRED.contains(&i) || i == OUTPUT => {
+                        failed = Some(format!("resource {i}: {why}"));
+                        break;
+                    }
+                    Err(why) => {
+                        // An optional input (exposure, masks) left out: the
+                        // runtime does without it.
+                        static SAID: AtomicBool = AtomicBool::new(false);
+                        if !SAID.swap(true, Relaxed) {
+                            tracing::warn!("upscaler (FidelityFX, Vulkan): optional input {i} left out: {why} (said once)");
+                        }
+                        ffx::Resource::NONE
+                    }
+                }
+            }
+            None => ffx::Resource::NONE,
+        };
+    }
+    let result = match failed {
+        Some(why) => Err(why),
+        None => ffx::on_vk_list(list, |command| {
+            d.command_list = command;
+            let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
+            // SAFETY: the runtime's context, the open list's command buffer
+            // and live images, each in the state it is told.
+            ffx::sdk(|| unsafe { (api.dispatch)(&mut *context, &d.header) })
+        }),
+    };
+    moved.back(list);
+    result
+}
+
 /// What the card's time in a dispatch of `library`'s upscaler goes under
 /// (`crate::cardzones`).
 pub(crate) fn card_name(library: ffx::Library) -> &'static str {
@@ -403,7 +559,6 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         SKIPPED.fetch_add(1, Relaxed);
         return ffx::ERROR;
     };
-    let Some(api) = ffx::api(runtime.library) else { return ffx::ERROR };
     let mut code = ffx::ERROR;
     let mut ran = false;
     crate::list::with_state(title_list, |list, state| {
@@ -432,14 +587,10 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         let mut result = None;
         if missing.is_empty() {
             let mut d = title;
-            d.header.next = std::ptr::null_mut();
-            d.command_list = list.list.as_raw();
-            for (i, resource) in d.resources.iter_mut().enumerate() {
+            let mut named_host = [None; 7];
+            for (i, resource) in named_host.iter_mut().enumerate() {
                 let stated = if moved.iter().any(|m| m.0 == i) { needs(i) } else { title.resources[i].state };
-                *resource = match host[i] {
-                    Some(h) => ffx::resource(h, stated),
-                    None => ffx::Resource::NONE,
-                };
+                *resource = host[i].map(|h| (h, stated));
             }
             crate::cardzones::own(list, card_name(runtime.library));
             let sharpness = crate::sharpen::strength();
@@ -450,10 +601,13 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                     d.pre_exposure = pre_exposure;
                 }
             }
-            let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
-            // SAFETY: the runtime's context, an open host list and live
-            // host resources.
-            result = Some(unsafe { (api.dispatch)(&mut *context, &d.header) });
+            result = Some(match record(&runtime, &list.list, d, named_host) {
+                Ok(result) => result,
+                Err(why) => {
+                    once_vk_refused(&why);
+                    ffx::ERROR
+                }
+            });
         } else {
             SKIPPED.fetch_add(1, Relaxed);
             static SAID: AtomicBool = AtomicBool::new(false);
@@ -524,6 +678,9 @@ pub(crate) fn report(frames: f64) -> String {
     )
 }
 
+
+#[cfg(test)]
+mod on_hosts;
 
 #[cfg(test)]
 mod tests {

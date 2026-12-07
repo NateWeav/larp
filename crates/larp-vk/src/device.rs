@@ -187,7 +187,10 @@ impl Device {
             .pipeline_statistics_query(c.pipeline_statistics_query);
         let mut v11 = vk::PhysicalDeviceVulkan11Features::default()
             .shader_draw_parameters(c.shader_draw_parameters)
-            .multiview(c.multiview);
+            .multiview(c.multiview)
+            .variable_pointers_storage_buffer(c.variable_pointers_storage_buffer)
+            .variable_pointers(c.variable_pointers && c.variable_pointers_storage_buffer)
+            .storage_buffer16_bit_access(c.storage_buffer_16bit_access);
         let mut v12 = vk::PhysicalDeviceVulkan12Features::default()
             .descriptor_indexing(true)
             .runtime_descriptor_array(true)
@@ -225,7 +228,9 @@ impl Device {
             .shader_buffer_int64_atomics(c.buffer_int64_atomics)
             .shader_shared_int64_atomics(c.shared_int64_atomics)
             .shader_output_layer(c.shader_output_layer)
-            .shader_output_viewport_index(c.shader_output_viewport_index);
+            .shader_output_viewport_index(c.shader_output_viewport_index)
+            .vulkan_memory_model(c.vulkan_memory_model)
+            .vulkan_memory_model_device_scope(c.vulkan_memory_model_device_scope);
         let mut v13 = vk::PhysicalDeviceVulkan13Features::default()
             .dynamic_rendering(true)
             .synchronization2(true)

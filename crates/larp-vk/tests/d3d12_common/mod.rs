@@ -44,6 +44,13 @@ pub struct Devices {
 
 static SERIAL: Mutex<()> = Mutex::new(());
 
+/// Holds every other body off while the caller runs one of its own on
+/// devices of [`vulkan_with`] and [`d3d12`] (a body that needs a device
+/// made otherwise than [`run`] makes it).
+pub fn serial() -> std::sync::MutexGuard<'static, ()> {
+    SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Whether the Vulkan validation layer is on: asked once.
 static VALIDATION: OnceLock<bool> = OnceLock::new();
 
@@ -68,6 +75,13 @@ pub fn on_vulkan_alone(body: impl FnOnce(ID3D12Device)) {
 }
 
 fn vulkan() -> Option<ID3D12Device> {
+    vulkan_with(&larp_vk::vendor::Requirements::default())
+}
+
+/// A Vulkan device made with what vendor SDKs need of it, the validation
+/// layer on where it is installed; `None` (said on stderr) where none can
+/// be made.
+pub fn vulkan_with(requirements: &larp_vk::vendor::Requirements) -> Option<ID3D12Device> {
     let validation = *VALIDATION.get_or_init(|| match larp_vk::Instance::new(true) {
         Ok(_) => true,
         Err(e) => {
@@ -77,6 +91,7 @@ fn vulkan() -> Option<ID3D12Device> {
     });
     let options = larp_vk::d3d12::Options {
         validation,
+        requirements: requirements.clone(),
         ..Default::default()
     };
     match larp_vk::d3d12::create_device(&options) {
@@ -88,7 +103,9 @@ fn vulkan() -> Option<ID3D12Device> {
     }
 }
 
-fn d3d12(luid: Option<LUID>) -> Option<ID3D12Device> {
+/// A real D3D12 device, its debug layer on, on the adapter of `luid`
+/// (else the default one); `None` (said on stderr) where none can be made.
+pub fn d3d12(luid: Option<LUID>) -> Option<ID3D12Device> {
     static DEBUG: OnceLock<()> = OnceLock::new();
     DEBUG.get_or_init(|| {
         let mut debug: Option<ID3D12Debug> = None;
@@ -168,7 +185,7 @@ pub fn run<R>(body: impl Fn(Host, &ID3D12Device) -> R) -> Vec<(Host, R)> {
 }
 
 /// The errors in the D3D12 debug layer's queue.
-fn d3d12_errors(q: &ID3D12InfoQueue) -> Vec<String> {
+pub fn d3d12_errors(q: &ID3D12InfoQueue) -> Vec<String> {
     let mut out = Vec::new();
     // SAFETY: a live info queue; each message is read into a buffer of
     // the size the first call says.
