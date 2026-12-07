@@ -1,0 +1,224 @@
+//! How long a few hundred permutations over a handful of shaders take to
+//! make, whole and from libraries. Ignored by default; run with
+//! `cargo test -p larp-vk --test pipeline_timing -- --ignored --nocapture`.
+
+mod pipeline_common;
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::time::{Duration, Instant};
+
+use larp_bind::{Stage, block};
+use larp_vk::LinkMode;
+use larp_vk::ash::vk;
+use larp_vk::pipeline::*;
+use pipeline_common::*;
+
+const VERTEX_SHADERS: usize = 4;
+const PIXEL_SHADERS: usize = 6;
+/// The threads making pipelines, as `larp-gpu`'s pool does.
+const THREADS: usize = 8;
+
+/// A number of this run's own in every shader, so that the driver's own
+/// shader cache (which keeps what earlier runs compiled) has none of them.
+fn nonce() -> u64 {
+    let t = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as u64;
+    t ^ u64::from(std::process::id())
+}
+
+fn vertex(n: usize, salt: u64) -> Arc<Shader> {
+    let src = format!(
+        "@vertex fn main(@location(0) pos: vec2<f32>) -> @builtin(position) vec4<f32> {{
+            var p = vec4<f32>(pos, 0.5, 1.0);
+            for (var i = 0; i < {}; i++) {{
+                p = vec4<f32>(p.xy * cos(p.zw * {}.0 + f32(i)), p.zw);
+            }}
+            return vec4<f32>(p.xy, 0.5 + f32({}u) * 1e-20, 1.0);
+        }}",
+        4 + n,
+        n + 1,
+        salt % 1_000_000
+    );
+    Arc::new(Shader::new(
+        Stage::Vertex,
+        wgsl(&src),
+        block(Stage::Vertex, &[]),
+    ))
+}
+
+fn pixel(n: usize, salt: u64) -> Arc<Shader> {
+    let src = format!(
+        "@fragment fn main(@builtin(position) q: vec4<f32>) -> @location(0) vec4<f32> {{
+            var c = vec4<f32>(0.{n}, 0.5, f32({}u) * 1e-20, 1.0);
+            for (var i = 0; i < {}; i++) {{
+                c = sin(c * 1.37 + vec4<f32>(f32(i))) * cos(c.yzwx + q.xyxy * 0.01);
+                c = c + textureless(c, i);
+            }}
+            return c;
+        }}
+        fn textureless(c: vec4<f32>, i: i32) -> vec4<f32> {{
+            return fract(c * f32(i + {n}) * 0.618);
+        }}",
+        salt % 1_000_000,
+        8 + 2 * n
+    );
+    Arc::new(Shader::new(
+        Stage::Pixel,
+        wgsl(&src),
+        block(Stage::Pixel, &[]),
+    ))
+}
+
+fn permutations(salt: u64) -> Vec<GraphicsDesc> {
+    let vertices: Vec<_> = (0..VERTEX_SHADERS).map(|n| vertex(n, salt)).collect();
+    let pixels: Vec<_> = (0..PIXEL_SHADERS).map(|n| pixel(n, salt)).collect();
+    let mut out = Vec::new();
+    for vs in &vertices {
+        for ps in &pixels {
+            for blend in [false, true] {
+                for depth in [false, true] {
+                    for cull in [vk::CullModeFlags::NONE, vk::CullModeFlags::BACK] {
+                        for format in [vk::Format::R8G8B8A8_UNORM, vk::Format::R16G16B16A16_SFLOAT]
+                        {
+                            let mut d = GraphicsDesc::new(
+                                Geometry::Vertex {
+                                    shader: vs.clone(),
+                                    input: VertexInput {
+                                        bindings: vec![VertexBinding {
+                                            binding: 0,
+                                            rate: vk::VertexInputRate::VERTEX,
+                                        }],
+                                        attributes: vec![VertexAttribute {
+                                            location: 0,
+                                            binding: 0,
+                                            format: vk::Format::R32G32_SFLOAT,
+                                            offset: 0,
+                                        }],
+                                    },
+                                    primitive: PrimitiveClass::Triangle,
+                                    geometry: None,
+                                },
+                                Some(ps.clone()),
+                            );
+                            d.targets.colors = vec![format];
+                            d.targets.depth = vk::Format::D32_SFLOAT;
+                            d.raster.cull = cull;
+                            d.depth_stencil.depth_test = depth;
+                            d.depth_stencil.depth_write = depth;
+                            if blend {
+                                d.blend.attachments = vec![AttachmentBlend {
+                                    enable: true,
+                                    src_color: vk::BlendFactor::SRC_ALPHA,
+                                    dst_color: vk::BlendFactor::ONE_MINUS_SRC_ALPHA,
+                                    ..AttachmentBlend::default()
+                                }];
+                            }
+                            out.push(d);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Makes every description on `THREADS` threads; the wall time.
+fn make(engine: &Engine, descs: &[GraphicsDesc]) -> (Vec<Pipeline>, Duration) {
+    let next = AtomicUsize::new(0);
+    let began = Instant::now();
+    let mut made: Vec<(usize, Pipeline)> = std::thread::scope(|s| {
+        let workers: Vec<_> = (0..THREADS)
+            .map(|_| {
+                s.spawn(|| {
+                    let mut mine = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, Relaxed);
+                        let Some(d) = descs.get(i) else { break mine };
+                        mine.push((i, engine.graphics(d).expect("a pipeline")));
+                    }
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|w| w.join().unwrap())
+            .collect()
+    });
+    let took = began.elapsed();
+    made.sort_by_key(|(i, _)| *i);
+    (made.into_iter().map(|(_, p)| p).collect(), took)
+}
+
+#[test]
+#[ignore = "a measurement: run with --ignored --nocapture"]
+fn permutations_made_whole_and_fast_linked_from_libraries() {
+    let Some(gpu) = gpu_plain() else { return };
+    let caps = gpu.device.caps();
+    eprintln!(
+        "{} ({}), validation layer {}",
+        gpu.device.adapter.name,
+        gpu.device.adapter.driver_info,
+        if gpu.validation { "on" } else { "off" }
+    );
+    let base = nonce();
+    // Whole pipelines, each compiled (the D3D12 host's way), then shared
+    // by permutations that differ only in dynamic state, then libraries.
+    let mut modes = vec![(LinkMode::Whole, false), (LinkMode::Whole, true)];
+    if caps.graphics_pipeline_library {
+        modes.push((LinkMode::FastLink, true));
+        modes.push((LinkMode::Libraries, true));
+    }
+    for (i, (mode, share)) in modes.into_iter().enumerate() {
+        // Shaders of this mode's own: no mode is helped by the driver's
+        // cache of another's.
+        let descs = permutations(base.wrapping_add(i as u64 * 7919));
+        let engine = Engine::new(
+            gpu.device.clone(),
+            EngineOptions {
+                link_mode: Some(mode),
+                heap_capacity: HEAP,
+                no_link_sharing: !share,
+                ..EngineOptions::default()
+            },
+        )
+        .unwrap();
+        let (made, took) = make(&engine, &descs);
+        let returned = took.as_secs_f64() * 1e3;
+        let began = Instant::now();
+        engine.wait_optimised();
+        let behind = began.elapsed().as_secs_f64() * 1e3;
+        let c = engine.counts();
+        eprintln!(
+            "{mode:?}{}: {} pipelines over {} shaders on {THREADS} threads: all returned in {returned:.0} ms{}",
+            if share { "" } else { ", every one compiled" },
+            made.len(),
+            VERTEX_SHADERS + PIXEL_SHADERS,
+            if mode == LinkMode::FastLink {
+                format!(", all optimised {behind:.0} ms later")
+            } else {
+                String::new()
+            }
+        );
+        eprintln!(
+            "  libraries made {} by part {:?} ({:.0} ms summed over threads), links {} fast ({:.1} ms) / {} optimised behind ({:.0} ms) / {} optimised inline ({:.0} ms), shared links {}, whole {} ({:.0} ms)",
+            c.libraries_made(),
+            c.libraries.map(|m| m.n()),
+            c.libraries.iter().map(Made::ms).sum::<f64>(),
+            c.fast_links.n,
+            c.fast_links.ms,
+            c.optimised.n(),
+            c.optimised.ms(),
+            c.inline_links.n(),
+            c.inline_links.ms(),
+            c.shared_links,
+            c.whole.n(),
+            c.whole.ms(),
+        );
+        drop(made);
+    }
+    gpu.assert_valid();
+}
