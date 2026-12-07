@@ -960,3 +960,632 @@ fn wireframe_and_depth_bias_rasterise_alike() {
     assert_eq!(px(&bias, 16, 0, 0), [255, 0, 0, 255], "the bias");
     assert_eq!(px(&bias, 16, 0, 15), [0, 255, 0, 255], "the green");
 }
+
+// ---------------------------------------------------------------------
+// Textures through the heap, and what interrupts a rendering scope.
+
+/// A range of one descriptor of `kind` at register 0, no flags (samplers
+/// take no data flags).
+fn one(kind: D3D12_DESCRIPTOR_RANGE_TYPE) -> D3D12_DESCRIPTOR_RANGE1 {
+    D3D12_DESCRIPTOR_RANGE1 {
+        RangeType: kind,
+        NumDescriptors: 1,
+        BaseShaderRegister: 0,
+        RegisterSpace: 0,
+        Flags: D3D12_DESCRIPTOR_RANGE_FLAG_NONE,
+        OffsetInDescriptorsFromTableStart: 0,
+    }
+}
+
+/// A table of `ranges` the pixel shader sees.
+fn pixel_table(ranges: &[D3D12_DESCRIPTOR_RANGE1]) -> D3D12_ROOT_PARAMETER1 {
+    D3D12_ROOT_PARAMETER1 {
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+        ..table(ranges)
+    }
+}
+
+/// Samples texture `t0` with sampler `s0` at the pixel's centre over 4:
+/// on a target of the texture's size, each pixel its texel. Ours reads
+/// the texture's and the sampler's heap indices from the pixel block
+/// (`heap_sampler`), or the texture's alone and the pixel stage's first
+/// immediate sampler.
+fn sampling_ps(heap_sampler: bool) -> Code {
+    let hlsl_src = "Texture2D t : register(t0); SamplerState s : register(s0);
+        float4 main(float4 p : SV_Position, nointerpolation float4 c : COLOR) : SV_Target {
+            return t.SampleLevel(s, p.xy * 0.25, 0);
+        }";
+    let (notes, push, sampler) = if heap_sampler {
+        (
+            "OpModuleProcessed \"larp.block 8 0\"",
+            "%Push = OpTypeStruct %uint %uint
+OpMemberDecorate %Push 0 Offset 128
+OpMemberDecorate %Push 1 Offset 132
+%smpArr = OpTypeRuntimeArray %smpT
+%pSmps = OpTypePointer UniformConstant %smpArr
+%smp = OpVariable %pSmps UniformConstant
+OpDecorate %smp DescriptorSet 7
+OpDecorate %smp Binding 0
+OpDecorate %sidx NonUniform
+OpDecorate %ps NonUniform",
+            "%psi = OpAccessChain %pPushU %pc %c1
+%sidx = OpLoad %uint %psi
+%ps = OpAccessChain %pSmp %smp %sidx
+%s = OpLoad %smpT %ps",
+        )
+    } else {
+        (
+            "OpModuleProcessed \"larp.block 4 0\"
+OpModuleProcessed \"larp.samplers 1\"",
+            "%Push = OpTypeStruct %uint
+OpMemberDecorate %Push 0 Offset 128
+%smp = OpVariable %pSmp UniformConstant
+OpDecorate %smp DescriptorSet 9
+OpDecorate %smp Binding 0",
+            "%s = OpLoad %smpT %smp",
+        )
+    };
+    let text = format!(
+        "OpCapability Shader
+OpCapability RuntimeDescriptorArray
+OpCapability ShaderNonUniform
+OpCapability SampledImageArrayNonUniformIndexing
+OpMemoryModel Logical GLSL450
+OpEntryPoint Fragment %main \"main\" %fc %out %pc %tex %smp
+OpExecutionMode %main OriginUpperLeft
+{notes}
+OpDecorate %fc BuiltIn FragCoord
+OpDecorate %out Location 0
+OpDecorate %Push Block
+OpDecorate %tex DescriptorSet 0
+OpDecorate %tex Binding 0
+OpDecorate %ti NonUniform
+OpDecorate %pt NonUniform
+OpDecorate %t NonUniform
+OpDecorate %s NonUniform
+OpDecorate %sim NonUniform
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%float = OpTypeFloat 32
+%uint = OpTypeInt 32 0
+%v2f = OpTypeVector %float 2
+%v4f = OpTypeVector %float 4
+%img = OpTypeImage %float 1 0 0 0 1 0
+%imgArr = OpTypeRuntimeArray %img
+%smpT = OpTypeSampler
+%si = OpTypeSampledImage %img
+%pImgs = OpTypePointer UniformConstant %imgArr
+%pImg = OpTypePointer UniformConstant %img
+%pSmp = OpTypePointer UniformConstant %smpT
+{push}
+%pPush = OpTypePointer PushConstant %Push
+%pPushU = OpTypePointer PushConstant %uint
+%pIn4 = OpTypePointer Input %v4f
+%pOut4 = OpTypePointer Output %v4f
+%fc = OpVariable %pIn4 Input
+%out = OpVariable %pOut4 Output
+%pc = OpVariable %pPush PushConstant
+%tex = OpVariable %pImgs UniformConstant
+%c0 = OpConstant %uint 0
+%c1 = OpConstant %uint 1
+%quarter = OpConstant %float 0.25
+%zero = OpConstant %float 0.0
+%main = OpFunction %void None %fn
+%e = OpLabel
+%pti = OpAccessChain %pPushU %pc %c0
+%ti = OpLoad %uint %pti
+%pt = OpAccessChain %pImg %tex %ti
+%t = OpLoad %img %pt
+{sampler}
+%sim = OpSampledImage %si %t %s
+%f = OpLoad %v4f %fc
+%x = OpCompositeExtract %float %f 0
+%y = OpCompositeExtract %float %f 1
+%u = OpFMul %float %x %quarter
+%v = OpFMul %float %y %quarter
+%uv = OpCompositeConstruct %v2f %u %v
+%col = OpImageSampleExplicitLod %v4f %sim %uv Lod %zero
+OpStore %out %col
+OpReturn
+OpFunctionEnd
+"
+    );
+    Code {
+        hlsl: hlsl(hlsl_src, "ps_5_1"),
+        spirv: spirv(&text),
+    }
+}
+
+/// A 4 by 4 RGBA8 texture holding `texels` (row by row), in
+/// `PIXEL_SHADER_RESOURCE` once `list` has run.
+fn uploaded_texture(
+    device: &ID3D12Device,
+    list: &ID3D12GraphicsCommandList,
+    texels: &[u32; 16],
+) -> (ID3D12Resource, ID3D12Resource) {
+    let t = texture(
+        device,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        (4, 4),
+        1,
+        D3D12_RESOURCE_FLAG_NONE,
+        D3D12_RESOURCE_STATE_COPY_DEST,
+    );
+    let mut rows = vec![0u8; 256 * 4];
+    for r in 0..4 {
+        rows[r * 256..r * 256 + 16].copy_from_slice(&bytes_of(&texels[r * 4..r * 4 + 4]));
+    }
+    let up = upload_bytes(device, &rows);
+    // SAFETY: live objects; the footprint lies in the buffer.
+    unsafe {
+        let dst = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::ManuallyDrop::new(Some(t.clone())),
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                SubresourceIndex: 0,
+            },
+        };
+        let src = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::ManuallyDrop::new(Some(up.clone())),
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: 0,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                        Width: 4,
+                        Height: 4,
+                        Depth: 1,
+                        RowPitch: 256,
+                    },
+                },
+            },
+        };
+        list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+        drop(std::mem::ManuallyDrop::into_inner(dst.pResource));
+        drop(std::mem::ManuallyDrop::into_inner(src.pResource));
+    }
+    barrier(
+        list,
+        &t,
+        D3D12_RESOURCE_STATE_COPY_DEST,
+        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+    );
+    (t, up)
+}
+
+fn point_sampler() -> D3D12_SAMPLER_DESC {
+    D3D12_SAMPLER_DESC {
+        Filter: D3D12_FILTER_MIN_MAG_MIP_POINT,
+        AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        MaxAnisotropy: 1,
+        ComparisonFunc: D3D12_COMPARISON_FUNC_NEVER,
+        MaxLOD: D3D12_FLOAT32_MAX,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn a_texture_is_sampled_through_a_view_in_the_heap_with_a_heap_sampler_and_a_static_one() {
+    const SIZE: (u32, u32) = (4, 4);
+    let vs = colored_vs();
+    let (heap_ps, static_ps) = (sampling_ps(true), sampling_ps(false));
+    let texels: [u32; 16] = std::array::from_fn(|i| 0xff00_0000 | (i as u32 * 0x0011_0d07));
+    let results = run(|host, device| {
+        let srv = [one(D3D12_DESCRIPTOR_RANGE_TYPE_SRV)];
+        let smp = [one(D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER)];
+        let flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+        let heap_rs = root_signature(device, &[pixel_table(&srv), pixel_table(&smp)], &[], flags);
+        let mut fixed = static_sampler(0);
+        fixed.Filter = D3D12_FILTER_MIN_MAG_MIP_POINT;
+        fixed.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        let static_rs = root_signature(device, &[pixel_table(&srv)], &[fixed], flags);
+        let base = Pso {
+            vs: Some(&vs),
+            input: colored_input(),
+            ..Default::default()
+        };
+        let heap_pso = Pso {
+            ps: Some(&heap_ps),
+            ..base.clone()
+        }
+        .make(device, host, &heap_rs)
+        .expect("a pipeline");
+        let static_pso = Pso {
+            ps: Some(&static_ps),
+            ..base.clone()
+        }
+        .make(device, host, &static_rs)
+        .expect("a pipeline");
+        let a = render_target(device, DXGI_FORMAT_R8G8B8A8_UNORM, SIZE, 1);
+        let b = render_target(device, DXGI_FORMAT_R8G8B8A8_UNORM, SIZE, 1);
+        let views = rtvs(device, &[&a, &b]);
+        let (_vb, vb) = vertices(device, &quad(-1.0, 1.0, 1.0, -1.0, 0.5, WHITE));
+        let views_heap = view_heap(device, host, 8).expect("a view heap");
+        // SAFETY: plain object creation.
+        let samplers: ID3D12DescriptorHeap = unsafe {
+            device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+                NumDescriptors: 4,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            })
+        }
+        .expect("a sampler heap");
+        let (_alloc, list) = list(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+        let (tex, _up) = uploaded_texture(device, &list, &texels);
+        // SAFETY: live objects; the handles lie in their heaps.
+        let (ra, rb) = unsafe {
+            device.CreateShaderResourceView(
+                &tex,
+                None,
+                cpu_at(
+                    device,
+                    &views_heap,
+                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    3,
+                ),
+            );
+            device.CreateSampler(
+                &point_sampler(),
+                cpu_at(device, &samplers, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, 2),
+            );
+            let smp_inc = u64::from(
+                device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER),
+            );
+            let smp_at = D3D12_GPU_DESCRIPTOR_HANDLE {
+                ptr: samplers.GetGPUDescriptorHandleForHeapStart().ptr + 2 * smp_inc,
+            };
+            clear(&list, &views, CLEAR);
+            list.SetDescriptorHeaps(&[Some(views_heap.clone()), Some(samplers.clone())]);
+            whole(&list, SIZE);
+            ia(&list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, &vb);
+            list.OMSetRenderTargets(1, Some(&views.handles[0]), false, None);
+            list.SetGraphicsRootSignature(&heap_rs);
+            list.SetPipelineState(&heap_pso);
+            list.SetGraphicsRootDescriptorTable(0, gpu_handle(device, &views_heap, 3));
+            list.SetGraphicsRootDescriptorTable(1, smp_at);
+            list.DrawInstanced(6, 1, 0, 0);
+            list.OMSetRenderTargets(1, Some(&views.handles[1]), false, None);
+            list.SetGraphicsRootSignature(&static_rs);
+            list.SetPipelineState(&static_pso);
+            list.SetGraphicsRootDescriptorTable(0, gpu_handle(device, &views_heap, 3));
+            list.DrawInstanced(6, 1, 0, 0);
+            (
+                read_target(device, &list, &a),
+                read_target(device, &list, &b),
+            )
+        };
+        execute(device, &list);
+        (ra.pixels(), rb.pixels())
+    });
+    let Some((a, b)) = same("sampled", &results) else {
+        return;
+    };
+    assert_eq!(a, bytes_of(&texels), "through the heap's sampler");
+    assert_eq!(b, bytes_of(&texels), "through the static sampler");
+}
+
+#[test]
+fn a_scope_interrupted_by_copies_keeps_every_pixel_drawn_before_and_after() {
+    const SIZE: (u32, u32) = (16, 16);
+    let (vs, ps) = (colored_vs(), colored_ps());
+    let results = run(|host, device| {
+        let rs = ia_root(device);
+        let pso = Pso {
+            vs: Some(&vs),
+            ps: Some(&ps),
+            input: colored_input(),
+            ..Default::default()
+        }
+        .make(device, host, &rs)
+        .expect("a pipeline");
+        let t = render_target(device, DXGI_FORMAT_R8G8B8A8_UNORM, SIZE, 1);
+        let snapshot = texture(
+            device,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            SIZE,
+            1,
+            D3D12_RESOURCE_FLAG_NONE,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        );
+        let views = rtvs(device, &[&t]);
+        let mut geometry = quad(-1.0, 1.0, 0.0, -1.0, 0.5, RED);
+        geometry.extend(quad(0.0, 1.0, 1.0, -1.0, 0.5, GREEN));
+        geometry.extend(quad(-1.0, 1.0, 1.0, 0.5, 0.5, BLUE));
+        let (_vb, vb) = vertices(device, &geometry);
+        let src = upload_bytes(device, &[7; 64]);
+        let dst = output(device, 16);
+        // SAFETY: live objects.
+        let (rt, rs_) = drawn(device, |list| unsafe {
+            clear(list, &views, CLEAR);
+            list.SetGraphicsRootSignature(&rs);
+            list.SetPipelineState(&pso);
+            whole(list, SIZE);
+            ia(list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, &vb);
+            list.OMSetRenderTargets(1, Some(&views.handles[0]), false, None);
+            list.DrawInstanced(6, 1, 0, 0);
+            // A copy out of the target between two draws into it.
+            barrier(
+                list,
+                &t,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            );
+            list.CopyResource(&snapshot, &t);
+            barrier(
+                list,
+                &t,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+            );
+            list.DrawInstanced(6, 1, 6, 0);
+            // A copy of nothing drawn, no barrier on the target.
+            list.CopyBufferRegion(&dst, 0, &src, 0, 64);
+            list.DrawInstanced(6, 1, 12, 0);
+            barrier(
+                list,
+                &snapshot,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            );
+            (
+                read_target(device, list, &t),
+                ReadBack::record(device, list, &snapshot),
+            )
+        });
+        (rt.pixels(), rs_.pixels())
+    });
+    let Some((image, snap)) = same("draw, copy, draw", &results) else {
+        return;
+    };
+    let w = SIZE.0;
+    assert_eq!(px(&snap, w, 0, 8), [255, 0, 0, 255]);
+    assert_eq!(px(&snap, w, 15, 8), [0, 0, 0, 0]);
+    assert_eq!(px(&image, w, 0, 8), [255, 0, 0, 255], "the first draw kept");
+    assert_eq!(px(&image, w, 15, 8), [0, 255, 0, 255], "the second");
+    assert_eq!(px(&image, w, 0, 0), [0, 0, 255, 255], "the third");
+    assert_eq!(px(&image, w, 15, 15), [0, 255, 0, 255]);
+}
+
+/// `dst[i] = src[i]` with a root SRV and a root UAV: a block of two
+/// addresses.
+fn copy_cs() -> Code {
+    Code {
+        hlsl: hlsl(
+            "StructuredBuffer<uint> src : register(t0); RWStructuredBuffer<uint> dst : register(u0);
+             [numthreads(64, 1, 1)] void main(uint3 id : SV_DispatchThreadID) { dst[id.x] = src[id.x]; }",
+            "cs_5_1",
+        ),
+        spirv: spirv(
+            "OpCapability Shader
+OpCapability PhysicalStorageBufferAddresses
+OpMemoryModel PhysicalStorageBuffer64 GLSL450
+OpEntryPoint GLCompute %main \"main\" %gid %pc
+OpExecutionMode %main LocalSize 64 1 1
+OpModuleProcessed \"larp.block 16 0\"
+OpDecorate %gid BuiltIn GlobalInvocationId
+OpDecorate %arr ArrayStride 4
+OpDecorate %Buf Block
+OpMemberDecorate %Buf 0 Offset 0
+OpDecorate %Push Block
+OpMemberDecorate %Push 0 Offset 0
+OpMemberDecorate %Push 1 Offset 8
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%uint = OpTypeInt 32 0
+%v3uint = OpTypeVector %uint 3
+%arr = OpTypeRuntimeArray %uint
+%Buf = OpTypeStruct %arr
+%pIn = OpTypePointer Input %v3uint
+%gid = OpVariable %pIn Input
+%c0 = OpConstant %uint 0
+%c1 = OpConstant %uint 1
+%pBuf = OpTypePointer PhysicalStorageBuffer %Buf
+%pElem = OpTypePointer PhysicalStorageBuffer %uint
+%Push = OpTypeStruct %pBuf %pBuf
+%pPush = OpTypePointer PushConstant %Push
+%pPushB = OpTypePointer PushConstant %pBuf
+%pc = OpVariable %pPush PushConstant
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%id3 = OpLoad %v3uint %gid
+%i = OpCompositeExtract %uint %id3 0
+%psrc = OpAccessChain %pPushB %pc %c0
+%src = OpLoad %pBuf %psrc
+%pdst = OpAccessChain %pPushB %pc %c1
+%dst = OpLoad %pBuf %pdst
+%pin = OpAccessChain %pElem %src %c0 %i
+%x = OpLoad %uint %pin Aligned 4
+%pout = OpAccessChain %pElem %dst %c0 %i
+OpStore %pout %x Aligned 4
+OpReturn
+OpFunctionEnd
+",
+        ),
+    }
+}
+
+/// The dwords of a buffer written as unordered access, copied back (the
+/// buffer moved to `COPY_SOURCE`).
+fn read_buffer(
+    device: &ID3D12Device,
+    list: &ID3D12GraphicsCommandList,
+    b: &ID3D12Resource,
+    n: usize,
+) -> ID3D12Resource {
+    transition(
+        list,
+        b,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        D3D12_RESOURCE_STATE_COPY_SOURCE,
+    );
+    let back = committed(
+        device,
+        D3D12_HEAP_TYPE_READBACK,
+        (n * 4) as u64,
+        D3D12_RESOURCE_STATE_COPY_DEST,
+    );
+    // SAFETY: live buffers of one size.
+    unsafe { list.CopyResource(&back, b) };
+    back
+}
+
+fn dwords(b: &ID3D12Resource, n: usize) -> Vec<u32> {
+    read(b, 0, n * 4)
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+        .collect()
+}
+
+#[test]
+fn a_draw_after_a_dispatch_and_a_dispatch_after_a_draw_in_one_list() {
+    const SIZE: (u32, u32) = (16, 16);
+    let (vs, ps, cs) = (colored_vs(), colored_ps(), copy_cs());
+    let results = run(|host, device| {
+        let rs = ia_root(device);
+        let gfx = Pso {
+            vs: Some(&vs),
+            ps: Some(&ps),
+            input: colored_input(),
+            ..Default::default()
+        }
+        .make(device, host, &rs)
+        .expect("a pipeline");
+        let crs = root_signature(
+            device,
+            &[
+                root_view(D3D12_ROOT_PARAMETER_TYPE_SRV, 0, 0),
+                root_view(D3D12_ROOT_PARAMETER_TYPE_UAV, 0, 0),
+            ],
+            &[],
+            D3D12_ROOT_SIGNATURE_FLAG_NONE,
+        );
+        let compute = compute_pso(device, &crs, cs.on(host), &[]).expect("a compute pipeline");
+        let t = render_target(device, DXGI_FORMAT_R8G8B8A8_UNORM, SIZE, 1);
+        let views = rtvs(device, &[&t]);
+        // The compute pass makes the vertices of a red triangle.
+        let mut first: Vec<u32> = bytes_of(&tri((-1.0, 1.0), (1.0, 1.0), (-1.0, -1.0), 0.5, RED))
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        first.resize(64, 0);
+        let second: Vec<u32> = (0..64).map(|i| i * 3 + 1).collect();
+        let (s1, s2) = (upload(device, &first), upload(device, &second));
+        let (d1, d2) = (output(device, 64), output(device, 64));
+        let (_vb, blue) = vertices(
+            device,
+            &tri((1.0, 1.0), (1.0, -1.0), (-1.0, -1.0), 0.5, BLUE),
+        );
+        // SAFETY: live objects.
+        let (image, back) = drawn(device, |list| unsafe {
+            clear(list, &views, CLEAR);
+            list.SetComputeRootSignature(&crs);
+            list.SetPipelineState(&compute);
+            list.SetComputeRootShaderResourceView(0, address(&s1));
+            list.SetComputeRootUnorderedAccessView(1, address(&d1));
+            list.Dispatch(1, 1, 1);
+            transition(
+                list,
+                &d1,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+            );
+            list.SetGraphicsRootSignature(&rs);
+            list.SetPipelineState(&gfx);
+            whole(list, SIZE);
+            ia(
+                list,
+                D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+                &vbv(&d1, 0, 84, VERTEX_BYTES),
+            );
+            list.OMSetRenderTargets(1, Some(&views.handles[0]), false, None);
+            list.DrawInstanced(3, 1, 0, 0);
+            // A dispatch with the scope open, then a draw again.
+            list.SetPipelineState(&compute);
+            list.SetComputeRootShaderResourceView(0, address(&s2));
+            list.SetComputeRootUnorderedAccessView(1, address(&d2));
+            list.Dispatch(1, 1, 1);
+            list.SetPipelineState(&gfx);
+            list.IASetVertexBuffers(0, Some(&[blue]));
+            list.DrawInstanced(3, 1, 0, 0);
+            (
+                read_target(device, list, &t),
+                read_buffer(device, list, &d2, 64),
+            )
+        });
+        (image.pixels(), dwords(&back, 64))
+    });
+    let Some((image, back)) = same("dispatch, draw, dispatch, draw", &results) else {
+        return;
+    };
+    assert_eq!(back, (0..64).map(|i| i * 3 + 1).collect::<Vec<u32>>());
+    assert_eq!(px(&image, 16, 0, 0), [255, 0, 0, 255]);
+    assert_eq!(px(&image, 16, 15, 15), [0, 0, 255, 255]);
+}
+
+#[test]
+fn two_lists_drawing_into_one_target_run_in_order() {
+    const SIZE: (u32, u32) = (16, 16);
+    let (vs, ps) = (colored_vs(), colored_ps());
+    let results = run(|host, device| {
+        let rs = ia_root(device);
+        let pso = Pso {
+            vs: Some(&vs),
+            ps: Some(&ps),
+            input: colored_input(),
+            ..Default::default()
+        }
+        .make(device, host, &rs)
+        .expect("a pipeline");
+        let t = render_target(device, DXGI_FORMAT_R8G8B8A8_UNORM, SIZE, 1);
+        let views = rtvs(device, &[&t]);
+        let mut geometry = quad(-1.0, 1.0, 0.25, -1.0, 0.5, RED);
+        geometry.extend(quad(-0.25, 1.0, 1.0, -1.0, 0.5, GREEN));
+        let (_vb, vb) = vertices(device, &geometry);
+        let (_a1, first) = list(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+        let (_a2, second) = list(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+        for (l, at) in [(&first, 0), (&second, 6)] {
+            // SAFETY: live objects.
+            unsafe {
+                if at == 0 {
+                    clear(l, &views, CLEAR);
+                }
+                l.SetGraphicsRootSignature(&rs);
+                l.SetPipelineState(&pso);
+                whole(l, SIZE);
+                ia(l, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, &vb);
+                l.OMSetRenderTargets(1, Some(&views.handles[0]), false, None);
+                l.DrawInstanced(6, 1, at, 0);
+                l.Close().expect("closed");
+            }
+        }
+        let q = queue(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+        let f = fence(device, 0);
+        // SAFETY: closed lists of the queue's type.
+        unsafe {
+            q.ExecuteCommandLists(&[
+                Some(first.cast().expect("a list")),
+                Some(second.cast().expect("a list")),
+            ]);
+            q.Signal(&f, 1).expect("signalled");
+        }
+        let (_a3, third) = list(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+        let back = read_target(device, &third, &t);
+        submit(&q, &third, &f, 2);
+        wait(&f, 2);
+        back.pixels()
+    });
+    let Some(image) = same("two lists", &results) else {
+        return;
+    };
+    assert_eq!(px(&image, 16, 0, 0), [255, 0, 0, 255]);
+    assert_eq!(
+        px(&image, 16, 8, 8),
+        [0, 255, 0, 255],
+        "the second list's, over the first's"
+    );
+    assert_eq!(px(&image, 16, 15, 15), [0, 255, 0, 255]);
+}

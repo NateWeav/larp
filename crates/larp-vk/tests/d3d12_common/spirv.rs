@@ -59,6 +59,7 @@ const OPS: &[(&str, u32)] = &[
     ("OpFMul", 133),
     ("OpUMod", 137),
     ("OpEmitVertex", 218),
+    ("OpAtomicIAdd", 234),
     ("OpEndPrimitive", 219),
     ("OpLabel", 248),
     ("OpReturn", 253),
@@ -68,10 +69,10 @@ const OPS: &[(&str, u32)] = &[
 const CAPABILITIES: &[(&str, u32)] = &[
     ("Shader", 1),
     ("Geometry", 2),
-    ("SampledImageArrayDynamicIndexing", 29),
     ("DrawParameters", 4427),
     ("ShaderNonUniform", 5301),
     ("RuntimeDescriptorArray", 5302),
+    ("SampledImageArrayNonUniformIndexing", 5307),
     ("StorageBufferArrayNonUniformIndexing", 5308),
     ("PhysicalStorageBufferAddresses", 5347),
 ];
@@ -142,7 +143,7 @@ fn enumerants(op: &str, index: usize, before: &[String]) -> Option<&'static [(&'
         ("OpVariable", 1) => STORAGE,
         ("OpFunction", 1) => CONTROL,
         ("OpLoad", 2) | ("OpStore", 2) => ACCESS,
-        ("OpImageSampleExplicitLod", 2) => IMAGE_OPERANDS,
+        ("OpImageSampleExplicitLod", 3) => IMAGE_OPERANDS,
         _ => return None,
     })
 }
