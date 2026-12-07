@@ -1589,3 +1589,409 @@ fn two_lists_drawing_into_one_target_run_in_order() {
     );
     assert_eq!(px(&image, 16, 15, 15), [0, 255, 0, 255]);
 }
+
+// ---------------------------------------------------------------------
+// Indirect draws and dispatches, queries, mesh shaders.
+
+/// A command signature of one argument of `kind`, records `stride` apart.
+fn signature(
+    device: &ID3D12Device,
+    kind: D3D12_INDIRECT_ARGUMENT_TYPE,
+    stride: u32,
+) -> ID3D12CommandSignature {
+    let argument = D3D12_INDIRECT_ARGUMENT_DESC {
+        Type: kind,
+        ..Default::default()
+    };
+    let desc = D3D12_COMMAND_SIGNATURE_DESC {
+        ByteStride: stride,
+        NumArgumentDescs: 1,
+        pArgumentDescs: &argument,
+        NodeMask: 0,
+    };
+    let mut made: Option<ID3D12CommandSignature> = None;
+    // SAFETY: a description of one argument and no root arguments.
+    unsafe { device.CreateCommandSignature(&desc, None::<&ID3D12RootSignature>, &mut made) }
+        .expect("a command signature");
+    made.expect("a command signature")
+}
+
+#[test]
+fn indirect_draws_and_indexed_draws_with_and_without_a_count_buffer() {
+    const SIZE: (u32, u32) = (16, 16);
+    let (vs, ps) = (colored_vs(), colored_ps());
+    let results = run(|host, device| {
+        let rs = ia_root(device);
+        let pso = Pso {
+            vs: Some(&vs),
+            ps: Some(&ps),
+            input: colored_input(),
+            ..Default::default()
+        }
+        .make(device, host, &rs)
+        .expect("a pipeline");
+        let targets: Vec<ID3D12Resource> = (0..4)
+            .map(|_| render_target(device, DXGI_FORMAT_R8G8B8A8_UNORM, SIZE, 1))
+            .collect();
+        let views = rtvs(device, &targets.iter().collect::<Vec<_>>());
+        let mut geometry = tri((-1.0, 1.0), (0.0, 1.0), (-1.0, 0.0), 0.5, RED).to_vec();
+        geometry.extend(tri((0.0, 1.0), (1.0, 1.0), (1.0, 0.0), 0.5, GREEN));
+        geometry.extend(tri((-1.0, -1.0), (0.0, 0.0), (1.0, -1.0), 0.5, BLUE));
+        let (_vb, vb) = vertices(device, &geometry);
+        let indices: [u16; 10] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 0];
+        let ib = upload_bytes(device, &bytes_of(&indices));
+        // Draws: a word, then three records of 20 bytes (16 and a pad).
+        let draws: [u32; 16] = [99, 3, 1, 0, 0, 77, 3, 1, 3, 0, 77, 3, 1, 6, 0, 77];
+        // Indexed draws: two words, then three of 24 bytes; the third
+        // reaches its triangle by its base vertex.
+        let indexed: [u32; 20] = [
+            99, 99, 3, 1, 0, 0, 0, 77, 3, 1, 3, 0, 0, 77, 3, 1, 0, 6, 0, 77,
+        ];
+        let draw_args = upload_bytes(device, &bytes_of(&draws));
+        let indexed_args = upload_bytes(device, &bytes_of(&indexed));
+        let counts = upload_bytes(device, &bytes_of(&[2u32, 1, 7, 0]));
+        let draw_sig = signature(device, D3D12_INDIRECT_ARGUMENT_TYPE_DRAW, 20);
+        let indexed_sig = signature(device, D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED, 24);
+        // SAFETY: live objects.
+        let backs = drawn(device, |list| unsafe {
+            clear(list, &views, CLEAR);
+            list.SetGraphicsRootSignature(&rs);
+            list.SetPipelineState(&pso);
+            whole(list, SIZE);
+            ia(list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, &vb);
+            list.IASetIndexBuffer(Some(&index_view(&ib, 20, DXGI_FORMAT_R16_UINT)));
+            let at = |i: usize| Some(&views.handles[i] as *const _);
+            list.OMSetRenderTargets(1, at(0), false, None);
+            list.ExecuteIndirect(&draw_sig, 3, &draw_args, 4, None, 0);
+            list.OMSetRenderTargets(1, at(1), false, None);
+            list.ExecuteIndirect(&draw_sig, 3, &draw_args, 4, &counts, 0);
+            list.OMSetRenderTargets(1, at(2), false, None);
+            list.ExecuteIndirect(&indexed_sig, 3, &indexed_args, 8, None, 0);
+            list.OMSetRenderTargets(1, at(3), false, None);
+            list.ExecuteIndirect(&indexed_sig, 3, &indexed_args, 8, &counts, 4);
+            targets
+                .iter()
+                .map(|t| read_target(device, list, t))
+                .collect::<Vec<_>>()
+        });
+        backs.iter().map(ReadBack::pixels).collect::<Vec<_>>()
+    });
+    let Some(images) = same("indirect draws", &results) else {
+        return;
+    };
+    let lit = |image: &[u8]| {
+        [
+            px(image, 16, 1, 1) == [255, 0, 0, 255],
+            px(image, 16, 14, 1) == [0, 255, 0, 255],
+            px(image, 16, 8, 14) == [0, 0, 255, 255],
+        ]
+    };
+    assert_eq!(lit(&images[0]), [true, true, true], "three draws");
+    assert_eq!(lit(&images[1]), [true, true, false], "counted two");
+    assert_eq!(lit(&images[2]), [true, true, true], "three indexed draws");
+    assert_eq!(lit(&images[3]), [true, false, false], "counted one");
+}
+
+/// `InterlockedAdd(dst[id], 1)` with a root UAV: a block of an address.
+fn count_cs() -> Code {
+    Code {
+        hlsl: hlsl(
+            "RWStructuredBuffer<uint> dst : register(u0);
+             [numthreads(64, 1, 1)] void main(uint3 id : SV_DispatchThreadID) { InterlockedAdd(dst[id.x], 1); }",
+            "cs_5_1",
+        ),
+        spirv: spirv(
+            "OpCapability Shader
+OpCapability PhysicalStorageBufferAddresses
+OpMemoryModel PhysicalStorageBuffer64 GLSL450
+OpEntryPoint GLCompute %main \"main\" %gid %pc
+OpExecutionMode %main LocalSize 64 1 1
+OpModuleProcessed \"larp.block 8 0\"
+OpDecorate %gid BuiltIn GlobalInvocationId
+OpDecorate %arr ArrayStride 4
+OpDecorate %Buf Block
+OpMemberDecorate %Buf 0 Offset 0
+OpDecorate %Push Block
+OpMemberDecorate %Push 0 Offset 0
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%uint = OpTypeInt 32 0
+%v3uint = OpTypeVector %uint 3
+%arr = OpTypeRuntimeArray %uint
+%Buf = OpTypeStruct %arr
+%pIn = OpTypePointer Input %v3uint
+%gid = OpVariable %pIn Input
+%c0 = OpConstant %uint 0
+%c1 = OpConstant %uint 1
+%pBuf = OpTypePointer PhysicalStorageBuffer %Buf
+%pElem = OpTypePointer PhysicalStorageBuffer %uint
+%Push = OpTypeStruct %pBuf
+%pPush = OpTypePointer PushConstant %Push
+%pPushB = OpTypePointer PushConstant %pBuf
+%pc = OpVariable %pPush PushConstant
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%id3 = OpLoad %v3uint %gid
+%i = OpCompositeExtract %uint %id3 0
+%pdst = OpAccessChain %pPushB %pc %c0
+%dst = OpLoad %pBuf %pdst
+%pout = OpAccessChain %pElem %dst %c0 %i
+%old = OpAtomicIAdd %uint %pout %c1 %c0 %c1
+OpReturn
+OpFunctionEnd
+",
+        ),
+    }
+}
+
+fn count_root(device: &ID3D12Device) -> ID3D12RootSignature {
+    root_signature(
+        device,
+        &[root_view(D3D12_ROOT_PARAMETER_TYPE_UAV, 0, 0)],
+        &[],
+        D3D12_ROOT_SIGNATURE_FLAG_NONE,
+    )
+}
+
+#[test]
+fn indirect_dispatches_run_each_argument_up_to_the_count() {
+    let cs = count_cs();
+    let results = run(|host, device| {
+        let rs = count_root(device);
+        let pso = compute_pso(device, &rs, cs.on(host), &[]).expect("a compute pipeline");
+        // Three records of 16 bytes: 2, 1 and 3 groups.
+        let args = upload_bytes(device, &bytes_of(&[2u32, 1, 1, 0, 1, 1, 1, 0, 3, 1, 1, 0]));
+        let counts = upload_bytes(device, &bytes_of(&[2u32, 7]));
+        let sig = signature(device, D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, 16);
+        let outs: Vec<ID3D12Resource> = (0..3).map(|_| output(device, 256)).collect();
+        // SAFETY: live objects.
+        let backs = drawn(device, |list| unsafe {
+            list.SetComputeRootSignature(&rs);
+            list.SetPipelineState(&pso);
+            list.SetComputeRootUnorderedAccessView(0, address(&outs[0]));
+            list.ExecuteIndirect(&sig, 3, &args, 0, None, 0);
+            list.SetComputeRootUnorderedAccessView(0, address(&outs[1]));
+            list.ExecuteIndirect(&sig, 3, &args, 0, &counts, 0);
+            // A count past the maximum: the maximum.
+            list.SetComputeRootUnorderedAccessView(0, address(&outs[2]));
+            list.ExecuteIndirect(&sig, 2, &args, 0, &counts, 4);
+            outs.iter()
+                .map(|o| read_buffer(device, list, o, 256))
+                .collect::<Vec<_>>()
+        });
+        backs.iter().map(|b| dwords(b, 256)).collect::<Vec<_>>()
+    });
+    let Some(outs) = same("indirect dispatches", &results) else {
+        return;
+    };
+    let bands = |o: &[u32]| [o[0], o[64], o[128], o[192]];
+    assert_eq!(bands(&outs[0]), [3, 2, 1, 0]);
+    assert_eq!(bands(&outs[1]), [2, 1, 0, 0]);
+    assert_eq!(bands(&outs[2]), [2, 1, 0, 0]);
+}
+
+#[test]
+fn occlusion_queries_count_exact_samples_and_binary_ones_say_whether_any() {
+    const SIZE: (u32, u32) = (16, 16);
+    let (vs, ps, cs) = (colored_vs(), colored_ps(), count_cs());
+    let results = run(|host, device| {
+        let rs = ia_root(device);
+        let pso = Pso {
+            vs: Some(&vs),
+            ps: Some(&ps),
+            input: colored_input(),
+            ..Default::default()
+        }
+        .make(device, host, &rs)
+        .expect("a pipeline");
+        let crs = count_root(device);
+        let compute = compute_pso(device, &crs, cs.on(host), &[]).expect("a compute pipeline");
+        let t = render_target(device, DXGI_FORMAT_R8G8B8A8_UNORM, SIZE, 1);
+        let views = rtvs(device, &[&t]);
+        // Pixels 2 to 5 each way: 16.
+        let (_vb, vb) = vertices(device, &quad(-0.75, 0.75, -0.25, 0.25, 0.5, RED));
+        let mut made: Option<ID3D12QueryHeap> = None;
+        // SAFETY: plain object creation.
+        unsafe {
+            device.CreateQueryHeap(
+                &D3D12_QUERY_HEAP_DESC {
+                    Type: D3D12_QUERY_HEAP_TYPE_OCCLUSION,
+                    Count: 4,
+                    NodeMask: 0,
+                },
+                &mut made,
+            )
+        }
+        .expect("a query heap");
+        let qh = made.expect("a query heap");
+        let results = committed(
+            device,
+            D3D12_HEAP_TYPE_READBACK,
+            32,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        );
+        let out = output(device, 64);
+        // SAFETY: live objects.
+        let back = drawn(device, |list| unsafe {
+            clear(list, &views, CLEAR);
+            list.SetGraphicsRootSignature(&rs);
+            list.SetPipelineState(&pso);
+            whole(list, SIZE);
+            ia(list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, &vb);
+            list.OMSetRenderTargets(1, Some(&views.handles[0]), false, None);
+            list.BeginQuery(&qh, D3D12_QUERY_TYPE_OCCLUSION, 0);
+            list.DrawInstanced(6, 1, 0, 0);
+            list.EndQuery(&qh, D3D12_QUERY_TYPE_OCCLUSION, 0);
+            list.BeginQuery(&qh, D3D12_QUERY_TYPE_BINARY_OCCLUSION, 1);
+            list.DrawInstanced(6, 1, 0, 0);
+            list.EndQuery(&qh, D3D12_QUERY_TYPE_BINARY_OCCLUSION, 1);
+            // Scissored away: nothing.
+            list.RSSetScissorRects(&[rect(10, 10, 16, 16)]);
+            list.BeginQuery(&qh, D3D12_QUERY_TYPE_BINARY_OCCLUSION, 2);
+            list.DrawInstanced(6, 1, 0, 0);
+            list.EndQuery(&qh, D3D12_QUERY_TYPE_BINARY_OCCLUSION, 2);
+            whole(list, SIZE);
+            list.BeginQuery(&qh, D3D12_QUERY_TYPE_OCCLUSION, 3);
+            list.DrawInstanced(6, 1, 0, 0);
+            list.DrawInstanced(6, 1, 0, 0);
+            list.EndQuery(&qh, D3D12_QUERY_TYPE_OCCLUSION, 3);
+            // A dispatch, the binary resolve (ours runs a compute pass of
+            // its own there), and a dispatch again with what was set.
+            list.SetComputeRootSignature(&crs);
+            list.SetPipelineState(&compute);
+            list.SetComputeRootUnorderedAccessView(0, address(&out));
+            list.Dispatch(1, 1, 1);
+            list.ResolveQueryData(&qh, D3D12_QUERY_TYPE_OCCLUSION, 0, 1, &results, 0);
+            list.ResolveQueryData(&qh, D3D12_QUERY_TYPE_BINARY_OCCLUSION, 1, 2, &results, 8);
+            list.ResolveQueryData(&qh, D3D12_QUERY_TYPE_OCCLUSION, 3, 1, &results, 24);
+            list.Dispatch(1, 1, 1);
+            read_buffer(device, list, &out, 64)
+        });
+        let counts: Vec<u64> = read(&results, 0, 32)
+            .chunks_exact(8)
+            .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        (counts, dwords(&back, 64))
+    });
+    let Some((counts, out)) = same("occlusion queries", &results) else {
+        return;
+    };
+    assert_eq!(counts, [16, 1, 0, 32]);
+    assert!(out.iter().all(|&x| x == 2), "both dispatches ran: {out:?}");
+}
+
+/// A mesh shader drawing, for each group, the upper left half of a
+/// column a quarter of the target wide (the group's).
+const COLUMNS_MESH: &str = "
+enable wgpu_mesh_shader;
+struct Vertex { @builtin(position) position: vec4<f32>, }
+struct Primitive { @builtin(triangle_indices) indices: vec3<u32>, }
+struct Output {
+    @builtin(vertices) vertices: array<Vertex, 3>,
+    @builtin(primitives) primitives: array<Primitive, 1>,
+    @builtin(vertex_count) vertex_count: u32,
+    @builtin(primitive_count) primitive_count: u32,
+}
+var<workgroup> out: Output;
+@mesh(out) @workgroup_size(1)
+fn main(@builtin(workgroup_id) group: vec3<u32>) {
+    let l = -1.0 + 0.5 * f32(group.x);
+    out.vertex_count = 3u;
+    out.primitive_count = 1u;
+    out.vertices[0].position = vec4<f32>(l, 1.0, 0.5, 1.0);
+    out.vertices[1].position = vec4<f32>(l + 0.5, 1.0, 0.5, 1.0);
+    out.vertices[2].position = vec4<f32>(l, -1.0, 0.5, 1.0);
+    out.primitives[0].indices = vec3<u32>(0u, 1u, 2u);
+}";
+
+#[test]
+fn mesh_draws_direct_and_indirect_with_and_without_a_count() {
+    const SIZE: (u32, u32) = (16, 16);
+    // FXC compiles no mesh shaders, and D3D12 takes no unsigned DXIL:
+    // ours alone.
+    let ps = Code {
+        hlsl: Vec::new(),
+        spirv: wgsl(
+            "@fragment fn main() -> @location(0) vec4<f32> { return vec4<f32>(1.0, 1.0, 0.0, 1.0); }",
+            &[],
+        ),
+    };
+    on_vulkan_alone(|device| {
+        let mut o7 = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
+        // SAFETY: a live device and a structure of the feature's size.
+        let mesh = unsafe {
+            device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS7,
+                std::ptr::from_mut(&mut o7).cast(),
+                size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS7>() as u32,
+            )
+        }
+        .is_ok_and(|()| o7.MeshShaderTier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED);
+        if !mesh {
+            eprintln!("skipped: no mesh shaders");
+            return;
+        }
+        let ms = Code {
+            hlsl: Vec::new(),
+            spirv: wgsl(COLUMNS_MESH, &[]),
+        };
+        let rs = root_signature(&device, &[], &[], D3D12_ROOT_SIGNATURE_FLAG_NONE);
+        let pso = Pso {
+            ms: Some(&ms),
+            ps: Some(&ps),
+            ..Default::default()
+        }
+        .make(&device, Host::Vulkan, &rs)
+        .expect("a mesh pipeline");
+        let targets: Vec<ID3D12Resource> = (0..3)
+            .map(|_| render_target(&device, DXGI_FORMAT_R8G8B8A8_UNORM, SIZE, 1))
+            .collect();
+        let views = rtvs(&device, &targets.iter().collect::<Vec<_>>());
+        // Two records of 12 bytes: 1 group, then 4.
+        let args = upload_bytes(&device, &bytes_of(&[1u32, 1, 1, 4, 1, 1]));
+        let counts = upload_bytes(&device, &bytes_of(&[1u32]));
+        let sig = signature(&device, D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH, 12);
+        // SAFETY: live objects.
+        let images: Vec<Vec<u8>> = drawn(&device, |list| unsafe {
+            let l6: ID3D12GraphicsCommandList6 = list.cast().expect("a list");
+            clear(list, &views, CLEAR);
+            list.SetGraphicsRootSignature(&rs);
+            list.SetPipelineState(&pso);
+            whole(list, SIZE);
+            let at = |i: usize| Some(&views.handles[i] as *const _);
+            list.OMSetRenderTargets(1, at(0), false, None);
+            l6.DispatchMesh(2, 1, 1);
+            list.OMSetRenderTargets(1, at(1), false, None);
+            list.ExecuteIndirect(&sig, 2, &args, 0, None, 0);
+            list.OMSetRenderTargets(1, at(2), false, None);
+            list.ExecuteIndirect(&sig, 2, &args, 0, &counts, 0);
+            targets
+                .iter()
+                .map(|t| read_target(&device, list, t))
+                .collect::<Vec<_>>()
+        })
+        .iter()
+        .map(ReadBack::pixels)
+        .collect();
+        let columns = |image: &[u8]| -> Vec<bool> {
+            (0..4)
+                .map(|c| px(image, 16, c * 4 + 1, 2) == [255, 255, 0, 255])
+                .collect()
+        };
+        assert_eq!(
+            columns(&images[0]),
+            [true, true, false, false],
+            "two groups"
+        );
+        assert_eq!(
+            columns(&images[1]),
+            [true, true, true, true],
+            "one and four"
+        );
+        assert_eq!(
+            columns(&images[2]),
+            [true, false, false, false],
+            "counted one"
+        );
+    });
+}
