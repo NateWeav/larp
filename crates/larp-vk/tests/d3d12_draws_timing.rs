@@ -54,7 +54,8 @@ fn devices() -> Vec<(Host, &'static str, ID3D12Device)> {
         None => eprintln!("skipped on d3d12"),
     }
     out.push((Host::Vulkan, "Vulkan", ours));
-    let mut options = larp_vk::d3d12::Options::default();
+    let options = larp_vk::d3d12::Options::default();
+    let mut engine = larp_vk::pipeline::EngineOptions::default();
     let caps = larp_vk::Instance::new(false)
         .and_then(|i| i.default_adapter())
         .map(|a| a.caps);
@@ -64,8 +65,8 @@ fn devices() -> Vec<(Host, &'static str, ID3D12Device)> {
             dynamics.blend_enable = false;
             dynamics.blend_equation = false;
             dynamics.write_mask = false;
-            options.engine.dynamics = Some(dynamics);
-            if let Ok(d) = larp_vk::d3d12::create_device(&options) {
+            engine.dynamics = Some(dynamics);
+            if let Ok(d) = larp_vk::d3d12::create_device_with(&options, &engine) {
                 out.push((Host::Vulkan, "Vulkan, static blend", d));
             }
         }

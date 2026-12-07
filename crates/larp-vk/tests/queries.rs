@@ -95,10 +95,9 @@ fn ours(luid: [u8; 8]) -> Option<ID3D12Device> {
     let options = larp_vk::d3d12::Options {
         validation: validation(),
         luid: Some(luid),
-        engine: d3d12_common::engine_options(),
         ..Default::default()
     };
-    match larp_vk::d3d12::create_device(&options) {
+    match larp_vk::d3d12::create_device_with(&options, &d3d12_common::engine_options()) {
         Ok(d) => Some(d),
         Err(e) => {
             eprintln!("skipped on vulkan: {e:#}");

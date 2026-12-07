@@ -104,10 +104,9 @@ pub fn vulkan_with(requirements: &larp_vk::vendor::Requirements) -> Option<ID3D1
     let options = larp_vk::d3d12::Options {
         validation,
         requirements: requirements.clone(),
-        engine: engine_options(),
         ..Default::default()
     };
-    match larp_vk::d3d12::create_device(&options) {
+    match larp_vk::d3d12::create_device_with(&options, &engine_options()) {
         Ok(device) => Some(device),
         Err(e) => {
             eprintln!("skipped on vulkan: {e:#}");

@@ -193,13 +193,17 @@ fn timeline(vk: &crate::Device, initial: u64) -> std::result::Result<vk::Semapho
 }
 
 impl Core {
-    pub fn new(vk: Arc<crate::Device>, options: &super::Options) -> Result<Arc<Self>> {
+    pub fn new(
+        vk: Arc<crate::Device>,
+        options: &super::Options,
+        engine: &crate::pipeline::EngineOptions,
+    ) -> Result<Arc<Self>> {
         let engine = crate::pipeline::Engine::new(
             vk.clone(),
             crate::pipeline::EngineOptions {
                 pipelines_dir: options.pipelines_dir.clone(),
                 capture: options.capture,
-                ..options.engine.clone()
+                ..engine.clone()
             },
         )
         .context("the pipeline engine")?;

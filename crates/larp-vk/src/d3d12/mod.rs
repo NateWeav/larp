@@ -108,17 +108,23 @@ pub struct Options {
     /// What vendor SDKs need of the instance and device
     /// ([`crate::vendor`]), each item where offered.
     pub requirements: crate::vendor::Requirements,
-    /// Forces the pipeline engine to other choices than the device's
-    /// (tests and measurements: descriptor sets in place of descriptor
-    /// buffers, fewer dynamic states, a link mode). Its folder and capture
-    /// flag are the two above, whatever it says.
-    pub engine: crate::pipeline::EngineOptions,
 }
 
 /// A D3D12 device on Vulkan: the instance, the adapter, the Vulkan device
 /// and its queues, as an `ID3D12Device` that answers for every version
 /// `larp-gpu` asks for.
 pub fn create_device(options: &Options) -> Result<ID3D12Device> {
+    create_device_with(options, &crate::pipeline::EngineOptions::default())
+}
+
+/// [`create_device`] with the pipeline engine forced to other choices
+/// than the device's (tests and measurements: descriptor sets in place of
+/// descriptor buffers, fewer dynamic states, a link mode). The engine's
+/// folder and capture flag are `options`', whatever `engine` says.
+pub fn create_device_with(
+    options: &Options,
+    engine: &crate::pipeline::EngineOptions,
+) -> Result<ID3D12Device> {
     let instance = Arc::new(Instance::with_requirements(
         options.validation,
         &options.requirements,
@@ -132,7 +138,7 @@ pub fn create_device(options: &Options) -> Result<ID3D12Device> {
         None => instance.default_adapter()?,
     };
     let vk = crate::Device::with_requirements(instance, adapter, &options.requirements)?;
-    let core = core::Core::new(vk, options)?;
+    let core = core::Core::new(vk, options, engine)?;
     let device: ID3D12Device14 = device::Device::new(core).into();
     Ok(device.cast()?)
 }
