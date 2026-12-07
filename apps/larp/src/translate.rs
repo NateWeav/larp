@@ -363,6 +363,12 @@ fn translate(
     // The hash a run's log names the shader by (`hash=` in "first bind",
     // "shader does not translate", "host pipeline refused").
     let hash = blake3::hash(&bytes).to_hex()[..16].to_owned();
+    // `LARP_TRANSLATE_HASH=<prefix>`: only the containers whose hash begins so.
+    if let Ok(only) = std::env::var("LARP_TRANSLATE_HASH")
+        && !hash.starts_with(only.trim())
+    {
+        return;
+    }
     let _zone = larp_tracy::zone!("translate (offline)", "{hash}");
     let example = || format!("{}{} #{hash}", path.display(), source.label());
     t.containers += 1;

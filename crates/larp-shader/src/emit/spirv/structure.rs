@@ -575,6 +575,20 @@ impl Cfg {
                 body.extend(cluster.iter().copied());
             }
         }
+        // A latch that also branches into the loop (a block of an inner
+        // loop's merge chain that continues this loop on one selector and
+        // goes on picking on another): the back edge gets a latch of its
+        // own, which branches to the header alone. (A latch may branch back
+        // to the header and out of the loop, nowhere else.)
+        let mut latch = latch;
+        if let Exit::Cond(_, t, f) = self.nodes[latch].exit
+            && (t == h || f == h)
+            && t != f
+            && body.contains(&if t == h { f } else { t })
+        {
+            latch = self.redirect(&[(latch, h)]);
+            body.insert(latch);
+        }
         let mut exits: Vec<(usize, usize)> = Vec::new();
         let mut members: Vec<usize> = body.iter().copied().collect();
         members.sort_unstable();

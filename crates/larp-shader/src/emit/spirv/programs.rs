@@ -17,7 +17,9 @@ pub(crate) enum Stmt {
     Loop(Vec<Stmt>, bool),
     /// Leaves this many loops more than the innermost.
     Break(usize),
-    Continue,
+    /// Goes round again the loop this many loops out from the innermost
+    /// (leaving those inside it).
+    Continue(usize),
     Return,
 }
 
@@ -48,7 +50,7 @@ pub(crate) fn random(rng: &mut Rng, depth: u32, loops: usize) -> Vec<Stmt> {
             3..=5 => Stmt::If(random(rng, depth - 1, loops), random(rng, depth - 1, loops)),
             6 | 7 => Stmt::Loop(random(rng, depth - 1, loops + 1), rng.below(2) == 0),
             8 if loops > 0 => match rng.below(3) {
-                0 => Stmt::Continue,
+                0 => Stmt::Continue(rng.below(loops as u64) as usize),
                 _ => Stmt::Break(rng.below(loops as u64) as usize),
             },
             _ if rng.below(4) == 0 => Stmt::Return,
@@ -169,8 +171,8 @@ fn lower(
                 cx.end_with(s, cur, v, Term::Br(exit), &[exit]);
                 return None;
             }
-            Stmt::Continue => {
-                let (latch, _) = *cx.loops.last().expect("in a loop");
+            Stmt::Continue(n) => {
+                let (latch, _) = cx.loops[cx.loops.len() - 1 - n];
                 cx.end_with(s, cur, v, Term::Br(latch), &[latch]);
                 return None;
             }
@@ -242,7 +244,8 @@ enum Flow {
     Normal,
     /// Out of this many loops more than the innermost.
     Break(usize),
-    Continue,
+    /// Round again, this many loops out.
+    Continue(usize),
     Return,
 }
 
@@ -267,7 +270,8 @@ pub(crate) fn evaluate(stmts: &[Stmt], v: u32, budget: u32) -> Option<u32> {
                 Stmt::Loop(body, test) => loop {
                     *budget = budget.checked_sub(1)?;
                     match run(body, v, out, budget)? {
-                        Flow::Normal | Flow::Continue => {}
+                        Flow::Normal | Flow::Continue(0) => {}
+                        Flow::Continue(n) => return Some(Flow::Continue(n - 1)),
                         Flow::Break(0) => break,
                         Flow::Break(n) => return Some(Flow::Break(n - 1)),
                         Flow::Return => return Some(Flow::Return),
@@ -277,7 +281,7 @@ pub(crate) fn evaluate(stmts: &[Stmt], v: u32, budget: u32) -> Option<u32> {
                     }
                 },
                 Stmt::Break(n) => return Some(Flow::Break(*n)),
-                Stmt::Continue => return Some(Flow::Continue),
+                Stmt::Continue(n) => return Some(Flow::Continue(*n)),
                 Stmt::Return => return Some(Flow::Return),
             }
         }

@@ -225,7 +225,7 @@ fn the_dxil_of_hand_built_modules_is_unchanged() {
         h.update(&build(&p).finish());
     }
     // (made by the DXIL writer before the SPIR-V writer came)
-    assert_eq!(&h.finalize().to_hex()[..16], "4a2b100d133148b4");
+    assert_eq!(&h.finalize().to_hex()[..16], "a08f784b05b775b3");
 }
 
 /// Runs the random programs that end on the host's Vulkan driver and

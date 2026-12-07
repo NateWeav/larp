@@ -292,9 +292,10 @@ mod gpu {
                 let mut copy = shader.dxil.clone();
                 v.validate(&mut copy).expect("DXIL validation failed");
             }
+            twin(&shader, &native, true);
             return shader;
         }
-        let l = lower::lower(&lower::Parts {
+        let parts = lower::Parts {
             native: &native,
             p: &p,
             st: &st,
@@ -304,10 +305,10 @@ mod gpu {
             outputs: Vec::new(),
             prims: Vec::new(),
             mesh_stride: 0,
-        })
-        .expect("lower");
+        };
+        let l = lower::lower(&parts).expect("lower");
         check(&l);
-        let shader = HostShader {
+        let host = |l: lower::Lowered| HostShader {
             stage: HwStage::Cs,
             dxil: l.dxil,
             user_data: l.user_data,
@@ -323,11 +324,127 @@ mod gpu {
             constant_reads: l.constant_reads,
             slot_views: l.slot_views,
         };
+        let shader = host(l);
         if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
             let mut copy = shader.dxil.clone();
             v.validate(&mut copy).expect("DXIL validation failed");
         }
+        twin(&shader, &native, false);
         shader
+    }
+
+    thread_local! {
+        /// The program of each shader built here, by its DXIL, and whether it
+        /// went through [`super::super::emit`]: what [`run_cases_with`]
+        /// translates to SPIR-V and runs on Vulkan beside D3D12.
+        static TWINS: std::cell::RefCell<Vec<(Vec<u8>, NativeProgram, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// Keeps the program `shader` is the DXIL translation of.
+    fn twin(shader: &HostShader, native: &NativeProgram, emitted: bool) {
+        TWINS.with(|t| t.borrow_mut().push((shader.dxil.clone(), native.clone(), emitted)));
+    }
+
+    /// The SPIR-V translation of the program `shader` is the DXIL translation
+    /// of, made as [`build_cs_full`] made that, for the Vulkan device of the
+    /// stand (waves of 64 where the program needs them).
+    fn spirv_twin(shader: &HostShader) -> Option<HostShader> {
+        let (native, emitted) =
+            TWINS.with(|t| t.borrow().iter().rev().find(|x| x.0 == shader.dxil).map(|x| (x.1.clone(), x.2)))?;
+        let options = super::super::SpirvOptions { max_subgroup: 64, ..Default::default() };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).ok()?;
+        let st = structure::structure(&p).ok()?;
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).ok()?;
+        let io = io::raise(&p, &native).ok()?;
+        if emitted {
+            let c = crate::dxbc::Container { digest: [0; 16], version: (0, 0), size: 0, parts: Vec::new(), raw: &[] };
+            let target = super::super::Target::Spirv(options);
+            return super::super::emit_for(&target, &c, &native, &p, &st, &io, &res).ok();
+        }
+        let parts = lower::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        };
+        let l = super::super::bitcode::spirv::with_spirv(options, || lower::lower(&parts)).ok()?;
+        Some(HostShader {
+            dxil: l.dxil,
+            user_data: l.user_data,
+            root_cbvs: l.root_cbvs,
+            root_srvs: l.root_srvs,
+            root_uavs: l.root_uavs,
+            ..shader.clone()
+        })
+    }
+
+    /// Runs the SPIR-V twin of `shader` once per case on the Vulkan stand,
+    /// bound as [`run`] binds it on D3D12: the target raw view at heap slots
+    /// 0 to 15, the table's list, the shifts and every other root view
+    /// reading zeros, the table of strides its own buffer. `None` without
+    /// a twin or a device.
+    fn run_vulkan(shader: &HostShader, cases: &[[u32; 4]]) -> Option<Result<Vec<u32>, String>> {
+        use super::super::bitcode::spirv::vulkan::{Bindings, Gpu, Value, push_constants};
+        use super::super::{RootView, root_view_is_table};
+        let twin = spirv_twin(shader)?;
+        let words = twin.spirv()?;
+        let gpu = Gpu::get()?;
+        let gpu = gpu.lock().unwrap_or_else(|e| e.into_inner());
+        let target = gpu.buffer(&[0; 64]);
+        let zeros = gpu.buffer(&vec![0; 1 << 14]);
+        let strides = gpu.buffer(&vec![0; 1 << 14]);
+        let mut storage: Vec<&super::super::bitcode::spirv::vulkan::Buffer> = vec![&target; 16];
+        // (slot 16: the table's list, zeros: its views are at heap slot 0)
+        storage.push(&zeros);
+        let views = twin
+            .root_cbvs
+            .iter()
+            .map(|&s| (RootView::Cbv, s))
+            .chain(twin.root_srvs.iter().map(|&s| (RootView::Srv, s)))
+            .chain(twin.root_uavs.iter().map(|&s| (RootView::Uav, s)));
+        let mut view_values = Vec::new();
+        for (kind, slot) in views {
+            view_values.push(match (kind, slot) {
+                (RootView::Srv, super::super::SLOT_STRIDES) => Value::Address(strides.address),
+                (kind, slot) if root_view_is_table(kind, slot, |_| false) => Value::Index(16),
+                _ => Value::Address(zeros.address),
+            });
+        }
+        let args = twin.root_args(|_| false);
+        let notes = twin.notes()?;
+        let mut out = Vec::new();
+        for case in cases {
+            let mut ud = vec![0u32; twin.user_data_dwords() as usize];
+            for u in &twin.user_data {
+                ud[u.index as usize] = match (u.root, u.slot) {
+                    (RootType::Constants, 0) => case[u.dword as usize],
+                    (RootType::Table, 1) | (RootType::ResourceHeap, 2) => 0,
+                    other => return Some(Err(format!("unexpected user data {other:?}"))),
+                };
+            }
+            let mut values = Vec::new();
+            if !ud.is_empty() {
+                values.push(Value::Dwords(ud));
+            }
+            values.extend(view_values.iter().cloned());
+            let push = push_constants(larp_bind::Stage::Compute, &args, &values);
+            let bind = Bindings { push, storage: storage.clone() };
+            if let Err(e) = gpu.run(&words, 1, notes.wave, [1, 1, 1], &bind) {
+                return Some(Err(e));
+            }
+            out.push(gpu.read(&target)[0]);
+        }
+        drop(storage);
+        eprintln!("{} cases on Vulkan ({})", cases.len(), gpu.name);
+        gpu.free(target);
+        gpu.free(zeros);
+        gpu.free(strides);
+        Some(Ok(out))
     }
 
     /// Stores `v1` to the buffer, then reads it back into `v0` with the
@@ -655,6 +772,17 @@ mod gpu {
             let got = run(&host, shader, cases, typed).unwrap_or_else(|e| panic!("{label}: {e}"));
             for (case, got) in cases.iter().zip(got) {
                 check(label, *case, got);
+            }
+            ran += 1;
+        }
+        // The same program translated to SPIR-V, on Vulkan (programs that
+        // read no typed view of the heap).
+        if typed.is_none()
+            && let Some(got) = run_vulkan(shader, cases)
+        {
+            let got = got.unwrap_or_else(|e| panic!("vulkan: {e}"));
+            for (case, got) in cases.iter().zip(got) {
+                check("vulkan", *case, got);
             }
             ran += 1;
         }
