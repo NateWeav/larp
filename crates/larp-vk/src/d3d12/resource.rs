@@ -204,9 +204,11 @@ impl Resource {
             desc,
             buffer,
             memory.ptr,
+            // A committed buffer's heap takes buffers alone, as D3D12 says
+            // of it (`GetHeapProperties`).
             Place::Committed {
                 props: memory::normal_properties(props),
-                flags,
+                flags: flags | D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
                 memory: Some(memory),
             },
         ))

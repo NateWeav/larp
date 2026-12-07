@@ -2,6 +2,11 @@
 //! data), `ID3D12DeviceChild`, the answer of a method not written yet, and
 //! Vulkan's results as `HRESULT`s.
 
+// These take D3D12's arguments as D3D12 passes them: raw pointers the COM
+// caller vouches for, as the `windows` crate's `*_Impl` methods, whose
+// bodies they are, take them.
+#![allow(clippy::not_unsafe_ptr_arg_deref)]
+
 use std::sync::Mutex;
 
 use ash::vk;
