@@ -235,10 +235,11 @@ pub(crate) fn everything(version: Version) -> RootSignature {
     s.static_samplers[1].desc.max_anisotropy = 16;
     s.static_samplers[1].desc.mip_lod_bias = F32(-1.5);
     if version == Version::V1_2 {
-        // Unnormalised coordinates: D3D12 wants one filter for both and
-        // point mips.
+        // Unnormalised coordinates: D3D12 wants one filter for both, point
+        // mips, and LOD clamps and bias of 0.
         s.static_samplers[0].desc.flags = 0x2;
         s.static_samplers[0].desc.filter = 0x14;
+        s.static_samplers[0].desc.max_lod = F32(0.0);
     }
     s
 }
@@ -863,7 +864,11 @@ mod runtime {
             compared += 1;
         }
         eprintln!("root signatures: {compared} serialized and read back; refused: {refused:?}");
-        // Every signature in 1.0 and 1.1 at least; 1.2 where the system has it.
-        assert!(compared >= 2 * sigs.len() + 3, "{refused:?}");
+        // Every signature in every version the system has: 1.0 and 1.1
+        // always, 1.2 on a runtime that has it (none refused, or all).
+        let without_1_2 =
+            refused.len() == sigs.len() && refused.iter().all(|r| r.starts_with("V1_2"));
+        assert!(refused.is_empty() || without_1_2, "{refused:?}");
+        assert_eq!(compared + refused.len(), 3 * sigs.len() + 3);
     }
 }

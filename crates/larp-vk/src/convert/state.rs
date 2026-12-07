@@ -1103,8 +1103,8 @@ pub fn address_mode(mode: u32) -> vk::SamplerAddressMode {
 /// * `MipLODBias` is D3D12's (-16 to 15.99); the caller clamps it to
 ///   `maxSamplerLodBias`.
 /// * An unnormalised sampler (`D3D12_SAMPLER_FLAG_NON_NORMALIZED_COORDINATES`)
-///   samples level 0 only on Vulkan, which wants its LOD clamps 0: they are
-///   set so. Whether the rest is one Vulkan makes is
+///   samples level 0 only; both APIs want its LOD clamps 0 (D3D12 its bias
+///   too), and they are set so. Whether the rest is one Vulkan makes is
 ///   [`Sampler::unnormalized_valid`]'s to say, and the caller's to refuse.
 /// * The border is read only where an address mode uses it (otherwise
 ///   it is transparent black, so samplers that differ in it alone are one).
