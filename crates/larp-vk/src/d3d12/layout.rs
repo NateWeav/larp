@@ -582,7 +582,16 @@ pub fn barriers(
                     base_mip_level: mip,
                     level_count: mips,
                     base_array_layer: layer,
-                    layer_count: layers,
+                    // A 3D image's one layer is all its depth slices, which
+                    // only `VK_REMAINING_ARRAY_LAYERS` says alike with and
+                    // without maintenance9 (with it, a count of 1 on a
+                    // `2D_ARRAY_COMPATIBLE` image is one slice: the
+                    // validation layer warns of the difference).
+                    layer_count: if image.ty == vk::ImageType::TYPE_3D {
+                        vk::REMAINING_ARRAY_LAYERS
+                    } else {
+                        layers
+                    },
                 })
         })
         .collect()

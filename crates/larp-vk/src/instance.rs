@@ -38,6 +38,7 @@ pub struct Instance {
 /// their texts: what a test run with validation reads to fail on them.
 static VALIDATION_ERRORS: AtomicU64 = AtomicU64::new(0);
 static VALIDATION_TEXTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static WARNING_TEXTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// The errors the validation layer reported in this process so far.
 pub fn validation_errors() -> u64 {
@@ -47,6 +48,15 @@ pub fn validation_errors() -> u64 {
 /// The texts of the first errors [`validation_errors`] counts.
 pub fn validation_messages() -> Vec<String> {
     VALIDATION_TEXTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+/// The texts of the validation layer's warnings in this process so far
+/// (the first 256).
+pub fn validation_warnings() -> Vec<String> {
+    WARNING_TEXTS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone()
@@ -90,6 +100,11 @@ unsafe extern "system" fn report(
             eprintln!("vulkan validation: {text}");
         }
     } else {
+        let mut texts = WARNING_TEXTS.lock().unwrap_or_else(|e| e.into_inner());
+        if texts.len() < 256 {
+            texts.push(text.clone());
+        }
+        drop(texts);
         tracing::warn!(%text, "vulkan validation");
     }
     vk::FALSE

@@ -1447,3 +1447,56 @@ fn a_texture_s_name_goes_to_its_image_views_made_before_and_after() {
         assert_eq!(n, made, "the same view, from the image's cache");
     });
 }
+
+#[test]
+fn barriers_on_a_3d_target_name_its_slices_alike_with_and_without_maintenance9() {
+    on_vulkan_alone(|device| {
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+            Width: 8,
+            Height: 8,
+            DepthOrArraySize: 4,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..Default::default()
+        };
+        let mut t: Option<ID3D12Resource> = None;
+        // SAFETY: plain object creation.
+        unsafe {
+            device.CreateCommittedResource(
+                &heap(D3D12_HEAP_TYPE_DEFAULT),
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                None,
+                &mut t,
+            )
+        }
+        .expect("a 3D render target");
+        let t = t.expect("a texture");
+        let (_alloc, l) = list(&device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+        d3d12_common::draws::barrier(
+            &l,
+            &t,
+            D3D12_RESOURCE_STATE_RENDER_TARGET,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+        );
+        d3d12_common::draws::barrier(
+            &l,
+            &t,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+        );
+        d3d12_common::draws::execute(&device, &l);
+        let warned: Vec<String> = larp_vk::instance::validation_warnings()
+            .into_iter()
+            .filter(|w| w.contains("maintenance9"))
+            .collect();
+        assert!(warned.is_empty(), "{warned:#?}");
+    });
+}
