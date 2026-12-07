@@ -315,6 +315,8 @@ impl Device {
         let mut fault = vk::PhysicalDeviceFaultFeaturesEXT::default()
             .device_fault(true)
             .device_fault_vendor_binary(c.device_fault_vendor_binary);
+        let mut derivatives = vk::PhysicalDeviceComputeShaderDerivativesFeaturesNV::default()
+            .compute_derivative_group_linear(true);
         let mut binding = vk::PhysicalDeviceAddressBindingReportFeaturesEXT::default()
             .report_address_binding(true);
 
@@ -380,6 +382,7 @@ impl Device {
             c.image_int64_atomics => &mut image64,
             c.device_fault => &mut fault,
             c.address_binding_report => &mut binding,
+            c.compute_derivatives => &mut derivatives,
         );
         // The vendors' structures: into the host's own of the same type,
         // else onto the chain.
@@ -915,6 +918,7 @@ pub fn extensions(c: &Caps) -> Vec<&'static CStr> {
         c.fragment_shader_barycentric,
         &[ash::khr::fragment_shader_barycentric::NAME],
     );
+    add(c.compute_derivatives, &[crate::caps::COMPUTE_DERIVATIVES]);
     add(
         c.fragment_shader_interlock,
         &[ash::ext::fragment_shader_interlock::NAME],
@@ -1255,6 +1259,7 @@ mod tests {
             depth_bias_control: true,
             fragment_shader_barycentric: true,
             fragment_shader_interlock: true,
+            compute_derivatives: true,
             shader_stencil_export: true,
             image_int64_atomics: true,
             device_fault: true,
@@ -1270,6 +1275,7 @@ mod tests {
             ash::ext::depth_bias_control::NAME,
             ash::khr::fragment_shader_barycentric::NAME,
             ash::ext::fragment_shader_interlock::NAME,
+            crate::caps::COMPUTE_DERIVATIVES,
             ash::ext::shader_stencil_export::NAME,
             ash::ext::shader_image_atomic_int64::NAME,
             ash::ext::device_fault::NAME,

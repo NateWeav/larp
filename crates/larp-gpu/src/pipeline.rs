@@ -397,14 +397,17 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
 
 /// For a program that does not translate, what its replacement binds when
 /// the folder has one with an interface (`shader_replace::without_translation`),
-/// and the console resources its code reads, as [`translate`] gives them.
+/// or, for a SPIR-V replacement, when the program translates to DXIL
+/// (`shader_replace::spirv_without_its_translation`), and the console
+/// resources its code reads, as [`translate`] gives them.
 fn untranslated(container: &[u8], hash: &str, stage: &str) -> Option<Translated> {
     use larp_shader::{Container, FourCC};
     let c = Container::parse(container).ok()?;
     let programs = larp_shader::native_programs(c.part(FourCC::DXIL)?.data).ok()?;
     use larp_shader::HwStage;
     let native = programs.iter().find(|p| matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs))?;
-    let host = crate::shader_replace::without_translation(hash, stage, native)?;
+    let host = crate::shader_replace::without_translation(hash, stage, native)
+        .or_else(|| crate::shader_replace::spirv_without_its_translation(hash, stage, container))?;
     Some(native_half(host, programs))
 }
 

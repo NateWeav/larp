@@ -100,12 +100,21 @@
 //   at 0x3818 rest on, as do the quads of the samples and quad reads.
 
 #include "view_heap_layout.hlsli"
+#include "larp_bindings.hlsli"
 
 static uint _151;
 
-ByteAddressBuffer table_lists : register(t252, space1);
-ByteAddressBuffer view_shifts : register(t253, space1);
-cbuffer UserData : register(b0, space0) { uint4 ud[2]; };
+// The bindings: by register on D3D12, as larp-bind lays them out on the Vulkan host (larp_bindings.hlsli).
+#define BINDINGS(X) \
+    X(SRV_TABLE, ByteAddressBuffer, table_lists, 252) \
+    X(SRV, ByteAddressBuffer, view_shifts, 253) \
+    X(USER, UserData, uint4, ud, 2) \
+    X(SAMPLER, SamplerState, _56, 0) \
+    X(SAMPLER, SamplerState, _57, 1) \
+    X(SAMPLER, SamplerComparisonState, _58, 2) \
+    X(SAMPLER, SamplerState, _59, 3) \
+    X(SAMPLER, SamplerState, _60, 4)
+LARP_BINDINGS(BINDINGS)
 
 Buffer<float4> heap_Buffer_float4(uint i) { Buffer<float4> r = ResourceDescriptorHeap[i]; return r; }
 ByteAddressBuffer heap_ByteAddressBuffer(uint i) { ByteAddressBuffer r = ResourceDescriptorHeap[i]; return r; }
@@ -115,12 +124,6 @@ Texture2D<float4> heap_Texture2D_float4(uint i) { Texture2D<float4> r = Resource
 Texture2DArray<float4> heap_Texture2DArray_float4(uint i) { Texture2DArray<float4> r = ResourceDescriptorHeap[i]; return r; }
 Texture3D<float4> heap_Texture3D_float4(uint i) { Texture3D<float4> r = ResourceDescriptorHeap[i]; return r; }
 TextureCube<float4> heap_TextureCube_float4(uint i) { TextureCube<float4> r = ResourceDescriptorHeap[i]; return r; }
-
-SamplerState _56 : register(s0, space0);
-SamplerState _57 : register(s1, space0);
-SamplerComparisonState _58 : register(s2, space0);
-SamplerState _59 : register(s3, space0);
-SamplerState _60 : register(s4, space0);
 
 static uint3 gl_WorkGroupID;
 static uint gl_LocalInvocationIndex;

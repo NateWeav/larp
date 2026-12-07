@@ -101,9 +101,10 @@ enum Command {
         /// Worker threads (default: every logical core).
         #[arg(long)]
         jobs: Option<std::num::NonZeroUsize>,
-        /// Write SPIR-V for a Vulkan host instead of DXIL (no replacements,
-        /// no pipelines); with --validate, check it with the Vulkan SDK's
-        /// spirv-val (`VULKAN_SDK`).
+        /// Write SPIR-V for a Vulkan host instead of DXIL, with the SPIR-V
+        /// replacements (`.spv`) in place of the DXIL ones (no pipelines);
+        /// with --validate, check it with the Vulkan SDK's spirv-val
+        /// (`VULKAN_SDK`).
         #[arg(long)]
         spirv: bool,
     },

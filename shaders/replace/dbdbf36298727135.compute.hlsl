@@ -47,20 +47,23 @@
 // 7ae3094cbc131d25: the content hash of the patched program the starting text is the translation of.
 
 #include "view_heap_layout.hlsli"
+#include "larp_bindings.hlsli"
 
 static uint _141;
 static bool _35296;
 
-ByteAddressBuffer table_lists : register(t252, space1);
-RaytracingAccelerationStructure scene0 : register(t248, space1); // structure view 0 (.views): the pass's fixed view
-ByteAddressBuffer view_strides : register(t255, space1);
-cbuffer _67_69 : register(b0, space0)
-{
-    float4 _69_m0[2] : packoffset(c0); // user data 0 to 7
-};
-
-SamplerState _72 : register(s0, space0);
-SamplerState _73 : register(s1, space0);
+// The bindings: by register on D3D12, as larp-bind lays them out on the Vulkan host (larp_bindings.hlsli).
+#define BINDINGS(X) \
+    X(SRV_TABLE, ByteAddressBuffer, table_lists, 252) \
+    X(STRUCTURE, RaytracingAccelerationStructure, scene0, 248) /* structure view 0 (.views): the pass's fixed view */ \
+    X(SRV, ByteAddressBuffer, view_strides, 255) \
+    X(USER_PACKED, _67_69, float4, _69_m0, 2) /* user data 0 to 7 */ \
+    X(SAMPLER, SamplerState, _72, 0) \
+    X(SAMPLER, SamplerState, _73, 1) \
+    /* The bytes (0, 4, 8 or 12) by which the raw view at each host view heap slot begins before the */ \
+    /* console's view (larp_shader::emit::SLOT_SHIFTS, t253 space1): trace_shadow_rays.hlsli reads it. */ \
+    X(SRV, ByteAddressBuffer, view_shifts, 253)
+LARP_BINDINGS(BINDINGS)
 
 // The views the code takes from the view heap by index, typed as the translation's handles.
 Buffer<float4> heap_Buffer_float4(uint i) { Buffer<float4> r = ResourceDescriptorHeap[i]; return r; }

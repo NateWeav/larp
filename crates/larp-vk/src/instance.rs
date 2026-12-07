@@ -430,6 +430,8 @@ impl Instance {
         let mut image64 = vk::PhysicalDeviceShaderImageAtomicInt64FeaturesEXT::default();
         let mut fault = vk::PhysicalDeviceFaultFeaturesEXT::default();
         let mut binding = vk::PhysicalDeviceAddressBindingReportFeaturesEXT::default();
+        // The KHR structure is the NV one's, `sType` and all ([`crate::caps::COMPUTE_DERIVATIVES`]).
+        let mut derivatives = vk::PhysicalDeviceComputeShaderDerivativesFeaturesNV::default();
         let mut features = vk::PhysicalDeviceFeatures2::default()
             .push_next(&mut v11)
             .push_next(&mut v12)
@@ -463,6 +465,7 @@ impl Instance {
             has(ash::ext::shader_image_atomic_int64::NAME) => &mut image64,
             has(ash::ext::device_fault::NAME) => &mut fault,
             has(ash::ext::device_address_binding_report::NAME) => &mut binding,
+            has(crate::caps::COMPUTE_DERIVATIVES) => &mut derivatives,
         );
         // SAFETY: as for the properties.
         unsafe { instance.get_physical_device_features2(physical, &mut features) };
@@ -678,6 +681,10 @@ impl Instance {
                 interlock.fragment_shader_pixel_interlock,
             ),
             shader_stencil_export: has(ash::ext::shader_stencil_export::NAME),
+            compute_derivatives: on(
+                crate::caps::COMPUTE_DERIVATIVES,
+                derivatives.compute_derivative_group_linear,
+            ),
             shader_output_layer: t(v12.shader_output_layer),
             shader_output_viewport_index: t(v12.shader_output_viewport_index),
             occlusion_query_precise: t(f.occlusion_query_precise),

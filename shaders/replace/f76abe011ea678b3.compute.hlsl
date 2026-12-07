@@ -59,19 +59,20 @@
 // only in arms the candidate does not take (the compiled body does not depend on them).
 
 #include "view_heap_layout.hlsli"
+#include "larp_bindings.hlsli"
 
 static uint _737;
 
-ByteAddressBuffer table_lists : register(t252, space1);
-ByteAddressBuffer view_shifts : register(t253, space1);
-// The host top level of structure view 0 (the table at root parameter 1, +0x20: site 1).
-RaytracingAccelerationStructure scene0 : register(t248, space1);
-// The host top level of structure view 1 (the table at root parameter 1, +0x80: sites 2 and 3).
-RaytracingAccelerationStructure scene1 : register(t249, space1);
-cbuffer _44_46 : register(b0, space0)
-{
-    float4 _46_m0[4] : packoffset(c0);
-};
+// The bindings: by register on D3D12, as larp-bind lays them out on the Vulkan host (larp_bindings.hlsli).
+#define BINDINGS(X) \
+    X(SRV_TABLE, ByteAddressBuffer, table_lists, 252) \
+    X(SRV, ByteAddressBuffer, view_shifts, 253) \
+    /* The host top level of structure view 0 (the table at root parameter 1, +0x20: site 1). */ \
+    X(STRUCTURE, RaytracingAccelerationStructure, scene0, 248) \
+    /* The host top level of structure view 1 (the table at root parameter 1, +0x80: sites 2 and 3). */ \
+    X(STRUCTURE, RaytracingAccelerationStructure, scene1, 249) \
+    X(USER_PACKED, _44_46, float4, _46_m0, 4)
+LARP_BINDINGS(BINDINGS)
 
 
 // The views the code takes from the view heap by index, typed as the translation's handles.

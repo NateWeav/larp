@@ -85,6 +85,12 @@ impl DynamicState3 {
     }
 }
 
+/// `VK_KHR_compute_shader_derivatives`, which this ash (Vulkan 1.3.281)
+/// predates: its structure is `VK_NV_compute_shader_derivatives`'s, promoted
+/// with the same `sType`, and SPIR-V's `SPV_KHR_compute_shader_derivatives`
+/// asks for the KHR extension (VUID-VkShaderModuleCreateInfo-pCode-08742).
+pub const COMPUTE_DERIVATIVES: &std::ffi::CStr = c"VK_KHR_compute_shader_derivatives";
+
 /// What one physical device offers of what the host uses. `false` (or 0)
 /// where the extension is missing or its feature is off.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -290,6 +296,10 @@ pub struct Caps {
     pub image_int64_atomics: bool,
     /// `VK_KHR_fragment_shader_barycentric`: `SV_Barycentrics`.
     pub fragment_shader_barycentric: bool,
+    /// `VK_KHR_compute_shader_derivatives` with linear groups: derivatives and
+    /// implicit-LOD sampling in compute shaders (shader model 6.6's, as DXC
+    /// writes them for SPIR-V, `ComputeDerivativeGroupLinearKHR`).
+    pub compute_derivatives: bool,
     /// `VK_EXT_fragment_shader_interlock` with pixel interlock:
     /// rasterizer-ordered views.
     pub fragment_shader_interlock: bool,

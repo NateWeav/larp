@@ -88,27 +88,27 @@
 // The rest is the translation as it came: every name is a number of the decompile.
 
 #include "view_heap_layout.hlsli"
+#include "larp_bindings.hlsli"
 
 static uint _349;
 static bool _85620;
 
 static const uint _75[40] = { 0u, 0u, 0u, 1u, 3212902400u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u };
 
-ByteAddressBuffer table_lists : register(t252, space1);
-ByteAddressBuffer view_shifts : register(t253, space1);
-ByteAddressBuffer view_strides : register(t255, space1);
-cbuffer _60_62 : register(b0, space0)
-{
-    float4 _62_m0[3] : packoffset(c0);
-};
+// The bindings: by register on D3D12, as larp-bind lays them out on the Vulkan host (larp_bindings.hlsli).
+#define BINDINGS(X) \
+    X(SRV_TABLE, ByteAddressBuffer, table_lists, 252) \
+    X(SRV, ByteAddressBuffer, view_shifts, 253) \
+    X(SRV, ByteAddressBuffer, view_strides, 255) \
+    X(USER_PACKED, _60_62, float4, _62_m0, 3) \
+    X(SAMPLER, SamplerState, _65, 0) \
+    X(SAMPLER, SamplerState, _66, 1) \
+    X(SAMPLER, SamplerState, _67, 2) \
+    X(SAMPLER, SamplerState, _68, 3) \
+    /* The host top levels of the structure views (a41f0b553a07e79d.compute.views). */ \
+    X(STRUCTURE, RaytracingAccelerationStructure, scene0, 248) /* table at root parameter 1, dword 8 (+0x20): sites 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 */
+LARP_BINDINGS(BINDINGS)
 
-SamplerState _65 : register(s0, space0);
-SamplerState _66 : register(s1, space0);
-SamplerState _67 : register(s2, space0);
-SamplerState _68 : register(s3, space0);
-
-// The host top levels of the structure views (a41f0b553a07e79d.compute.views).
-RaytracingAccelerationStructure scene0 : register(t248, space1); // table at root parameter 1, dword 8 (+0x20): sites 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11
 // The committed hit's fields the code after a site reads through the node pointers it leaves:
 // set at each commit, so that after a trace's last site they are those of the site that
 // committed last, as the console's shared committed registers are.
