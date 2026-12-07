@@ -1,10 +1,12 @@
-//! The engine: libraries compiled once, cached and kept, pipelines linked
-//! from them.
+//! The engine: libraries compiled once and kept while a pipeline linked
+//! from them is, pipelines linked from them.
 //!
 //! [`Engine::graphics`] splits a description into its parts
-//! ([`super::split`]), takes each part's library from the engine's cache
-//! or compiles it, and links. Two callers asking for one missing library
-//! at once wait for one compile ([`Slots`]); different libraries compile
+//! ([`super::split`]), takes each part's library where a held pipeline
+//! has it, else loads or compiles it, and links. Two callers asking for one
+//! missing library at once wait for one compile ([`share`]); a library goes
+//! with the last pipeline linked from it, and comes back from the store
+//! ([`super::store`]) if asked for again; different libraries compile
 //! at once on the threads that ask (`larp-gpu` creates pipelines from a
 //! pool of workers).
 //!
@@ -190,10 +192,6 @@ impl<V> Slots<V> {
                 (Err(anyhow!("{e}")), made)
             }
         }
-    }
-
-    fn len(&self) -> usize {
-        self.map.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 }
 
@@ -402,7 +400,10 @@ struct Shared {
     subgroups: (u32, u32, vk::ShaderStageFlags),
     static_sets: Slots<StaticSet>,
     layouts: Slots<PipelineLayout>,
-    libraries: Slots<Library>,
+    /// Libraries by key while a linked pipeline holds them: a library
+    /// goes with the last link made from it (the store keeps its compiled
+    /// data, so one asked for again is loaded, not compiled).
+    libraries: Sharing<Library>,
     /// Linked (or whole) pipelines by the key of their parts, while a
     /// [`Pipeline`] holds them.
     links: Sharing<Linked>,
@@ -523,7 +524,7 @@ impl Engine {
             subgroups,
             static_sets: Slots::default(),
             layouts: Slots::default(),
-            libraries: Slots::default(),
+            libraries: Mutex::default(),
             links: Mutex::default(),
             computes: Mutex::default(),
             store,
@@ -924,9 +925,19 @@ impl Engine {
         }
     }
 
-    /// The libraries in the engine's cache.
+    /// The libraries alive: those a pipeline linked from them holds.
     pub fn library_count(&self) -> usize {
-        self.shared.libraries.len()
+        self.shared
+            .libraries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|slot| {
+                slot.get()
+                    .and_then(|r| r.as_ref().ok())
+                    .is_some_and(|w| w.strong_count() > 0)
+            })
+            .count()
     }
 
     /// Says the counts in the log.
@@ -1081,7 +1092,7 @@ impl Shared {
         let i = part.index();
         let began = Instant::now();
         let mut origin = Origin::Compiled;
-        let (library, made) = self.libraries.get(key, || {
+        let (library, reused) = share(&self.libraries, key, || {
             let (raw, o) = self.cached(key, |cache| {
                 self.create_graphics(desc, layout, Some(part), cache)
             })?;
@@ -1090,13 +1101,13 @@ impl Shared {
                 raw,
                 device: self.device.clone(),
             })
-        });
-        if !made {
+        })?;
+        if reused {
             self.counts.reused[i].fetch_add(1, Relaxed);
-        } else if library.is_ok() {
+        } else {
             self.counts.libraries[i].add(origin, began);
         }
-        library
+        Ok(library)
     }
 
     /// The linked pipeline of `key` while one is held, else made by
