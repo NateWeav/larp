@@ -97,3 +97,6 @@ pub(crate) fn blob_bytes(blob: &windows::Win32::Graphics::Direct3D::ID3DBlob) ->
             .to_vec()
     }
 }
+
+#[cfg(test)]
+mod tests;
