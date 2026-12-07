@@ -1423,3 +1423,27 @@ fn descriptors_copied_into_a_shader_visible_heap_are_the_bytes_written_there_dir
         }
     });
 }
+
+#[test]
+fn a_texture_s_name_goes_to_its_image_views_made_before_and_after() {
+    use d3d12_common::draws::{render_target, rtvs};
+    use larp_vk::d3d12::resource::view_names;
+    on_vulkan_alone(|device| {
+        let t = render_target(&device, DXGI_FORMAT_R8G8B8A8_UNORM, (8, 8), 1);
+        // A view made before the name takes it when it is given.
+        let _before = rtvs(&device, &[&t]);
+        let (_, made) = view_names(&t).expect("a texture of ours");
+        assert!(made >= 1, "a render target view makes an image view");
+        // SAFETY: a live resource and a null-terminated name.
+        unsafe { t.SetName(windows_core::w!("shadow map")) }.expect("named");
+        assert_eq!(view_names(&t).unwrap().0, "shadow map");
+        // SAFETY: as above.
+        unsafe { t.SetName(windows_core::w!("lights")) }.expect("named again");
+        // One made after takes the name too, and the views are not counted
+        // over again on each name (the list of names does not grow).
+        let _after = rtvs(&device, &[&t]);
+        let (name, n) = view_names(&t).unwrap();
+        assert_eq!(name, "lights");
+        assert_eq!(n, made, "the same view, from the image's cache");
+    });
+}
