@@ -842,7 +842,8 @@ pub(crate) fn started() -> u64 {
 /// per run, so device creation and the pipeline watchdog see one answer.
 pub(crate) fn d3d12_debug_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| larp_core::switch::on("LARP_D3D12_DEBUG"))
+    // Never on the Vulkan host: no D3D12 runtime is there to have it.
+    *ON.get_or_init(|| !on_vulkan() && larp_core::switch::on("LARP_D3D12_DEBUG"))
 }
 
 /// `LARP_VK_VALIDATION`: whether the Vulkan host is made with the Khronos
@@ -1906,7 +1907,7 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
             // A copy/upload/view thread can discover the removal before a
             // submitting thread does. Collect DRED here too, or that first
             // failure loses the fault address and command-list breadcrumbs.
-            if dred_on() && !has_dred_report(&text) {
+            if (dred_on() || on_vulkan()) && !has_dred_report(&text) {
                 text.push_str(&host.removal_data(&[]));
             }
             log_removal_context();
@@ -1949,6 +1950,7 @@ fn has_dred_report(text: &str) -> bool {
         "; breadcrumbs",
         "; no device-removed data",
         "; no breadcrumbs",
+        "; device-removed data (VK_EXT_device_fault)",
     ]
     .iter()
     .any(|marker| text.contains(marker))
@@ -2074,23 +2076,27 @@ fn windows_pipeline_identity_uses_device_instance_across_luid_changes() {
 }
 
 fn create() -> windows::core::Result<Host> {
-    if on_vulkan() {
-        return Err(windows::core::Error::new(
-            windows::Win32::Foundation::E_NOTIMPL,
-            "the Vulkan host's device is not made yet",
-        ));
+    // What only means something for the system's D3D12 is not done on the
+    // Vulkan host, each said once where it was asked for
+    // ([`vulkan_leaves_out`]): vkd3d-proton's options, PIX, Aftermath, the
+    // debug layer and device-removed data settings, Streamline's proxies.
+    let vulkan = on_vulkan();
+    if vulkan {
+        vulkan_leaves_out();
+    } else {
+        // Before the device: vkd3d-proton reads its options when it is made.
+        crate::pipeline::prepare_host();
+        // And PIX's capture libraries hook its making.
+        crate::pix::load();
+        // And NVIDIA's Aftermath takes no device made before it was enabled.
+        #[cfg(feature = "aftermath")]
+        crate::aftermath::enable();
     }
-    // Before the device: vkd3d-proton reads its options when it is made.
-    crate::pipeline::prepare_host();
-    // And PIX's capture libraries hook its making.
-    crate::pix::load();
-    // And NVIDIA's Aftermath takes no device made before it was enabled.
-    #[cfg(feature = "aftermath")]
-    crate::aftermath::enable();
     // SAFETY: plain D3D12 object creation with valid descriptions.
     unsafe {
         // The debug layer under its switch, in every build: a fault that
         // shows only at a release build's frame times is looked for there.
+        // (Never on the Vulkan host, [`d3d12_debug_on`].)
         let debug = d3d12_debug_on();
         if debug {
             let mut layer: Option<ID3D12Debug> = None;
@@ -2130,7 +2136,7 @@ fn create() -> windows::core::Result<Host> {
         }
         // Device-removed data (the command that faulted, the faulting
         // address), read when the device is removed.
-        if dred_on() {
+        if dred_on() && !vulkan {
             let mut dred: Option<ID3D12DeviceRemovedExtendedDataSettings> = None;
             if D3D12GetDebugInterface(&mut dred).is_ok()
                 && let Some(dred) = dred
@@ -2144,19 +2150,22 @@ fn create() -> windows::core::Result<Host> {
         }
         // Streamline, only on explicit opt-in (`LARP_FG_BACKEND=streamline`):
         // loaded before the device. Unset, nothing of it is loaded or run.
-        if crate::slfg::backend_streamline() {
+        if !vulkan && crate::slfg::backend_streamline() {
             crate::slfg::init();
         }
         let native = !on_wine();
         // PIX can also launch this process with the GPU capturer already loaded.
-        let pix = native
+        let pix = !vulkan
+            && native
             && (crate::pix::capturing() || GetModuleHandleW(w!("WinPixGpuCapturer.dll")).is_ok());
-        let device = create_host_device()?;
+        let device = if vulkan { create_vulkan_device()? } else { create_host_device()? };
         // Before anything else has a static sampler.
         crate::pipeline::samplers::prime(&device);
         crate::tdr::log();
         #[cfg(feature = "aftermath")]
-        crate::aftermath::initialize(&device);
+        if !vulkan {
+            crate::aftermath::initialize(&device);
+        }
         // The runtime's background work (the driver compiling shaders again
         // on the "D3D Background Thread"s, for minutes after pipelines were
         // made or loaded) is left as it is: while those threads ran, the
@@ -2171,14 +2180,21 @@ fn create() -> windows::core::Result<Host> {
             .is_ok()
         {
             tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host device: wave lanes");
-            larp_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
+            if vulkan {
+                // Each SPIR-V translation is told the subgroup size itself
+                // (`SpirvOptions::max_subgroup`, [`spirv_options`]); the
+                // process-wide setting stays the DXIL path's.
+                VK_MAX_SUBGROUP.store(o1.WaveLaneCountMax, Ordering::Relaxed);
+            } else {
+                larp_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
+            }
         }
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
         // With Streamline's frame generation the direct queue is made through
         // its device proxy (the native queue behind it is ours to submit on).
-        let queue: ID3D12CommandQueue = match crate::slfg::device_made(&device) {
+        let queue: ID3D12CommandQueue = match (!vulkan).then(|| crate::slfg::device_made(&device)).flatten() {
             Some(queue) => queue,
             None => device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
                 Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
@@ -2202,10 +2218,16 @@ fn create() -> windows::core::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
-        if native {
+        // The D3D12 blobs' scope; none on the Vulkan host, whose pipeline
+        // engine keeps what it compiles itself (`crate::pipeline::blobs`).
+        if native && !vulkan {
             set_windows_identity(adapter.as_ref().and_then(|adapter| windows_pipeline_identity(adapter, pix)));
         }
-        tracing::info!("host device: D3D12 device made");
+        if vulkan {
+            tracing::info!("host device: Vulkan device made (larp-vk)");
+        } else {
+            tracing::info!("host device: D3D12 device made");
+        }
         Ok(Host {
             device,
             queues: [queue, compute],
@@ -2310,6 +2332,125 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
     // SAFETY: live D3D12 device.
     crate::mfg::set_device_adapter(unsafe { device.GetAdapterLuid() });
     Ok(device)
+}
+
+/// The largest subgroup of the Vulkan host's device (its D3D12
+/// `WaveLaneCountMax`), 0 before it is made and on D3D12: what each SPIR-V
+/// translation is told ([`spirv_options`]).
+static VK_MAX_SUBGROUP: AtomicU32 = AtomicU32::new(0);
+
+/// What a SPIR-V translation for this run's Vulkan host is asked for: the
+/// device's largest subgroup. The host is made first if it is not yet, as
+/// the DXIL path's wave setting is known once it is.
+pub(crate) fn spirv_options() -> larp_shader::emit::SpirvOptions {
+    let _ = host();
+    larp_shader::emit::SpirvOptions {
+        max_subgroup: VK_MAX_SUBGROUP.load(Ordering::Relaxed),
+        per_primitive_rows: Vec::new(),
+    }
+}
+
+/// Says once each thing a D3D12 run would do around making the device that
+/// the Vulkan host leaves out, where the run asked for it.
+fn vulkan_leaves_out() {
+    let asked = |name: &str| std::env::var_os(name).is_some_and(|v| !v.is_empty());
+    for (name, what) in [
+        ("LARP_D3D12_DEBUG", "the D3D12 debug layer (LARP_VK_VALIDATION is the Vulkan host's validation)"),
+        ("LARP_D3D12_GBV", "D3D12 GPU-based validation"),
+        ("LARP_PIX", "PIX's capture library (a capture tool for Vulkan is RenderDoc)"),
+        ("LARP_D3D12_DRED", "D3D12 device-removed data (a lost Vulkan device is reported from VK_EXT_device_fault)"),
+    ] {
+        if asked(name) {
+            tracing::warn!("{name}: not on the Vulkan host: {what}");
+        }
+    }
+    if aftermath_wanted() {
+        tracing::warn!("Aftermath: off on the Vulkan host (it takes a D3D12 device)");
+    }
+}
+
+/// The Vulkan host's device (`larp_vk::d3d12::create_device`): on the
+/// adapter the D3D12 path would take, found as [`create_host_device`] finds
+/// it (high-performance first, no software adapter) and named by its LUID,
+/// the first the Vulkan host can run on; its compiled pipelines in the
+/// pipelines folder (in a scope folder of the engine's own beside the D3D12
+/// blob folders, which it never reads); with what AMD's FidelityFX and
+/// Anti-Lag need of it, each where offered. It must have what the layer's
+/// barriers need, as a D3D12 device must ([`enhanced_barriers`]).
+fn create_vulkan_device() -> windows::core::Result<ID3D12Device> {
+    let mut luids = Vec::new();
+    // SAFETY: plain DXGI enumeration.
+    if let Ok(factory) = unsafe { CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) } {
+        let mut idx = 0u32;
+        // SAFETY: as above.
+        while let Ok(adapter) = unsafe {
+            factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(idx, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)
+        } {
+            idx += 1;
+            // SAFETY: as above.
+            let Ok(desc) = (unsafe { adapter.GetDesc1() }) else { continue };
+            if desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) == 0 {
+                luids.push(desc.AdapterLuid);
+            }
+        }
+    }
+    // Set when the run starts (`use_pipeline_cache`), before any device.
+    let pipelines_dir = crate::pipeline::pipelines_dir().cloned();
+    // A run under RenderDoc keeps its pipelines apart, as one under PIX
+    // does on D3D12.
+    // SAFETY: a lookup by name.
+    let capture = unsafe { GetModuleHandleW(w!("renderdoc.dll")) }.is_ok();
+    let validation = vk_validation_on();
+    let mut last: Option<String> = None;
+    // Each adapter in DXGI's order, then the Vulkan host's own pick.
+    for luid in luids.iter().map(|l| Some(*l)).chain([None]) {
+        let options = larp_vk::d3d12::Options {
+            validation,
+            luid: luid.map(|l| {
+                let mut bytes = [0u8; 8];
+                bytes[..4].copy_from_slice(&l.LowPart.to_le_bytes());
+                bytes[4..].copy_from_slice(&l.HighPart.to_le_bytes());
+                bytes
+            }),
+            pipelines_dir: pipelines_dir.clone(),
+            capture,
+            requirements: larp_vk::vendor::amd::all(),
+        };
+        let device = match larp_vk::d3d12::create_device(&options) {
+            Ok(device) => device,
+            Err(e) => {
+                let e = format!("{e:#}");
+                tracing::info!(luid = ?options.luid, error = %e, "host device: no Vulkan device on this adapter");
+                last = Some(e);
+                continue;
+            }
+        };
+        if let Err(e) = enhanced_barriers(&device) {
+            tracing::info!(luid = ?options.luid, error = %e, "host device: skipping a Vulkan adapter without what the barriers need");
+            last = Some(e.to_string());
+            continue;
+        }
+        // SAFETY: a live device.
+        crate::mfg::set_device_adapter(unsafe { device.GetAdapterLuid() });
+        if let Some(vk) = larp_vk::vendor::vulkan_device(&device) {
+            let a = &vk.adapter;
+            tracing::info!(
+                adapter = %a.name,
+                driver = %a.driver_name,
+                driver_info = %a.driver_info,
+                vram_mb = a.dedicated_memory >> 20,
+                validation,
+                capture,
+                pipelines = ?pipelines_dir.as_ref().map(|d| d.display().to_string()),
+                "host device: Vulkan adapter selected"
+            );
+        }
+        return Ok(device);
+    }
+    Err(windows::core::Error::new(
+        DXGI_ERROR_UNSUPPORTED,
+        format!("no Vulkan host device: {}", last.as_deref().unwrap_or("no adapter")),
+    ))
 }
 
 /// What the host device must have for the layer's barriers: D3D12 enhanced
@@ -6805,8 +6946,12 @@ impl Host {
         };
         {
             let prelude = OnceLock::new();
+            // (Not on the Vulkan host: it rewrites the list's table of
+            // methods, which there is larp-vk's own.)
             #[cfg(feature = "diagnostics")]
-            crate::passes::watch(&list);
+            if !on_vulkan() {
+                crate::passes::watch(&list);
+            }
             let list7 = list.cast::<ID3D12GraphicsCommandList7>()?;
             Ok(HostList {
                 list,
@@ -10368,6 +10513,10 @@ impl Host {
     /// command in a diagnostics build, the program in one without; or, in
     /// lists that never started, the pipelines they bind).
     fn removal_data(&self, runs: &[&HostList]) -> String {
+        // The Vulkan host's own account of a lost device, in place of D3D12's.
+        if let Some(vk) = larp_vk::vendor::vulkan_device(&self.device) {
+            return format!("; device-removed data (VK_EXT_device_fault): {}", vk.fault_report());
+        }
         let Ok(dred) = self.device.cast::<ID3D12DeviceRemovedExtendedData1>() else {
             // vkd3d-proton has only the settings, as stubs: no data.
             return if dred_on() { "; no device-removed data from this D3D12".to_owned() } else { String::new() };
@@ -14938,7 +15087,8 @@ impl Host {
                 tracing::info!(supported = true, way = "GPU_UPLOAD", "card memory the CPU maps");
                 crate::nvapi::note_status("D3D12 GPU_UPLOAD already active (CVV not needed)");
                 Some(Kind::GpuUpload)
-            } else if self.is_discrete_nvidia()
+            } else if !on_vulkan()
+                && self.is_discrete_nvidia()
                 && let Some(total) = crate::nvapi::cpu_visible_vidmem(&self.device)
             {
                 if crate::nvapi::has_expanded_bar(total) {
