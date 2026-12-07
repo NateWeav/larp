@@ -1,6 +1,6 @@
 [package]
 name = "larp-vk"
-description = "The host side on Vulkan: adapters, the device, and pipelines linked from libraries."
+description = "The host side on Vulkan: the D3D12 the layer calls, with pipelines linked from libraries."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,6 +12,25 @@ anyhow.workspace = true
 ash.workspace = true
 blake3.workspace = true
 tracing.workspace = true
+larp-bind.workspace = true
+# The interfaces `d3d12` implements and the structures `convert` reads.
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+] }
+windows-core.workspace = true
+
+[dev-dependencies]
+# Test shaders written as text and compiled to SPIR-V in the test
+# (MIT OR Apache-2.0, pure Rust).
+naga = { version = "31", features = ["wgsl-in", "glsl-in", "spv-out"] }
 
 [lints]
 workspace = true
