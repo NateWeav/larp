@@ -25,6 +25,7 @@
 //! | [`root::RootSignature`] | `ID3D12RootSignature` |
 //! | [`pso::PipelineState`] | `ID3D12PipelineState` |
 //! | [`query::QueryHeap`] | `ID3D12QueryHeap` |
+//! | [`indirect::CommandSignature`] | `ID3D12CommandSignature` |
 //!
 //! Every one has `ID3D12Object` from [`object::Base`] (name, private
 //! data) and, but the device, `ID3D12DeviceChild` from
@@ -55,8 +56,10 @@ mod convert24;
 pub mod core;
 pub mod descriptor;
 pub mod device;
+pub mod draw;
 pub mod features;
 pub mod fence;
+pub mod indirect;
 pub mod layout;
 pub mod list;
 pub mod memory;

@@ -776,6 +776,22 @@ pub mod addresses {
             })
         })
     }
+
+    /// The buffer holding the byte at `address`, the offset there and the
+    /// bytes from there to its end: what a vertex or index buffer view may
+    /// read, which D3D12 bounds by the view's size and the buffer's. Of two
+    /// buffers holding it (aliases in one heap), the one reaching farthest.
+    pub fn find_rest(vk: &crate::Device, address: u64) -> Option<(vk::Buffer, u64, u64)> {
+        with(|all| {
+            let ranges = all.get(&key(vk))?;
+            ranges.range(..=address).rev().find_map(|(&start, list)| {
+                list.iter()
+                    .filter(|&&(stop, _)| stop > address)
+                    .max_by_key(|&&(stop, _)| stop)
+                    .map(|&(stop, b)| (b, address - start, stop - address))
+            })
+        })
+    }
 }
 
 // ---------------------------------------------------------------------

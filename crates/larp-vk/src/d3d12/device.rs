@@ -41,6 +41,8 @@ pub struct Device {
     graphics_queues: AtomicUsize,
     /// Textures, views, samplers and descriptor heaps.
     pub textures: texture::Shared,
+    /// What draws need of the device ([`crate::d3d12::draw`]).
+    pub draws: crate::d3d12::draw::Functions,
 }
 
 impl Device {
@@ -66,6 +68,7 @@ impl Device {
             facts,
             graphics_queues: AtomicUsize::new(0),
             textures: texture::Shared::new(&core),
+            draws: crate::d3d12::draw::Functions::new(&core),
             core,
         }
     }
@@ -1195,12 +1198,12 @@ impl ID3D12Device_Impl for Device_Impl {
     }
     fn CreateCommandSignature(
         &self,
-        _pdesc: *const D3D12_COMMAND_SIGNATURE_DESC,
-        _prootsignature: windows_core::Ref<ID3D12RootSignature>,
-        _riid: *const windows_core::GUID,
-        _ppvcommandsignature: *mut *mut core::ffi::c_void,
+        pdesc: *const D3D12_COMMAND_SIGNATURE_DESC,
+        prootsignature: windows_core::Ref<ID3D12RootSignature>,
+        riid: *const windows_core::GUID,
+        ppvcommandsignature: *mut *mut core::ffi::c_void,
     ) -> windows_core::Result<()> {
-        stub!("ID3D12Device::CreateCommandSignature")
+        self.create_command_signature(pdesc, prootsignature, riid, ppvcommandsignature)
     }
     fn GetResourceTiling(
         &self,

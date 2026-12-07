@@ -226,6 +226,9 @@ struct ListState {
     error: Option<HRESULT>,
     /// Textures: the layouts the recording moves, the render targets.
     textures: Textures,
+    /// The rendering scope draws left open ([`crate::d3d12::draw`]): ended
+    /// by every other command before it records.
+    scope: Option<crate::d3d12::draw::Scope>,
 }
 
 /// `ID3D12GraphicsCommandList`.
@@ -404,6 +407,7 @@ impl List {
                 open: false,
                 error: None,
                 textures: Textures::default(),
+                scope: None,
             }),
             binder: Mutex::default(),
             queries: Default::default(),
@@ -431,10 +435,42 @@ impl List {
     }
 
     /// Runs `f` with the open command buffer, its pool and the list's
-    /// texture state; nothing where the list is not open (as [`List::record`]).
+    /// texture state, outside any rendering scope; nothing where the list
+    /// is not open (as [`List::record`]).
     pub fn with_textures(
         &self,
         f: impl FnOnce(&ash::Device, vk::CommandBuffer, &Pool, &mut Textures),
+    ) {
+        self.with_scope(|device, command, pool, textures, scope| {
+            crate::d3d12::draw::end_scope(device, command, textures, scope);
+            f(device, command, pool, textures)
+        });
+    }
+
+    /// Records with the open command buffer, outside any rendering scope
+    /// (an open one is ended first: [`crate::d3d12::draw`]): nothing where
+    /// the list is not open (D3D12 removes the device then; here the call
+    /// is dropped and `Close` says so). With [`List::with_textures`], the
+    /// one way commands other than draws reach the command buffer.
+    pub(crate) fn record(&self, f: impl FnOnce(&ash::Device, vk::CommandBuffer, &Pool)) {
+        self.with_scope(|device, command, pool, textures, scope| {
+            crate::d3d12::draw::end_scope(device, command, textures, scope);
+            f(device, command, pool)
+        });
+    }
+
+    /// Runs `f` with the open command buffer and the rendering scope left
+    /// as it is: for what records nothing (the binding state's setters)
+    /// and for draws, which keep a scope open or begin one.
+    pub(crate) fn with_scope(
+        &self,
+        f: impl FnOnce(
+            &ash::Device,
+            vk::CommandBuffer,
+            &Pool,
+            &mut Textures,
+            &mut Option<crate::d3d12::draw::Scope>,
+        ),
     ) {
         let mut s = self.lock();
         if !s.open {
@@ -442,23 +478,19 @@ impl List {
             return;
         }
         let ListState {
-            current, textures, ..
+            current,
+            textures,
+            scope,
+            ..
         } = &mut *s;
         let r = current.as_ref().expect("an open list records");
-        f(self.device.core.vk.raw(), r.command, &r.pool, textures);
-    }
-
-    /// Records with the open command buffer: nothing where the list is not
-    /// open (D3D12 removes the device then; here the call is dropped and
-    /// `Close` says so).
-    pub(crate) fn record(&self, f: impl FnOnce(&ash::Device, vk::CommandBuffer, &Pool)) {
-        let mut s = self.lock();
-        if !s.open {
-            s.error.get_or_insert(E_FAIL);
-            return;
-        }
-        let r = s.current.as_ref().expect("an open list records");
-        f(self.device.core.vk.raw(), r.command, &r.pool);
+        f(
+            self.device.core.vk.raw(),
+            r.command,
+            &r.pool,
+            textures,
+            scope,
+        );
     }
 
     pub(crate) fn fail(&self, e: HRESULT) {
@@ -491,6 +523,7 @@ impl List {
         s.open = true;
         s.error = None;
         s.textures.reset();
+        s.scope = None;
         let initial = state.as_ref().and_then(crate::d3d12::pso::of);
         *self.binder.lock().unwrap_or_else(|e| e.into_inner()) =
             crate::d3d12::bind::Binder::new(initial);
@@ -506,9 +539,19 @@ impl List {
             return Err(E_FAIL.into());
         }
         s.open = false;
+        let device = self.device.core.vk.raw();
+        {
+            let ListState {
+                current,
+                textures,
+                scope,
+                ..
+            } = &mut *s;
+            let r = current.as_ref().expect("an open list records");
+            crate::d3d12::draw::end_scope(device, r.command, textures, scope);
+        }
         s.textures.close();
         let r = s.current.as_ref().expect("an open list records");
-        let device = self.device.core.vk.raw();
         self.queries.close(&self.device.core.vk, r.command);
         full_barrier(device, r.command, true);
         // SAFETY: recording, its pool held by this list's recording.
@@ -727,22 +770,33 @@ impl ID3D12GraphicsCommandList_Impl for List_Impl {
     }
     fn DrawInstanced(
         &self,
-        _vertexcountperinstance: u32,
-        _instancecount: u32,
-        _startvertexlocation: u32,
-        _startinstancelocation: u32,
+        vertexcountperinstance: u32,
+        instancecount: u32,
+        startvertexlocation: u32,
+        startinstancelocation: u32,
     ) {
-        stub!("ID3D12GraphicsCommandList::DrawInstanced")
+        self.draw_instanced(
+            vertexcountperinstance,
+            instancecount,
+            startvertexlocation,
+            startinstancelocation,
+        )
     }
     fn DrawIndexedInstanced(
         &self,
-        _indexcountperinstance: u32,
-        _instancecount: u32,
-        _startindexlocation: u32,
-        _basevertexlocation: i32,
-        _startinstancelocation: u32,
+        indexcountperinstance: u32,
+        instancecount: u32,
+        startindexlocation: u32,
+        basevertexlocation: i32,
+        startinstancelocation: u32,
     ) {
-        stub!("ID3D12GraphicsCommandList::DrawIndexedInstanced")
+        self.draw_indexed_instanced(
+            indexcountperinstance,
+            instancecount,
+            startindexlocation,
+            basevertexlocation,
+            startinstancelocation,
+        )
     }
     fn Dispatch(&self, threadgroupcountx: u32, threadgroupcounty: u32, threadgroupcountz: u32) {
         self.dispatch(threadgroupcountx, threadgroupcounty, threadgroupcountz)
@@ -1077,14 +1131,21 @@ impl ID3D12GraphicsCommandList_Impl for List_Impl {
     }
     fn ExecuteIndirect(
         &self,
-        _pcommandsignature: windows_core::Ref<ID3D12CommandSignature>,
-        _maxcommandcount: u32,
-        _pargumentbuffer: windows_core::Ref<ID3D12Resource>,
-        _argumentbufferoffset: u64,
-        _pcountbuffer: windows_core::Ref<ID3D12Resource>,
-        _countbufferoffset: u64,
+        pcommandsignature: windows_core::Ref<ID3D12CommandSignature>,
+        maxcommandcount: u32,
+        pargumentbuffer: windows_core::Ref<ID3D12Resource>,
+        argumentbufferoffset: u64,
+        pcountbuffer: windows_core::Ref<ID3D12Resource>,
+        countbufferoffset: u64,
     ) {
-        stub!("ID3D12GraphicsCommandList::ExecuteIndirect")
+        self.execute_indirect(
+            pcommandsignature,
+            maxcommandcount,
+            pargumentbuffer,
+            argumentbufferoffset,
+            pcountbuffer,
+            countbufferoffset,
+        )
     }
 }
 
@@ -1125,6 +1186,8 @@ impl ID3D12GraphicsCommandList1_Impl for List_Impl {
         _numpixels: u32,
         _psamplepositions: *const D3D12_SAMPLE_POSITION,
     ) {
+        // `larp-gpu` sets no sample positions; the standard ones stay
+        // (`VK_EXT_sample_locations` would be the way).
         stub!("ID3D12GraphicsCommandList1::SetSamplePositions")
     }
     fn ResolveSubresourceRegion(
@@ -1242,6 +1305,8 @@ impl ID3D12GraphicsCommandList5_Impl for List_Impl {
         _baseshadingrate: D3D12_SHADING_RATE,
         _combiners: *const D3D12_SHADING_RATE_COMBINER,
     ) {
+        // `larp-gpu` ignores the title's shading rate: every pixel is
+        // shaded (`VK_KHR_fragment_shading_rate` would be the way).
         stub!("ID3D12GraphicsCommandList5::RSSetShadingRate")
     }
     fn RSSetShadingRateImage(&self, _shadingrateimage: windows_core::Ref<ID3D12Resource>) {
@@ -1250,13 +1315,8 @@ impl ID3D12GraphicsCommandList5_Impl for List_Impl {
 }
 
 impl ID3D12GraphicsCommandList6_Impl for List_Impl {
-    fn DispatchMesh(
-        &self,
-        _threadgroupcountx: u32,
-        _threadgroupcounty: u32,
-        _threadgroupcountz: u32,
-    ) {
-        stub!("ID3D12GraphicsCommandList6::DispatchMesh")
+    fn DispatchMesh(&self, threadgroupcountx: u32, threadgroupcounty: u32, threadgroupcountz: u32) {
+        self.dispatch_mesh(threadgroupcountx, threadgroupcounty, threadgroupcountz)
     }
 }
 
@@ -1277,6 +1337,9 @@ impl ID3D12GraphicsCommandList8_Impl for List_Impl {
 
 impl ID3D12GraphicsCommandList9_Impl for List_Impl {
     fn RSSetDepthBias(&self, _depthbias: f32, _depthbiasclamp: f32, _slopescaleddepthbias: f32) {
+        // Valid only with a pipeline made with `DYNAMIC_DEPTH_BIAS`, which
+        // this device refuses (`DynamicDepthBiasSupported` is false,
+        // `crate::d3d12::features`): a pipeline's bias is its own.
         stub!("ID3D12GraphicsCommandList9::RSSetDepthBias")
     }
     fn IASetIndexBufferStripCutValue(&self, ibstripcutvalue: D3D12_INDEX_BUFFER_STRIP_CUT_VALUE) {
