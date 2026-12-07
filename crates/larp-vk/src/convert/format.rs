@@ -45,6 +45,22 @@ pub enum Sample {
     Typeless,
 }
 
+/// What a format's values are, finer than [`Sample`]: normalised values
+/// read as floats too, but a shader that converts or writes them needs to
+/// know they are fixed-point.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Numeric {
+    Float,
+    /// Unsigned normalised, sRGB and UNORM depth among them.
+    Unorm,
+    Snorm,
+    Uint,
+    Sint,
+    Typeless,
+    /// A refused format or no format.
+    None,
+}
+
 /// How exactly Vulkan has a format.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Support {
@@ -93,6 +109,23 @@ impl Info {
     /// Whether an image or view can be made in the format.
     pub fn supported(&self) -> bool {
         !matches!(self.support, Support::Refused(_))
+    }
+
+    /// What the format's values are.
+    pub fn numeric(&self) -> Numeric {
+        if !self.supported() {
+            return Numeric::None;
+        }
+        match self.dxgi {
+            13 | 31 | 37 | 51 | 58 | 63 | 81 | 84 => Numeric::Snorm,
+            2 | 6 | 10 | 16 | 20 | 21 | 26 | 34 | 40 | 41 | 54 | 67 | 95 | 96 => Numeric::Float,
+            _ => match self.sample {
+                Sample::Uint => Numeric::Uint,
+                Sample::Sint => Numeric::Sint,
+                Sample::Typeless => Numeric::Typeless,
+                Sample::Float => Numeric::Unorm,
+            },
+        }
     }
 
     /// Whether the format is block-compressed.
@@ -958,6 +991,43 @@ mod tests {
         assert!(image(d(40), false, &[d(41)]).is_ok());
         assert!(image(d(40), false, &[d(28)]).is_err());
         assert!(image(d(66), false, &[]).is_err());
+    }
+
+    #[test]
+    fn numeric_kinds_refine_the_sample_type() {
+        for f in 0..=200 {
+            let i = info(d(f));
+            let n = i.numeric();
+            let sample = match n {
+                Numeric::Float | Numeric::Unorm | Numeric::Snorm => Sample::Float,
+                Numeric::Uint => Sample::Uint,
+                Numeric::Sint => Sample::Sint,
+                Numeric::Typeless => Sample::Typeless,
+                Numeric::None => {
+                    assert!(!i.supported(), "{f}");
+                    continue;
+                }
+            };
+            assert_eq!(i.sample, sample, "{f}");
+        }
+        let kinds = |fs: &[u32]| fs.iter().map(|&f| info(d(f)).numeric()).collect::<Vec<_>>();
+        assert_eq!(
+            kinds(&[28, 29, 31, 30, 32, 10, 55, 46, 47, 26]),
+            [
+                Numeric::Unorm,
+                Numeric::Unorm,
+                Numeric::Snorm,
+                Numeric::Uint,
+                Numeric::Sint,
+                Numeric::Float,
+                Numeric::Unorm,
+                Numeric::Unorm,
+                Numeric::Uint,
+                Numeric::Float,
+            ]
+        );
+        assert_eq!(info(d(96)).numeric(), Numeric::Float);
+        assert_eq!(info(d(81)).numeric(), Numeric::Snorm);
     }
 
     #[test]

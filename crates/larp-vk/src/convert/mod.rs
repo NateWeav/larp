@@ -8,7 +8,7 @@
 //! says something a table cannot carry into Vulkan, the function's doc
 //! comment says what is left to the caller.
 //!
-//! * [`format`]: every `DXGI_FORMAT`, its Vulkan format, block, family,
+//! * [`format`](mod@format): every `DXGI_FORMAT`, its Vulkan format, block, family,
 //!   aspects and how a shader reads it.
 //! * [`state`]: blend, rasterizer, depth-stencil, topology, input layout,
 //!   samplers, viewports and barriers.
