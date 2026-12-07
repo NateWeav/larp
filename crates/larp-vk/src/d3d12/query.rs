@@ -38,7 +38,7 @@
 //! the resolved values (Vulkan's count is any nonzero number without
 //! `occlusionQueryPrecise`, and a count with it), which leaves the list's
 //! compute pipeline and push constants to be bound again
-//! ([`ListQueries::take_disturbed`]).
+//! ([`crate::d3d12::bind::Binder::disturbed`]).
 //!
 //! **Markers.** `SetMarker`, `BeginEvent` and `EndEvent` on lists and
 //! queues are `VK_EXT_debug_utils` labels, where the instance has it. An
@@ -207,46 +207,24 @@ pub fn resolve_runs(ended: impl Fn(u32) -> bool, first: u32, n: u32) -> Vec<Run>
     runs
 }
 
-/// What a list keeps of its queries and labels while recording.
+/// What a list keeps of its queries and labels while recording (in the
+/// list's recording state, [`crate::d3d12::list`]).
 #[derive(Default)]
-pub struct ListQueries {
-    state: Mutex<ListQueryState>,
-}
-
-#[derive(Default)]
-struct ListQueryState {
+pub struct ListQueryState {
     /// The occlusion query begun and not ended: Vulkan has one active
     /// query of a type at a time (VUID-vkCmdBeginQuery-queryPool-01922),
     /// and none at the end of a command buffer.
     open: Option<(vk::QueryPool, u32)>,
     /// Labels begun and not ended in this recording.
     labels: u32,
-    /// A pass here bound a compute pipeline and pushed constants.
-    disturbed: bool,
 }
 
-impl ListQueries {
-    fn lock(&self) -> std::sync::MutexGuard<'_, ListQueryState> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// A new recording (`Reset`).
-    pub fn reset(&self) {
-        *self.lock() = ListQueryState::default();
-    }
-
-    /// Whether a pass here bound a compute pipeline and pushed constants
-    /// since last asked: the list binds its own again before its next
-    /// dispatch.
-    pub fn take_disturbed(&self) -> bool {
-        std::mem::take(&mut self.lock().disturbed)
-    }
-
+impl ListQueryState {
     /// Before the recording ends (`Close`): the occlusion query left open
     /// ended (D3D12 calls it an error; Vulkan forbids it outright), the
     /// labels left open ended.
-    pub fn close(&self, vk: &crate::Device, command: vk::CommandBuffer) {
-        let mut s = self.lock();
+    pub fn close(&mut self, vk: &crate::Device, command: vk::CommandBuffer) {
+        let s = self;
         if let Some((pool, index)) = s.open.take() {
             tracing::error!("d3d12 on vulkan: a list closed with an occlusion query begun; ended");
             // SAFETY: recording; the query is active in this buffer.
@@ -327,8 +305,8 @@ impl List {
         let vk = &self.device.core.vk;
         let precise = !binary && vk.caps().occlusion_query_precise;
         let mut refused = false;
-        self.record(|device, command, _| {
-            let mut s = self.queries.lock();
+        self.record_open(|o| {
+            let (device, command, s) = (o.device, o.command, &mut *o.queries);
             if s.open.is_some() {
                 refused = true;
                 return;
@@ -367,8 +345,8 @@ impl List {
         let mut ok = true;
         match kind {
             D3D12_QUERY_TYPE_OCCLUSION | D3D12_QUERY_TYPE_BINARY_OCCLUSION if heap.occlusion() => {
-                self.record(|device, command, _| {
-                    let mut s = self.queries.lock();
+                self.record_open(|o| {
+                    let (device, command, s) = (o.device, o.command, &mut *o.queries);
                     if s.open != Some((heap.pool, index)) {
                         ok = false;
                         return;
@@ -465,7 +443,8 @@ impl List {
             count,
         );
         let mut refused = false;
-        self.record(|device, command, pool| {
+        self.record_open(|o| {
+            let (device, command, pool) = (o.device, o.command, o.pool);
             if !pool.graphics {
                 // VUID-vkCmdCopyQueryPoolResults-commandBuffer-cmdpool.
                 refused = true;
@@ -494,7 +473,10 @@ impl List {
                 }
             }
             if let Some(b) = binary_pass {
-                self.queries.lock().disturbed = true;
+                // The pass binds a compute pipeline and pushes constants
+                // of its own: the list's are bound again at its next
+                // dispatch and draw.
+                o.binder.disturbed();
                 // SAFETY: recording; the copies above are made visible to
                 // the pass, the pass's writes to all that follows.
                 unsafe { binary_to_bits(device, command, b, dst.address + offset, count) };
@@ -596,11 +578,11 @@ impl List {
             return;
         };
         let text = label(&marker_text(metadata, marker_bytes(data, size)));
-        self.record(|_, command, _| {
+        self.record_open(|o| {
             let info = vk::DebugUtilsLabelEXT::default().label_name(&text);
             // SAFETY: recording; the label lives across the call.
-            unsafe { utils.cmd_begin_debug_utils_label(command, &info) };
-            self.queries.lock().labels += 1;
+            unsafe { utils.cmd_begin_debug_utils_label(o.command, &info) };
+            o.queries.labels += 1;
         });
     }
 
@@ -610,14 +592,13 @@ impl List {
         let Some(utils) = vk.debug_utils() else {
             return;
         };
-        self.record(|_, command, _| {
-            let mut s = self.queries.lock();
-            if s.labels == 0 {
+        self.record_open(|o| {
+            if o.queries.labels == 0 {
                 return;
             }
-            s.labels -= 1;
+            o.queries.labels -= 1;
             // SAFETY: recording; a label this buffer began.
-            unsafe { utils.cmd_end_debug_utils_label(command) };
+            unsafe { utils.cmd_end_debug_utils_label(o.command) };
         });
     }
 }

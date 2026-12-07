@@ -67,18 +67,17 @@ use ash::vk;
 use windows::Win32::Foundation::E_INVALIDARG;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R32_UINT};
-use windows_core::ComObject;
 
 use crate::convert::state::{self as cs, TopologyClass};
-use crate::d3d12::bind::{Binder, Draw};
+use crate::d3d12::bind::{Binder, Draw, Held};
 use crate::d3d12::core::Core;
 use crate::d3d12::layout::{self, Move, Use};
 use crate::d3d12::list::{List, Pool};
-use crate::d3d12::pso::PipelineState;
 use crate::d3d12::root::Kind;
 use crate::d3d12::texture::Image;
 use crate::d3d12::texwork::{Targets, Textures};
 use crate::d3d12::view::Target;
+use crate::pipeline::dynamic::{self, States};
 use crate::pipeline::{DrawValues, Geometry, GraphicsDesc, PrimitiveClass, VertexBuffer};
 
 /// Most colour targets D3D12 binds.
@@ -176,9 +175,9 @@ impl Key {
 /// A rendering scope open on a list (the list keeps it, [`List::with_scope`]).
 pub struct Scope {
     key: Key,
-    /// The pipeline state the key was taken for: a draw with the same one
-    /// needs no check.
-    pso: usize,
+    /// The pipeline state the key was taken for (its index in the
+    /// recording's [`Held`]): a draw with the same one needs no check.
+    pso: u32,
     /// Each attachment's image, its subresources, and the moves back to
     /// the layouts the tracker has them in after the scope.
     attached: Vec<(Arc<Image>, Vec<u32>, Vec<Move>)>,
@@ -290,7 +289,7 @@ fn begin_scope(
     command: vk::CommandBuffer,
     textures: &mut Textures,
     key: Key,
-    pso: usize,
+    pso: u32,
     draw: &Draw,
     max_framebuffer: (u32, u32),
 ) -> Option<Scope> {
@@ -401,7 +400,9 @@ fn attachment(view: vk::ImageView, l: vk::ImageLayout) -> vk::RenderingAttachmen
 /// (the [`Binder`]'s `gfx`), and what the draws keep to set it fast.
 #[derive(Default)]
 pub struct Bound {
-    pso: Option<ComObject<PipelineState>>,
+    /// The pipeline state bound, by its index in the recording's
+    /// [`Held`].
+    pso: Option<u32>,
     handle: vk::Pipeline,
     /// How the bound pipeline takes vertex strides: `VERTEX_INPUT_EXT`,
     /// `VERTEX_INPUT_BINDING_STRIDE`, or neither (no vertex input).
@@ -449,52 +450,109 @@ fn input_of(desc: &GraphicsDesc) -> Option<&crate::pipeline::VertexInput> {
 }
 
 /// The dynamic states whose values (from the pipelines' descriptions)
-/// differ between pipelines of `old` and `new` that declare the same
-/// states, by the part of the description each comes from
-/// ([`crate::pipeline::dynamic`]).
-fn changed_states(old: &GraphicsDesc, new: &GraphicsDesc) -> Vec<vk::DynamicState> {
+/// differ between pipelines of `old` and `new`, as bits: each state
+/// against the very fields [`crate::pipeline::dynamic::record`] sets it
+/// from, so a change of pipeline sets no state it need not (some cost a
+/// driver far more than a draw: the three blend states together about
+/// 400 ns on the desktop AMD driver this was measured on).
+fn changed_states(old: &GraphicsDesc, new: &GraphicsDesc) -> States {
     use vk::DynamicState as S;
-    let mut only = Vec::new();
-    if old.raster != new.raster {
-        only.extend([
-            S::LINE_WIDTH,
-            S::DEPTH_BIAS,
-            S::DEPTH_BIAS_ENABLE,
-            S::CULL_MODE,
-            S::FRONT_FACE,
-            S::DEPTH_CLAMP_ENABLE_EXT,
-            S::CONSERVATIVE_RASTERIZATION_MODE_EXT,
-        ]);
-    }
-    if old.depth_stencil != new.depth_stencil {
-        only.extend([
-            S::DEPTH_TEST_ENABLE,
-            S::DEPTH_WRITE_ENABLE,
-            S::DEPTH_COMPARE_OP,
-            S::DEPTH_BOUNDS_TEST_ENABLE,
-            S::STENCIL_TEST_ENABLE,
-            S::STENCIL_OP,
-            S::STENCIL_COMPARE_MASK,
-            S::STENCIL_WRITE_MASK,
-        ]);
-    }
-    if old.multisample != new.multisample
-        || old.blend.alpha_to_coverage != new.blend.alpha_to_coverage
-    {
-        only.extend([
-            S::RASTERIZATION_SAMPLES_EXT,
-            S::SAMPLE_MASK_EXT,
-            S::ALPHA_TO_COVERAGE_ENABLE_EXT,
-        ]);
-    }
-    if old.blend != new.blend || old.targets.colors.len() != new.targets.colors.len() {
-        only.extend([
-            S::COLOR_BLEND_ENABLE_EXT,
-            S::COLOR_BLEND_EQUATION_EXT,
-            S::COLOR_WRITE_MASK_EXT,
-        ]);
-    }
-    only
+    let mut out = 0;
+    let mut set = |differs: bool, state: S| {
+        if differs {
+            out |= dynamic::state_bit(state);
+        }
+    };
+    let (r, q) = (&old.raster, &new.raster);
+    set(r.line != q.line, S::LINE_WIDTH);
+    set(r.depth_bias != q.depth_bias, S::DEPTH_BIAS);
+    set(
+        r.depth_bias.enabled() != q.depth_bias.enabled(),
+        S::DEPTH_BIAS_ENABLE,
+    );
+    set(r.cull != q.cull, S::CULL_MODE);
+    set(r.front_face != q.front_face, S::FRONT_FACE);
+    set(r.depth_clip != q.depth_clip, S::DEPTH_CLAMP_ENABLE_EXT);
+    set(
+        r.conservative != q.conservative,
+        S::CONSERVATIVE_RASTERIZATION_MODE_EXT,
+    );
+    let (d, e) = (&old.depth_stencil, &new.depth_stencil);
+    set(d.depth_test != e.depth_test, S::DEPTH_TEST_ENABLE);
+    set(d.depth_write != e.depth_write, S::DEPTH_WRITE_ENABLE);
+    set(d.depth_compare != e.depth_compare, S::DEPTH_COMPARE_OP);
+    set(
+        d.depth_bounds_test != e.depth_bounds_test,
+        S::DEPTH_BOUNDS_TEST_ENABLE,
+    );
+    set(d.stencil_test != e.stencil_test, S::STENCIL_TEST_ENABLE);
+    let ops = |f: &crate::pipeline::StencilFace| (f.fail, f.pass, f.depth_fail, f.compare);
+    set(
+        ops(&d.front) != ops(&e.front) || ops(&d.back) != ops(&e.back),
+        S::STENCIL_OP,
+    );
+    set(
+        (d.front.read_mask, d.back.read_mask) != (e.front.read_mask, e.back.read_mask),
+        S::STENCIL_COMPARE_MASK,
+    );
+    set(
+        (d.front.write_mask, d.back.write_mask) != (e.front.write_mask, e.back.write_mask),
+        S::STENCIL_WRITE_MASK,
+    );
+    let (m, n) = (&old.multisample, &new.multisample);
+    set(m.samples != n.samples, S::RASTERIZATION_SAMPLES_EXT);
+    set(
+        (m.samples, m.sample_mask) != (n.samples, n.sample_mask),
+        S::SAMPLE_MASK_EXT,
+    );
+    set(
+        old.blend.alpha_to_coverage != new.blend.alpha_to_coverage,
+        S::ALPHA_TO_COVERAGE_ENABLE_EXT,
+    );
+    // The blend states are set for each colour slot of the pipeline: all
+    // three again where the count differs.
+    let colors = new.targets.colors.len();
+    let count = old.targets.colors.len() != colors;
+    let any =
+        |f: &dyn Fn(crate::pipeline::AttachmentBlend, crate::pipeline::AttachmentBlend) -> bool| {
+            count || (0..colors).any(|i| f(old.blend.attachment(i), new.blend.attachment(i)))
+        };
+    set(any(&|a, b| a.enable != b.enable), S::COLOR_BLEND_ENABLE_EXT);
+    set(
+        any(&|a, b| {
+            (
+                a.src_color,
+                a.dst_color,
+                a.color_op,
+                a.src_alpha,
+                a.dst_alpha,
+                a.alpha_op,
+            ) != (
+                b.src_color,
+                b.dst_color,
+                b.color_op,
+                b.src_alpha,
+                b.dst_alpha,
+                b.alpha_op,
+            )
+        }),
+        S::COLOR_BLEND_EQUATION_EXT,
+    );
+    set(
+        any(&|a, b| a.write_mask != b.write_mask),
+        S::COLOR_WRITE_MASK_EXT,
+    );
+    out
+}
+
+/// How a pipeline of the dynamic states `mask` takes vertex strides.
+fn strides_of(mask: States) -> Option<vk::DynamicState> {
+    [
+        vk::DynamicState::VERTEX_INPUT_EXT,
+        vk::DynamicState::VERTEX_INPUT_BINDING_STRIDE,
+    ]
+    .into_iter()
+    .find(|&s| mask & dynamic::state_bit(s) != 0)
 }
 
 /// Most buffers a list keeps found.
@@ -668,6 +726,26 @@ pub(crate) enum Shape {
     Mesh,
 }
 
+impl Shape {
+    /// The shape's bit in [`Binder::ready`].
+    pub(crate) fn bit(self) -> u8 {
+        match self {
+            Shape::Vertices => 1,
+            Shape::Indexed => 2,
+            Shape::Mesh => 4,
+        }
+    }
+
+    /// The shapes a successful readying for `self` readies: an indexed
+    /// draw's state is a draw's of vertices with an index buffer.
+    fn readies(self) -> u8 {
+        match self {
+            Shape::Indexed => Shape::Indexed.bit() | Shape::Vertices.bit(),
+            s => s.bit(),
+        }
+    }
+}
+
 impl Binder {
     /// A pass of the host's own (the binary occlusion pass) bound a compute
     /// pipeline and pushed constants of its own layout: the list's are
@@ -675,6 +753,22 @@ impl Binder {
     pub(crate) fn disturbed(&mut self) {
         self.compute.forget_bound();
         self.graphics.forget_pushed();
+        self.ready = 0;
+    }
+
+    /// A draw the command buffer is ready for ([`Binder::ready`]): only
+    /// the optimised link, where it replaced the fast one since, is bound
+    /// (the pipelines declare the same dynamic states). No reference
+    /// count, lookup or allocation.
+    fn draw_again(&mut self, held: &Held, device: &ash::Device, command: vk::CommandBuffer) {
+        let Some(i) = self.pipeline else { return };
+        let handle = held.get(i).pipeline().handle();
+        if handle != self.gfx.handle {
+            // SAFETY: recording inside the scope the pipeline was readied
+            // in.
+            unsafe { device.cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, handle) };
+            self.gfx.handle = handle;
+        }
     }
 
     /// Readies the command buffer for a draw of `shape`, in a rendering
@@ -686,6 +780,7 @@ impl Binder {
         &mut self,
         core: &Core,
         functions: &Functions,
+        held: &Held,
         command: vk::CommandBuffer,
         pool: &Pool,
         textures: &mut Textures,
@@ -693,7 +788,8 @@ impl Binder {
         shape: Shape,
     ) -> Result<bool> {
         let device = core.vk.raw();
-        let pso = self.pipeline.clone().context("no pipeline state set")?;
+        let pso_key = self.pipeline.context("no pipeline state set")?;
+        let pso = held.get(pso_key);
         let want = if shape == Shape::Mesh {
             Kind::Mesh
         } else {
@@ -712,7 +808,6 @@ impl Binder {
         let desc = pipeline
             .graphics_desc()
             .context("a graphics pipeline state without a description")?;
-        let pso_key = std::ptr::from_ref::<PipelineState>(&pso) as usize;
 
         // The scope: kept where it serves the pipeline.
         let open = scope.as_ref().map(|s| (s.pso, s.key));
@@ -759,7 +854,7 @@ impl Binder {
         }
 
         // Root arguments, heaps (allowed inside a scope or out).
-        self.flush(core, command, pool, true)?;
+        self.flush(held, core, command, pool, true)?;
 
         if scope.is_none() {
             match begin_scope(
@@ -778,24 +873,57 @@ impl Binder {
 
         // The pipeline and its dynamic states.
         let handle = pipeline.handle();
-        let new_pso = self
-            .gfx
-            .pso
-            .as_ref()
-            .is_none_or(|b| std::ptr::from_ref::<PipelineState>(b) as usize != pso_key);
+        let new_pso = self.gfx.pso != Some(pso_key);
         let dirty = std::mem::take(&mut self.draw_dirty);
         if new_pso || dirty {
             let g = &mut self.gfx;
             let d = &self.draw;
             d.viewports_and_scissors_into(&mut g.new_viewports, &mut g.new_scissors);
             g.vertex_buffers(&core.vk, desc, d)?;
-            // A pipeline declaring other dynamic states than the one bound
-            // (or the first): every state set. Else only what differs.
-            let full = new_pso
-                && g.pso
-                    .as_ref()
-                    .is_none_or(|p| p.pipeline().dynamic_states() != pipeline.dynamic_states());
-            if full {
+            // What a change of pipeline sets. The first pipeline bound (or
+            // the first since the binding state was let go): every state.
+            // Another: the states the new one declares and the old did not
+            // (the old one's static state took their place: "when a
+            // pipeline object is bound, any pipeline object state that is
+            // not specified as dynamic is applied to the command buffer
+            // state", *Pipeline Binding*), and those both declare whose
+            // values (from the descriptions) differ. Then, in either case
+            // but the first, what the list changed.
+            let mask = pipeline.dynamic_mask();
+            let (all, added, changed, input_changed) = match g.pso {
+                None => (true, mask, 0, true),
+                Some(old) if new_pso => {
+                    let old = held.get(old).pipeline();
+                    let old_desc = old
+                        .graphics_desc()
+                        .context("the bound pipeline's description")?;
+                    let both = old.dynamic_mask() & mask;
+                    (
+                        false,
+                        mask & !old.dynamic_mask(),
+                        changed_states(old_desc, desc) & both,
+                        input_of(old_desc) != input_of(desc),
+                    )
+                }
+                Some(_) => (false, 0, 0, false),
+            };
+            if new_pso && (all || handle != g.handle) {
+                // SAFETY: recording inside a rendering scope whose
+                // attachments are the pipeline's (the key).
+                unsafe {
+                    device.cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, handle)
+                };
+            }
+            g.pso = Some(pso_key);
+            g.handle = handle;
+            g.strides = strides_of(mask);
+            let vertex_bits = dynamic::state_bit(vk::DynamicState::VERTEX_INPUT_EXT)
+                | dynamic::state_bit(vk::DynamicState::VERTEX_INPUT_BINDING_STRIDE);
+            let mut vertex_done = false;
+            if added != 0 {
+                // The vertex buffers too where their strides are among the
+                // states set.
+                let buffers = all || added & vertex_bits != 0;
                 let values = DrawValues {
                     viewports: &g.new_viewports,
                     scissors: &g.new_scissors,
@@ -804,78 +932,32 @@ impl Binder {
                     depth_bounds: d.depth_bounds,
                     topology,
                     primitive_restart: restart,
-                    vertex_buffers: &g.buffers,
+                    vertex_buffers: if buffers { &g.buffers } else { &[] },
                 };
-                // SAFETY: recording inside a rendering scope whose
-                // attachments are the pipeline's (the key).
+                // SAFETY: as above, the pipeline bound.
                 unsafe {
-                    device.cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, handle);
-                    core.engine.record_dynamic(command, pipeline, &values);
-                }
-                let states = pipeline.dynamic_states();
-                g.strides = [
-                    vk::DynamicState::VERTEX_INPUT_EXT,
-                    vk::DynamicState::VERTEX_INPUT_BINDING_STRIDE,
-                ]
-                .into_iter()
-                .find(|s| states.contains(s));
-                g.pso = Some(pso.clone());
-                g.handle = handle;
-            } else {
-                let mut vertex_done = false;
-                let mut input_changed = false;
-                if new_pso {
-                    let old = g
-                        .pso
-                        .as_ref()
-                        .and_then(|p| p.pipeline().graphics_desc())
-                        .context("the bound pipeline's description")?;
-                    if handle != g.handle {
-                        // SAFETY: recording inside the scope.
-                        unsafe {
-                            device.cmd_bind_pipeline(
-                                command,
-                                vk::PipelineBindPoint::GRAPHICS,
-                                handle,
-                            )
-                        };
-                    }
-                    let only = changed_states(old, desc);
-                    input_changed = input_of(old) != input_of(desc);
-                    if !only.is_empty() {
-                        // SAFETY: as above.
-                        unsafe {
-                            core.engine.record_dynamic_only(
-                                command,
-                                pipeline,
-                                &only,
-                                &DrawValues::default(),
-                            )
-                        };
-                    }
-                    if input_changed && g.strides == Some(vk::DynamicState::VERTEX_INPUT_EXT) {
-                        let values = DrawValues {
-                            vertex_buffers: &g.buffers,
-                            ..DrawValues::default()
-                        };
-                        // SAFETY: as above; this binds the buffers too.
-                        unsafe {
-                            core.engine.record_dynamic_only(
-                                command,
-                                pipeline,
-                                &[vk::DynamicState::VERTEX_INPUT_EXT],
-                                &values,
-                            )
-                        };
-                        vertex_done = true;
-                    }
-                    g.pso = Some(pso.clone());
-                    g.handle = handle;
-                }
+                    core.engine
+                        .record_dynamic_mask(command, pipeline, added, &values)
+                };
+                vertex_done = buffers;
+            }
+            if changed != 0 {
+                // SAFETY: as above.
+                unsafe {
+                    core.engine.record_dynamic_mask(
+                        command,
+                        pipeline,
+                        changed,
+                        &DrawValues::default(),
+                    )
+                };
+            }
+            if !all {
                 // What the list set, where it changed, set as
-                // `crate::pipeline::dynamic` sets it (every pipeline of
-                // the engine declares these states; topology and restart
-                // only change for vertex pipelines, which declare them).
+                // `crate::pipeline::dynamic` sets it (a state the bound
+                // pipeline does not declare is kept by the command buffer
+                // for the next one that does; topology and restart only
+                // change for vertex pipelines).
                 let n = g.new_viewports.len().min(functions.viewports as usize);
                 // SAFETY (each): recording inside the scope, the pipeline
                 // bound.
@@ -929,10 +1011,10 @@ impl Binder {
                         };
                         // SAFETY: as above.
                         unsafe {
-                            core.engine.record_dynamic_only(
+                            core.engine.record_dynamic_mask(
                                 command,
                                 pipeline,
-                                &[vk::DynamicState::VERTEX_INPUT_EXT],
+                                dynamic::state_bit(vk::DynamicState::VERTEX_INPUT_EXT),
                                 &values,
                             )
                         };
@@ -971,6 +1053,7 @@ impl Binder {
                 self.gfx.index_view = Some(view);
             }
         }
+        self.ready |= shape.readies();
         Ok(true)
     }
 }
@@ -1000,29 +1083,30 @@ impl List {
         }
         let core = &self.device.core;
         let functions = &self.device.draws;
-        let mut failed = false;
-        self.with_scope(|device, command, pool, textures, scope| {
-            let mut b = self.binder.lock().unwrap_or_else(|e| e.into_inner());
-            if self.queries.take_disturbed() {
-                b.disturbed();
-            }
-            let drawn = b
-                .ready_draw(core, functions, command, pool, textures, scope, shape)
+        self.with_open(|o| {
+            let b = &mut *o.binder;
+            let drawn = if b.ready & shape.bit() != 0 && o.scope.is_some() {
+                // Nothing set since a draw of this shape readied the
+                // command buffer, in the scope still open.
+                b.draw_again(o.held, o.device, o.command);
+                f(o.device, functions, o.command, o.pool)
+            } else {
+                b.ready_draw(
+                    core, functions, o.held, o.command, o.pool, o.textures, o.scope, shape,
+                )
                 .and_then(|go| {
                     if go {
-                        f(device, functions, command, pool)
+                        f(o.device, functions, o.command, o.pool)
                     } else {
                         Ok(())
                     }
-                });
+                })
+            };
             if let Err(e) = drawn {
                 tracing::error!(error = %format!("{e:#}"), "{what}: dropped");
-                failed = true;
+                o.fail(E_INVALIDARG);
             }
         });
-        if failed {
-            self.fail(E_INVALIDARG);
-        }
     }
 
     pub(super) fn draw_instanced(&self, vertices: u32, instances: u32, first: u32, base: u32) {

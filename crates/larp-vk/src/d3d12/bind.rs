@@ -35,7 +35,19 @@
 //! rendering, binds the pipeline and sets the dynamic states from them.
 //! The setters record nothing, so they leave a rendering scope open;
 //! a dispatch ends it.
+//!
+//! **Per call.** A draw or a setter is the hottest code of the host (a
+//! title issues tens of thousands a frame), and every atomic
+//! read-modify-write costs it a fence that drains the driver's
+//! write-combined command memory ([`crate::d3d12::exclusive`]). So the
+//! binding state changes no reference count and allocates nothing per
+//! call: pipeline states are held once per recording ([`Held`]) and named
+//! by index, root signatures and heaps are cloned only when they change,
+//! root constants are written in place, viewports and scissors kept in
+//! arrays of D3D12's sixteen.
 
+use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -48,7 +60,7 @@ use windows_core::{ComObject, Interface, Ref};
 
 use crate::convert::layout::StageLayout;
 use crate::d3d12::core::Core;
-use crate::d3d12::list::{List, Pool};
+use crate::d3d12::list::{List, Open, Pool};
 use crate::d3d12::pso::{self, PipelineState};
 use crate::d3d12::root::{self, Kind, Param, RootInfo, TableHeap};
 use crate::pipeline::{AccelerationHeap, DescriptorMode, PipelineLayout};
@@ -123,6 +135,67 @@ pub fn shader_visible(heap: &ID3D12DescriptorHeap) -> Option<HeapBinding> {
 }
 
 // ---------------------------------------------------------------------
+// Pipeline states.
+
+/// Hashes a pointer: its bits mixed by one multiplication (Fibonacci
+/// hashing), enough for addresses and far cheaper than SipHash.
+#[derive(Default)]
+pub struct PointerHasher(u64);
+
+impl Hasher for PointerHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(8) ^ u64::from(b)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        }
+    }
+    fn write_usize(&mut self, n: usize) {
+        self.0 = (n as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+}
+
+/// The pipeline states a recording set, each held once until the list is
+/// reset, and named by their index here. D3D12 has the title keep them
+/// alive until the list has run; holding them makes that true of a title
+/// that does not, at one reference per state and recording rather than
+/// one per call. A state is found by its interface pointer, which the
+/// reference held here keeps from being reused by another object.
+#[derive(Default)]
+pub struct Held {
+    list: Vec<ComObject<PipelineState>>,
+    index: HashMap<usize, u32, BuildHasherDefault<PointerHasher>>,
+}
+
+impl Held {
+    /// The index of `pso`, held from now on; `None` for a pipeline state
+    /// not of this crate.
+    pub fn hold(&mut self, pso: &ID3D12PipelineState) -> Option<u32> {
+        let key = pso.as_raw() as usize;
+        if let Some(&i) = self.index.get(&key) {
+            return Some(i);
+        }
+        let i = self.list.len() as u32;
+        self.list.push(pso::of(pso)?);
+        self.index.insert(key, i);
+        Some(i)
+    }
+
+    /// The pipeline state of an index [`Held::hold`] gave in this
+    /// recording.
+    pub fn get(&self, i: u32) -> &PipelineState {
+        &self.list[i as usize]
+    }
+
+    /// The recording is over: every state let go.
+    pub fn clear(&mut self) {
+        self.list.clear();
+        self.index.clear();
+    }
+}
+
+// ---------------------------------------------------------------------
 // Root arguments.
 
 /// A root parameter's value as last set.
@@ -190,12 +263,13 @@ impl Point {
 
     /// `Set*RootSignature`: the same one again keeps the arguments, any
     /// other drops them.
-    pub fn set_root(&mut self, root: Arc<RootInfo>) {
-        if self.root.as_ref().is_some_and(|r| Arc::ptr_eq(r, &root)) {
+    pub fn set_root(&mut self, root: &Arc<RootInfo>) {
+        if self.root.as_ref().is_some_and(|r| Arc::ptr_eq(r, root)) {
             return;
         }
-        self.values = vec![Value::Unset; root.params.len()];
-        self.root = Some(root);
+        self.values.clear();
+        self.values.resize(root.params.len(), Value::Unset);
+        self.root = Some(root.clone());
         self.dirty = true;
     }
 
@@ -226,12 +300,24 @@ impl Point {
             end <= dwords as usize,
             "constants {first}..{end} of root parameter {index}, which has {dwords}"
         );
-        let mut now = match &self.values[index as usize] {
-            Value::Constants(c) => c.clone(),
-            _ => vec![0; dwords as usize],
-        };
-        now[first as usize..end].copy_from_slice(src);
-        self.put(index, Value::Constants(now));
+        // In place: the parameter's dwords are allocated once per root
+        // signature, not per call.
+        let slot = &mut self.values[index as usize];
+        match slot {
+            Value::Constants(now) => {
+                let part = &mut now[first as usize..end];
+                if part != src {
+                    part.copy_from_slice(src);
+                    self.dirty = true;
+                }
+            }
+            _ => {
+                let mut now = vec![0; dwords as usize];
+                now[first as usize..end].copy_from_slice(src);
+                *slot = Value::Constants(now);
+                self.dirty = true;
+            }
+        }
         Ok(())
     }
 
@@ -287,6 +373,10 @@ pub struct Heaps {
 // ---------------------------------------------------------------------
 // Draw state.
 
+/// D3D12's most viewports and scissor rectangles
+/// (`D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE`).
+pub const VIEWPORTS: usize = D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE as usize;
+
 /// What a list sets for draws, kept as D3D12 gave it.
 #[derive(Clone, Debug)]
 pub struct Draw {
@@ -294,8 +384,12 @@ pub struct Draw {
     /// By input slot.
     pub vertex_buffers: [D3D12_VERTEX_BUFFER_VIEW; 32],
     pub index_buffer: Option<D3D12_INDEX_BUFFER_VIEW>,
-    pub viewports: Vec<D3D12_VIEWPORT>,
-    pub scissors: Vec<RECT>,
+    /// The first `viewport_count` are set.
+    pub viewports: [D3D12_VIEWPORT; VIEWPORTS],
+    pub viewport_count: usize,
+    /// The first `scissor_count` are set.
+    pub scissors: [RECT; VIEWPORTS],
+    pub scissor_count: usize,
     pub blend_factor: [f32; 4],
     /// Front and back.
     pub stencil_reference: [u32; 2],
@@ -313,8 +407,10 @@ impl Default for Draw {
             topology: D3D_PRIMITIVE_TOPOLOGY(0),
             vertex_buffers: [D3D12_VERTEX_BUFFER_VIEW::default(); 32],
             index_buffer: None,
-            viewports: Vec::new(),
-            scissors: Vec::new(),
+            viewports: [D3D12_VIEWPORT::default(); VIEWPORTS],
+            viewport_count: 0,
+            scissors: [RECT::default(); VIEWPORTS],
+            scissor_count: 0,
             blend_factor: [0.0; 4],
             stencil_reference: [0; 2],
             depth_bounds: [0.0, 1.0],
@@ -343,17 +439,17 @@ impl Draw {
         viewports: &mut Vec<vk::Viewport>,
         scissors: &mut Vec<vk::Rect2D>,
     ) {
-        let n = self.viewports.len().max(1);
+        let set_viewports = &self.viewports[..self.viewport_count];
+        let set_scissors = &self.scissors[..self.scissor_count];
+        let n = set_viewports.len().max(1);
         let empty = vk::Rect2D::default();
         viewports.clear();
         scissors.clear();
         for i in 0..n {
-            let v = self
-                .viewports
+            let v = set_viewports
                 .get(i)
                 .and_then(crate::convert::state::viewport);
-            let s = self
-                .scissors
+            let s = set_scissors
                 .get(i)
                 .map_or(empty, crate::convert::state::scissor);
             match v {
@@ -378,16 +474,24 @@ impl Draw {
 // ---------------------------------------------------------------------
 // The list's binding state.
 
-/// A list's binding state (the [`List`]'s `binder`).
+/// A list's binding state (in the [`List`]'s recording state).
 #[derive(Default)]
 pub struct Binder {
-    pub pipeline: Option<ComObject<PipelineState>>,
+    /// The pipeline state set, by its index in the recording's [`Held`].
+    pub pipeline: Option<u32>,
     pub compute: Point,
     pub graphics: Point,
     pub heaps: Heaps,
     pub draw: Draw,
     /// The draw state changed since the last draw.
     pub(crate) draw_dirty: bool,
+    /// The shapes of draw ([`crate::d3d12::draw::Shape::bit`]) the command
+    /// buffer is ready for as it is: nothing was set since a draw of that
+    /// shape readied it, so the next one records the draw alone while the
+    /// rendering scope it was readied in is open. Every change of the
+    /// binding state clears it ([`List::bind`], [`List::bind_outside`],
+    /// [`Binder::interrupt`], [`Binder::disturbed`]).
+    pub(crate) ready: u8,
     /// What the command buffer has bound for draws ([`crate::d3d12::draw`]).
     pub(crate) gfx: crate::d3d12::draw::Bound,
     /// Scratch for a block.
@@ -396,7 +500,7 @@ pub struct Binder {
 
 impl Binder {
     /// The state of a list reset with `initial` (or `ClearState`).
-    pub fn new(initial: Option<ComObject<PipelineState>>) -> Self {
+    pub fn new(initial: Option<u32>) -> Self {
         Self {
             pipeline: initial,
             ..Default::default()
@@ -409,11 +513,11 @@ impl Binder {
     /// (pipelines, descriptor buffers and sets, push constants) is taken
     /// as gone, so the next dispatch or draw binds it all again. **The
     /// draw path keeps this true of what it adds**: its rendering scope is
-    /// ended before (the caller records through [`List::record`], which
-    /// ends it, [`crate::d3d12::draw`]), and the graphics pipeline, every
-    /// dynamic state, the vertex and the index buffers it set are taken
-    /// as gone here, so the next draw sets them all. The one hook for
-    /// foreign commands.
+    /// ended before (the caller records through [`List::record_open`],
+    /// which ends it, [`crate::d3d12::draw`]), and the graphics pipeline,
+    /// every dynamic state, the vertex and the index buffers it set are
+    /// taken as gone here, so the next draw sets them all. The one hook
+    /// for foreign commands.
     pub fn interrupt(&mut self, _device: &ash::Device, _command: vk::CommandBuffer) {
         for point in [&mut self.compute, &mut self.graphics] {
             point.bound_pipeline = vk::Pipeline::null();
@@ -424,6 +528,7 @@ impl Binder {
         // A generation no heaps have: their buffers are bound again.
         self.heaps.bound = u64::MAX;
         self.gfx = Default::default();
+        self.ready = 0;
     }
 
     pub fn point(&mut self, kind: Kind) -> &mut Point {
@@ -433,8 +538,22 @@ impl Binder {
         }
     }
 
-    /// `SetDescriptorHeaps`: the heaps given replace those set.
+    /// `SetDescriptorHeaps`: the heaps given replace those set. The same
+    /// heaps again (by interface pointer) change nothing and cost no
+    /// reference.
     pub fn set_heaps(&mut self, heaps: &[Option<ID3D12DescriptorHeap>]) -> Result<()> {
+        let raw =
+            |h: &Option<(ID3D12DescriptorHeap, HeapBinding)>| h.as_ref().map(|(h, _)| h.as_raw());
+        let set = [raw(&self.heaps.views), raw(&self.heaps.samplers)];
+        let mut given = 0;
+        let mut all_set = true;
+        for h in heaps.iter().flatten() {
+            given += 1;
+            all_set &= set.contains(&Some(h.as_raw()));
+        }
+        if all_set && given == set.iter().flatten().count() {
+            return Ok(());
+        }
         let mut views = None;
         let mut samplers = None;
         for h in heaps.iter().flatten() {
@@ -456,6 +575,9 @@ impl Binder {
             }
         };
         if same(&views, &self.heaps.views) && same(&samplers, &self.heaps.samplers) {
+            // Other objects over the same descriptors: kept, as bound.
+            self.heaps.views = views;
+            self.heaps.samplers = samplers;
             return Ok(());
         }
         self.heaps.views = views;
@@ -466,60 +588,62 @@ impl Binder {
 
     /// Makes the command buffer's state at `kind`'s bind point what the
     /// list set: the pipeline (for compute; a draw binds a graphics one
-    /// with [`crate::pipeline::Engine::bind`]), the heaps, the immediate
-    /// samplers, the root arguments. Only what changed is recorded.
+    /// itself, [`crate::d3d12::draw`]), the heaps, the immediate samplers,
+    /// the root arguments. Only what changed is recorded.
     pub fn flush(
         &mut self,
+        held: &Held,
         core: &Core,
         cmd: vk::CommandBuffer,
         pool: &Pool,
         graphics: bool,
     ) -> Result<()> {
-        // Nothing changed since the last flush at this bind point (a draw
-        // after a draw): nothing to check again, nothing to record.
-        if let Some(pso) = &self.pipeline
-            && graphics == (pso.kind != Kind::Compute)
-            && self.heaps.bound == self.heaps.generation
-        {
-            let point = match pso.kind {
-                Kind::Compute => &self.compute,
-                Kind::Vertex | Kind::Mesh => &self.graphics,
-            };
-            let pipeline = pso.pipeline();
-            if point
-                .root
-                .as_ref()
-                .is_some_and(|r| Arc::ptr_eq(r, &pso.root))
-                && point.bound_layout == pipeline.layout().raw
-                && point.heaps_for == self.heaps.generation
-                && !point.dirty
-                && point.pushed_for == Some(pso.kind)
-                && (graphics || point.bound_pipeline == pipeline.handle())
-            {
-                return Ok(());
-            }
-        }
-        let pso = self.pipeline.clone().context("no pipeline state set")?;
+        let pso = held.get(self.pipeline.context("no pipeline state set")?);
         let kind = pso.kind;
         ensure!(
             graphics == (kind != Kind::Compute),
             "a {} with a {kind:?} pipeline state",
             if graphics { "draw" } else { "dispatch" }
         );
-        let device = core.vk.raw();
         let pipeline = pso.pipeline();
-        let layout = pipeline.layout().clone();
-        // The heaps' buffers, for both bind points.
-        if self.heaps.bound != self.heaps.generation {
-            self.bind_heap_buffers(core, cmd)?;
+        let layout = pipeline.layout();
+        let Binder {
+            compute,
+            graphics: graphics_point,
+            heaps,
+            block,
+            ..
+        } = self;
+        let point = match kind {
+            Kind::Compute => compute,
+            Kind::Vertex | Kind::Mesh => graphics_point,
+        };
+        // Nothing changed since the last flush at this bind point (a draw
+        // after a draw): nothing to check again, nothing to record.
+        if heaps.bound == heaps.generation
+            && point
+                .root
+                .as_ref()
+                .is_some_and(|r| Arc::ptr_eq(r, &pso.root))
+            && point.bound_layout == layout.raw
+            && point.heaps_for == heaps.generation
+            && !point.dirty
+            && point.pushed_for == Some(kind)
+            && (graphics || point.bound_pipeline == pipeline.handle())
+        {
+            return Ok(());
         }
-        let heaps_generation = self.heaps.generation;
-        let point = self.point(kind);
+        let device = core.vk.raw();
+        // The heaps' buffers, for both bind points.
+        if heaps.bound != heaps.generation {
+            heaps.bind_buffers(core, cmd)?;
+        }
+        let heaps_generation = heaps.generation;
         let root = point
             .root
-            .clone()
+            .as_deref()
             .context("no root signature set at the pipeline's bind point")?;
-        if !Arc::ptr_eq(&root, &pso.root) && root.hash != pso.root.hash {
+        if !std::ptr::eq(root, &*pso.root) && root.hash != pso.root.hash {
             ensure!(
                 root.layout(kind)? == pso.root.layout(kind)?,
                 "the root signature set lays out its arguments otherwise than the pipeline's"
@@ -533,34 +657,30 @@ impl Binder {
         }
         let new_layout = point.bound_layout != layout.raw;
         if new_layout || point.heaps_for != heaps_generation {
-            let point_heaps = point.heaps_for;
             point.heaps_for = heaps_generation;
             point.bound_layout = layout.raw;
-            let _ = point_heaps;
-            self.point_sets(core, cmd, &layout)?;
+            heaps.point_sets(core, cmd, layout)?;
         }
-        let point = self.point(kind);
         if new_layout || point.dirty || point.pushed_for != Some(kind) {
             point.dirty = false;
             point.pushed_for = Some(kind);
-            let values = std::mem::take(&mut point.values);
-            let pushed = self.push(core, cmd, pool, &root, kind, &layout, &values);
-            self.point(kind).values = values;
-            pushed?;
+            push(block, core, cmd, pool, root, kind, layout, &point.values)?;
         }
         Ok(())
     }
+}
 
+impl Heaps {
     /// Binds the heaps' descriptor buffers (buffer mode).
-    fn bind_heap_buffers(&mut self, core: &Core, cmd: vk::CommandBuffer) -> Result<()> {
-        self.heaps.bound = self.heaps.generation;
+    fn bind_buffers(&mut self, core: &Core, cmd: vk::CommandBuffer) -> Result<()> {
+        self.bound = self.generation;
         let Some(dbuf) = core.engine.descriptor_buffer() else {
             return Ok(());
         };
         let mut infos = Vec::new();
         for (heap, index) in [
-            (&self.heaps.views, &mut self.heaps.indices.0),
-            (&self.heaps.samplers, &mut self.heaps.indices.1),
+            (&self.views, &mut self.indices.0),
+            (&self.samplers, &mut self.indices.1),
         ] {
             if let Some((
                 _,
@@ -591,16 +711,16 @@ impl Binder {
     /// immediate samplers (after: binding the heap sets may disturb a set
     /// past them).
     fn point_sets(
-        &mut self,
+        &self,
         core: &Core,
         cmd: vk::CommandBuffer,
         layout: &PipelineLayout,
     ) -> Result<()> {
         let engine = &core.engine;
         let device = core.vk.raw();
-        let views = self.heaps.views.as_ref().map(|(_, b)| &b.place);
-        let samplers = self.heaps.samplers.as_ref().map(|(_, b)| &b.place);
-        let (vi, si) = self.heaps.indices;
+        let views = self.views.as_ref().map(|(_, b)| &b.place);
+        let samplers = self.samplers.as_ref().map(|(_, b)| &b.place);
+        let (vi, si) = self.indices;
         let accel_own = matches!(engine.heaps().acceleration, AccelerationHeap::Own { .. });
         let view_sets = larp_bind::SAMPLER_SET as usize;
         match engine.descriptor_mode() {
@@ -720,116 +840,97 @@ impl Binder {
         unsafe { layout.bind_static_samplers(cmd, engine.descriptor_buffer()) };
         Ok(())
     }
+}
 
-    /// Lays out and pushes the blocks of `kind`'s stages.
-    #[allow(clippy::too_many_arguments)]
-    fn push(
-        &mut self,
-        core: &Core,
-        cmd: vk::CommandBuffer,
-        pool: &Pool,
-        root: &RootInfo,
-        kind: Kind,
-        layout: &PipelineLayout,
-        values: &[Value],
-    ) -> Result<()> {
-        let device = core.vk.raw();
-        for (i, &stage) in kind.stages().iter().enumerate() {
-            let s = root.stage(kind, stage)?;
-            let block = &s.block;
-            if block.push_bytes == 0 {
-                continue;
-            }
-            let range = layout
-                .push_ranges
-                .get(i)
-                .with_context(|| format!("no push constant range for the {stage:?} stage"))?;
-            write_block(s, values, &mut self.block);
-            let address;
-            let bytes: &[u8] = if block.indirect {
-                let mut transient = pool.transient.lock().unwrap_or_else(|e| e.into_inner());
-                let (ptr, at) = transient
-                    .take(core, u64::from(block.size))
-                    .map_err(windows_core::Error::from)
-                    .context("memory for a block of root arguments")?;
-                // SAFETY: `block.size` bytes taken just now, mapped.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(self.block.as_ptr(), ptr, self.block.len())
-                };
-                address = at.to_le_bytes();
-                &address
-            } else {
-                &self.block
-            };
-            debug_assert_eq!(bytes.len() as u32, block.push_bytes);
-            // SAFETY: recording; the bytes lie in the range's share
-            // (`larp_bind::Stage::push`) and the flags are the range's
-            // own (VUID-vkCmdPushConstants-offset-01795/01796).
-            unsafe {
-                device.cmd_push_constants(
-                    cmd,
-                    layout.raw,
-                    range.stage_flags,
-                    block.push_offset,
-                    bytes,
-                )
-            };
+/// Lays out (in `block_scratch`) and pushes the blocks of `kind`'s
+/// stages.
+#[allow(clippy::too_many_arguments)]
+fn push(
+    block_scratch: &mut Vec<u8>,
+    core: &Core,
+    cmd: vk::CommandBuffer,
+    pool: &Pool,
+    root: &RootInfo,
+    kind: Kind,
+    layout: &PipelineLayout,
+    values: &[Value],
+) -> Result<()> {
+    let device = core.vk.raw();
+    for (i, &stage) in kind.stages().iter().enumerate() {
+        let s = root.stage(kind, stage)?;
+        let block = &s.block;
+        if block.push_bytes == 0 {
+            continue;
         }
-        Ok(())
+        let range = layout
+            .push_ranges
+            .get(i)
+            .with_context(|| format!("no push constant range for the {stage:?} stage"))?;
+        write_block(s, values, block_scratch);
+        let address;
+        let bytes: &[u8] = if block.indirect {
+            let mut transient = pool.transient.lock().unwrap_or_else(|e| e.into_inner());
+            let (ptr, at) = transient
+                .take(core, u64::from(block.size))
+                .map_err(windows_core::Error::from)
+                .context("memory for a block of root arguments")?;
+            // SAFETY: `block.size` bytes taken just now, mapped.
+            unsafe {
+                std::ptr::copy_nonoverlapping(block_scratch.as_ptr(), ptr, block_scratch.len())
+            };
+            address = at.to_le_bytes();
+            &address
+        } else {
+            block_scratch
+        };
+        debug_assert_eq!(bytes.len() as u32, block.push_bytes);
+        // SAFETY: recording; the bytes lie in the range's share
+        // (`larp_bind::Stage::push`) and the flags are the range's
+        // own (VUID-vkCmdPushConstants-offset-01795/01796).
+        unsafe {
+            device.cmd_push_constants(cmd, layout.raw, range.stage_flags, block.push_offset, bytes)
+        };
     }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------
 // The list's methods.
 
-/// The pipeline state behind `pso`; `None` for null.
-fn pso_of(pso: &Ref<ID3D12PipelineState>) -> Result<Option<ComObject<PipelineState>>> {
-    match pso.as_ref() {
-        None => Ok(None),
-        Some(p) => pso::of(p)
-            .map(Some)
-            .context("a pipeline state of another device"),
-    }
-}
-
 impl List {
-    /// Runs `f` on the binding state of the open list, an error of it
-    /// noted for `Close` (D3D12's debug layer reports such calls; the
-    /// call is dropped).
-    fn bind<T>(
-        &self,
-        what: &str,
-        f: impl FnOnce(&mut Binder, &Core, vk::CommandBuffer, &Pool) -> Result<T>,
-    ) {
-        let core = &self.device.core;
-        let mut failed = None;
-        // The setters record nothing: an open rendering scope stays.
-        self.with_scope(|_, command, pool, _, _| {
-            let mut b = self.binder.lock().unwrap_or_else(|e| e.into_inner());
-            if let Err(e) = f(&mut b, core, command, pool) {
+    /// Runs `f` on the open list's state for a call that changes the
+    /// binding state and records nothing (an open rendering scope stays);
+    /// an error of it noted for `Close` (D3D12's debug layer reports such
+    /// calls; the call is dropped).
+    fn bind(&self, what: &str, f: impl FnOnce(&mut Open<'_>) -> Result<()>) {
+        self.with_open(|o| {
+            o.binder.ready = 0;
+            if let Err(e) = f(o) {
                 tracing::warn!(error = %format!("{e:#}"), "{what}: dropped");
-                failed = Some(E_INVALIDARG);
+                o.fail(E_INVALIDARG);
             }
         });
-        if let Some(e) = failed {
-            self.fail(e);
-        }
     }
 
     pub(super) fn set_pipeline_state(&self, pso: Ref<ID3D12PipelineState>) {
-        self.bind("SetPipelineState", |b, _, _, _| {
-            b.pipeline = Some(pso_of(&pso)?.context("a null pipeline state")?);
+        self.bind("SetPipelineState", |o| {
+            let pso = pso.as_ref().context("a null pipeline state")?;
+            let i = o
+                .held
+                .hold(pso)
+                .context("a pipeline state of another device")?;
+            o.binder.pipeline = Some(i);
             Ok(())
         });
     }
 
     pub(super) fn set_root_signature(&self, graphics: bool, rs: Ref<ID3D12RootSignature>) {
-        self.bind("Set*RootSignature", |b, _, _, _| {
+        self.bind("Set*RootSignature", |o| {
             let rs = rs.as_ref().context("a null root signature")?;
-            let info = root::of(rs)
+            let info = &root::of(rs)
                 .context("a root signature of another device")?
-                .info
-                .clone();
+                .info;
+            let b = &mut *o.binder;
             let point = if graphics {
                 &mut b.graphics
             } else {
@@ -856,7 +957,8 @@ impl List {
         }
         // SAFETY: the caller passes `count` dwords.
         let src = unsafe { std::slice::from_raw_parts(src.cast::<u32>(), count as usize) };
-        self.bind("Set*Root32BitConstants", |b, _, _, _| {
+        self.bind("Set*Root32BitConstants", |o| {
+            let b = &mut *o.binder;
             let point = if graphics {
                 &mut b.graphics
             } else {
@@ -867,7 +969,8 @@ impl List {
     }
 
     pub(super) fn set_root_view(&self, graphics: bool, index: u32, address: u64) {
-        self.bind("Set*Root*View", |b, _, _, _| {
+        self.bind("Set*Root*View", |o| {
+            let b = &mut *o.binder;
             let point = if graphics {
                 &mut b.graphics
             } else {
@@ -883,13 +986,13 @@ impl List {
         index: u32,
         handle: D3D12_GPU_DESCRIPTOR_HANDLE,
     ) {
-        self.bind("Set*RootDescriptorTable", |b, _, _, _| {
+        self.bind("Set*RootDescriptorTable", |o| {
             let Binder {
                 compute,
                 graphics: g,
                 heaps,
                 ..
-            } = b;
+            } = &mut *o.binder;
             let point = if graphics { g } else { compute };
             point.set_table(index, handle, heaps)
         });
@@ -906,7 +1009,7 @@ impl List {
             // SAFETY: the caller passes `count` heaps.
             unsafe { std::slice::from_raw_parts(heaps, count as usize) }
         };
-        self.bind("SetDescriptorHeaps", |b, _, _, _| b.set_heaps(heaps));
+        self.bind("SetDescriptorHeaps", |o| o.binder.set_heaps(heaps));
     }
 
     /// Runs `f` on the binding state of the open list outside any
@@ -914,28 +1017,21 @@ impl List {
     pub(crate) fn bind_outside(
         &self,
         what: &str,
-        f: impl FnOnce(&mut Binder, &Core, vk::CommandBuffer, &Pool) -> Result<()>,
+        f: impl FnOnce(&mut Binder, &Held, &Core, vk::CommandBuffer, &Pool) -> Result<()>,
     ) {
         let core = &self.device.core;
-        let mut failed = false;
-        self.record(|_, command, pool| {
-            let mut b = self.binder.lock().unwrap_or_else(|e| e.into_inner());
-            if self.queries.take_disturbed() {
-                b.disturbed();
-            }
-            if let Err(e) = f(&mut b, core, command, pool) {
+        self.record_open(|o| {
+            o.binder.ready = 0;
+            if let Err(e) = f(o.binder, o.held, core, o.command, o.pool) {
                 tracing::warn!(error = %format!("{e:#}"), "{what}: dropped");
-                failed = true;
+                o.fail(E_INVALIDARG);
             }
         });
-        if failed {
-            self.fail(E_INVALIDARG);
-        }
     }
 
     pub(super) fn dispatch(&self, x: u32, y: u32, z: u32) {
-        self.bind_outside("Dispatch", |b, core, cmd, pool| {
-            b.flush(core, cmd, pool, false)?;
+        self.bind_outside("Dispatch", |b, held, core, cmd, pool| {
+            b.flush(held, core, cmd, pool, false)?;
             if x == 0 || y == 0 || z == 0 {
                 return Ok(());
             }
@@ -947,22 +1043,30 @@ impl List {
     }
 
     /// `ClearState`: the list's state as just reset, render targets
-    /// included (an open scope ends with them).
+    /// included (an open scope ends with them). What the command buffer
+    /// has bound is bound again at the next dispatch or draw.
     pub(super) fn clear_state(&self, pso: Ref<ID3D12PipelineState>) {
-        self.bind("ClearState", |b, _, _, _| {
-            // What the command buffer has bound is bound again at the next
-            // dispatch or draw.
-            *b = Binder::new(pso_of(&pso)?);
+        self.bind("ClearState", |o| {
+            o.end_scope();
+            o.textures.targets = Default::default();
+            let initial = match pso.as_ref() {
+                None => None,
+                Some(p) => Some(
+                    o.held
+                        .hold(p)
+                        .context("a pipeline state of another device")?,
+                ),
+            };
+            *o.binder = Binder::new(initial);
             Ok(())
         });
-        self.with_textures(|_, _, _, t| t.targets = Default::default());
     }
 
     /// Changes the draw state.
     pub(super) fn draw_state(&self, f: impl FnOnce(&mut Draw) -> Result<()>) {
-        self.bind("draw state", |b, _, _, _| {
-            b.draw_dirty = true;
-            f(&mut b.draw)
+        self.bind("draw state", |o| {
+            o.binder.draw_dirty = true;
+            f(&mut o.binder.draw)
         });
     }
 
@@ -1008,12 +1112,16 @@ impl List {
     pub(super) fn set_viewports(&self, count: u32, v: *const D3D12_VIEWPORT) {
         self.draw_state(|d| {
             ensure!(!v.is_null() || count == 0, "no viewports");
-            d.viewports = if count == 0 {
-                Vec::new()
-            } else {
+            let n = count as usize;
+            ensure!(
+                n <= VIEWPORTS,
+                "{n} viewports, D3D12 sets at most {VIEWPORTS}"
+            );
+            if n > 0 {
                 // SAFETY: the caller passes `count` viewports.
-                unsafe { std::slice::from_raw_parts(v, count as usize) }.to_vec()
-            };
+                d.viewports[..n].copy_from_slice(unsafe { std::slice::from_raw_parts(v, n) });
+            }
+            d.viewport_count = n;
             Ok(())
         });
     }
@@ -1021,12 +1129,16 @@ impl List {
     pub(super) fn set_scissors(&self, count: u32, r: *const RECT) {
         self.draw_state(|d| {
             ensure!(!r.is_null() || count == 0, "no rectangles");
-            d.scissors = if count == 0 {
-                Vec::new()
-            } else {
+            let n = count as usize;
+            ensure!(
+                n <= VIEWPORTS,
+                "{n} scissor rectangles, D3D12 sets at most {VIEWPORTS}"
+            );
+            if n > 0 {
                 // SAFETY: the caller passes `count` rectangles.
-                unsafe { std::slice::from_raw_parts(r, count as usize) }.to_vec()
-            };
+                d.scissors[..n].copy_from_slice(unsafe { std::slice::from_raw_parts(r, n) });
+            }
+            d.scissor_count = n;
             Ok(())
         });
     }
@@ -1218,26 +1330,26 @@ mod tests {
             param(Visibility::All, view()),
         ]);
         let mut p = Point::default();
-        p.set_root(a.clone());
+        p.set_root(&a);
         p.set_constants(0, 0, &[5, 6]).unwrap();
         p.set_address(1, 0x40).unwrap();
         p.dirty = false;
         // The same root signature again: nothing changes.
-        p.set_root(a.clone());
+        p.set_root(&a);
         assert!(!p.dirty);
         assert_eq!(p.values[0], Value::Constants(vec![5, 6]));
         // Another, even laid out the same: every argument goes.
-        p.set_root(b.clone());
+        p.set_root(&b);
         assert!(p.dirty);
         assert_eq!(p.values, [Value::Unset, Value::Unset]);
-        p.set_root(a);
+        p.set_root(&a);
         assert_eq!(p.values, [Value::Unset, Value::Unset]);
     }
 
     #[test]
     fn a_value_set_again_is_no_change_and_constants_are_set_in_part() {
         let mut p = Point::default();
-        p.set_root(rs(vec![param(Visibility::All, constants(4))]));
+        p.set_root(&rs(vec![param(Visibility::All, constants(4))]));
         p.set_constants(0, 1, &[7, 8]).unwrap();
         assert_eq!(p.values[0], Value::Constants(vec![0, 7, 8, 0]));
         p.dirty = false;
@@ -1254,7 +1366,7 @@ mod tests {
     fn a_table_s_argument_is_the_heap_index_of_its_first_descriptor() {
         let root = Arc::new(RootInfo::new(mvfg(), [0; 32]));
         let mut p = Point::default();
-        p.set_root(root);
+        p.set_root(&root);
         let h = heaps(0x10_0000, 64);
         p.set_table(
             1,
@@ -1299,23 +1411,22 @@ mod tests {
 
     #[test]
     fn a_viewport_of_no_area_draws_nothing_and_every_viewport_has_a_scissor() {
-        let d = Draw {
-            viewports: vec![
-                D3D12_VIEWPORT {
-                    Width: 64.0,
-                    Height: 32.0,
-                    MaxDepth: 1.0,
-                    ..Default::default()
-                },
-                D3D12_VIEWPORT::default(),
-            ],
-            scissors: vec![RECT {
-                left: 0,
-                top: 0,
-                right: 16,
-                bottom: 16,
-            }],
+        let mut d = Draw {
+            viewport_count: 2,
+            scissor_count: 1,
             ..Default::default()
+        };
+        d.viewports[0] = D3D12_VIEWPORT {
+            Width: 64.0,
+            Height: 32.0,
+            MaxDepth: 1.0,
+            ..Default::default()
+        };
+        d.scissors[0] = RECT {
+            left: 0,
+            top: 0,
+            right: 16,
+            bottom: 16,
         };
         let (v, s) = d.viewports_and_scissors();
         assert_eq!((v.len(), s.len()), (2, 2));

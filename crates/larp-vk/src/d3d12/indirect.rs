@@ -575,7 +575,7 @@ impl List {
             return self.fail(E_INVALIDARG);
         }
         let functions = &self.device.draws;
-        self.bind_outside("ExecuteIndirect", |b, core, command, pool| {
+        self.bind_outside("ExecuteIndirect", |b, held, core, command, pool| {
             let device = core.vk.raw();
             let (buffer, from, step) = match count {
                 None => (args.buffer, at, u64::from(stride)),
@@ -612,7 +612,7 @@ impl List {
                     (buffer, offset, 12)
                 }
             };
-            b.flush(core, command, pool, false)?;
+            b.flush(held, core, command, pool, false)?;
             for i in 0..u64::from(max) {
                 // SAFETY: recording outside a scope with a compute pipeline
                 // and all it reads bound; each argument inside its buffer.

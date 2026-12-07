@@ -77,8 +77,6 @@ pub struct Rendering {
 pub struct Textures {
     pub tracker: Tracker,
     pub targets: Targets,
-    /// What the last closed recording leaves ([`layout::join`]).
-    pub(crate) summary: Option<Arc<Summary>>,
     /// Buffers depth conversions go through, kept until the list is reset
     /// (a closed list may run again).
     pub(crate) scratch: Vec<crate::d3d12::convert24::Scratch>,
@@ -89,13 +87,13 @@ impl Textures {
     pub(crate) fn reset(&mut self) {
         self.tracker.clear();
         self.targets = Targets::default();
-        self.summary = None;
         self.scratch.clear();
     }
 
-    /// The list is closed: its summary for the submissions.
-    pub(crate) fn close(&mut self) {
-        self.summary = Some(Arc::new(self.tracker.finish()));
+    /// The list is closed: its summary for the submissions
+    /// ([`layout::join`]).
+    pub(crate) fn close(&mut self) -> Arc<Summary> {
+        Arc::new(self.tracker.finish())
     }
 
     /// Readies the render targets for rendering (moves where a target is

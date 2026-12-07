@@ -22,8 +22,9 @@ const ROUNDS: usize = 7;
 const SIZE: (u32, u32) = (64, 64);
 
 /// Ours without validation, and real D3D12 on the same adapter without
-/// its debug layer.
-fn devices() -> Vec<(Host, ID3D12Device)> {
+/// its debug layer; then ours with the blend states static (each blend a
+/// pipeline of its own, where the device lets them be dynamic), named.
+fn devices() -> Vec<(Host, &'static str, ID3D12Device)> {
     let mut out = Vec::new();
     let ours = match larp_vk::d3d12::create_device(&larp_vk::d3d12::Options::default()) {
         Ok(d) => d,
@@ -49,10 +50,26 @@ fn devices() -> Vec<(Host, ID3D12Device)> {
             })
     };
     match theirs {
-        Some(d) => out.push((Host::D3d12, d)),
+        Some(d) => out.push((Host::D3d12, "D3D12", d)),
         None => eprintln!("skipped on d3d12"),
     }
-    out.push((Host::Vulkan, ours));
+    out.push((Host::Vulkan, "Vulkan", ours));
+    let mut options = larp_vk::d3d12::Options::default();
+    let caps = larp_vk::Instance::new(false)
+        .and_then(|i| i.default_adapter())
+        .map(|a| a.caps);
+    if let Ok(caps) = caps {
+        let mut dynamics = larp_vk::pipeline::Dynamics::of(&caps);
+        if dynamics.blend_enable || dynamics.blend_equation || dynamics.write_mask {
+            dynamics.blend_enable = false;
+            dynamics.blend_equation = false;
+            dynamics.write_mask = false;
+            options.engine.dynamics = Some(dynamics);
+            if let Ok(d) = larp_vk::d3d12::create_device(&options) {
+                out.push((Host::Vulkan, "Vulkan, static blend", d));
+            }
+        }
+    }
     out
 }
 
@@ -153,7 +170,7 @@ fn dispatches(
 #[ignore = "a measurement; run in release with --ignored --nocapture"]
 fn the_cpu_cost_of_a_draw_with_and_without_state_changes() {
     let (vs, ps) = (colored_vs(), colored_ps());
-    for (host, device) in devices() {
+    for (host, name, device) in devices() {
         let rs = ia_root(&device);
         let base = Pso {
             vs: Some(&vs),
@@ -217,12 +234,12 @@ fn the_cpu_cost_of_a_draw_with_and_without_state_changes() {
         });
         let per = |d: Duration| d.as_nanos() as f64 / f64::from(DRAWS);
         eprintln!(
-            "{host:?}: per dispatch, nothing changed {:.0} ns; a root constant changed {:.0} ns",
+            "{name}: per dispatch, nothing changed {:.0} ns; a root constant changed {:.0} ns",
             per(idle),
             per(set)
         );
         eprintln!(
-            "{host:?}: per draw, nothing changed {:.0} ns; blend factor, stencil reference, \
+            "{name}: per draw, nothing changed {:.0} ns; blend factor, stencil reference, \
              vertex buffer and viewport changed {:.0} ns; pipeline, blend factor and vertex \
              buffer changed {:.0} ns",
             per(same),

@@ -47,7 +47,7 @@ use ash::vk::Handle;
 use larp_bind::Stage;
 
 use super::desc::{ComputeDesc, Geometry, GraphicsDesc, LineMode, Shader, StaticSampler};
-use super::dynamic::{DrawValues, Functions, record};
+use super::dynamic::{DrawValues, Functions, States, record, states_of};
 use super::layout::{DescriptorMode, HeapCapacity, Heaps, PipelineLayout, StaticSet};
 use super::split::{Dynamics, Flavour, Hasher, Key, Part, Parts, dynamic_states, split};
 use super::store::{CacheIdentity, Found, Store, StoreCounts};
@@ -576,6 +576,7 @@ impl Engine {
                 kind: Kind::Graphics {
                     linked,
                     desc: Box::new(desc.clone()),
+                    mask: states_of(&states),
                     states,
                 },
             }),
@@ -643,7 +644,7 @@ impl Engine {
             return;
         };
         // SAFETY: the caller's word.
-        unsafe { self.record_states(cmd, desc, states, draw) };
+        unsafe { self.record_states(cmd, desc, states, None, draw) };
     }
 
     /// Sets those of the dynamic states `pipeline` declares that are in
@@ -660,16 +661,27 @@ impl Engine {
         only: &[vk::DynamicState],
         draw: &DrawValues<'_>,
     ) {
+        // SAFETY: the caller's word.
+        unsafe { self.record_dynamic_mask(cmd, pipeline, states_of(only), draw) };
+    }
+
+    /// [`Engine::record_dynamic_only`] of the states whose bits are in
+    /// `only` ([`super::dynamic::state_bit`]).
+    ///
+    /// # Safety
+    /// As [`Engine::record_dynamic`].
+    pub unsafe fn record_dynamic_mask(
+        &self,
+        cmd: vk::CommandBuffer,
+        pipeline: &Pipeline,
+        only: States,
+        draw: &DrawValues<'_>,
+    ) {
         let Kind::Graphics { desc, states, .. } = &pipeline.inner.kind else {
             return;
         };
-        let states: Vec<vk::DynamicState> = states
-            .iter()
-            .copied()
-            .filter(|s| only.contains(s))
-            .collect();
         // SAFETY: the caller's word.
-        unsafe { self.record_states(cmd, desc, &states, draw) };
+        unsafe { self.record_states(cmd, desc, states, Some(only), draw) };
     }
 
     /// # Safety
@@ -679,6 +691,7 @@ impl Engine {
         cmd: vk::CommandBuffer,
         desc: &GraphicsDesc,
         states: &[vk::DynamicState],
+        only: Option<States>,
         draw: &DrawValues<'_>,
     ) {
         let s = &self.shared;
@@ -698,7 +711,7 @@ impl Engine {
         };
         // SAFETY: the caller's word; the engine has every function a state
         // it declares needs.
-        unsafe { record(&f, cmd, desc, states, draw) };
+        unsafe { record(&f, cmd, desc, states, only, draw) };
     }
 
     /// Buffer mode: points sets 0..=7 of `layout` at the heaps: every view
@@ -1631,6 +1644,8 @@ enum Kind {
         linked: Arc<Linked>,
         desc: Box<GraphicsDesc>,
         states: Vec<vk::DynamicState>,
+        /// `states` as bits.
+        mask: States,
     },
     Compute(Owned),
 }
@@ -1702,6 +1717,14 @@ impl Pipeline {
         match &self.inner.kind {
             Kind::Graphics { states, .. } => states,
             Kind::Compute(_) => &[],
+        }
+    }
+
+    /// [`Pipeline::dynamic_states`] as bits ([`super::dynamic::state_bit`]).
+    pub fn dynamic_mask(&self) -> States {
+        match &self.inner.kind {
+            Kind::Graphics { mask, .. } => *mask,
+            Kind::Compute(_) => 0,
         }
     }
 

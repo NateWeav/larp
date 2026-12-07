@@ -38,31 +38,21 @@ impl List {
     /// record, and gives it; `None` where the list is not open (noted for
     /// `Close`, as any call on a closed list).
     pub fn foreign_begin(&self) -> Option<vk::CommandBuffer> {
-        let mut got = None;
-        self.record(|device, command, _| {
-            self.binder
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .interrupt(device, command);
-            all_to_all(device, command);
-            got = Some(command);
-        });
-        got
+        self.record_open(|o| {
+            o.binder.interrupt(o.device, o.command);
+            all_to_all(o.device, o.command);
+            o.command
+        })
     }
 
     /// The foreign commands are done: their writes ordered before the
     /// list's next commands, and the list's bound state taken as gone.
     /// `false` where the list is not open.
     pub fn foreign_end(&self) -> bool {
-        let mut ran = false;
-        self.record(|device, command, _| {
-            all_to_all(device, command);
-            self.binder
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .interrupt(device, command);
-            ran = true;
-        });
-        ran
+        self.record_open(|o| {
+            all_to_all(o.device, o.command);
+            o.binder.interrupt(o.device, o.command);
+        })
+        .is_some()
     }
 }

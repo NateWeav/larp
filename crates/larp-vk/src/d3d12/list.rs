@@ -16,6 +16,17 @@
 //! wrote is seen by the lists after it on its queue and, once a fence
 //! says the work is done, by the CPU (`VK_ACCESS_2_HOST_READ_BIT`).
 //!
+//! **Recording state.** Everything a list keeps while it records (the
+//! command buffer, textures, the rendering scope, the binding state, the
+//! queries, the pipeline states it holds) is one [`ListState`] in an
+//! [`Exclusive`] cell: D3D12 has a list used by one thread at a time, and
+//! the cell lets that thread in without a locked instruction, which a
+//! draw cannot afford (the cell's notes). Each call enters it once. What
+//! a queue reads of a closed list (its command buffer, family and texture
+//! summary) is apart, under a lock of its own taken at `Close` and at
+//! `ExecuteCommandLists`, so a submission from another thread does not
+//! take the list's ownership over.
+//!
 //! Barriers: a buffer needs no layout, so `ResourceBarrier` on buffers
 //! (transition, aliasing, unordered access) is a barrier from all work to
 //! all work, and `Barrier`'s global and buffer barriers are barriers
@@ -33,9 +44,13 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::{Direct3D, Dxgi};
 use windows_core::{ComObject, HRESULT, Interface, Ref, implement};
 
+use crate::d3d12::bind::{Binder, Held};
 use crate::d3d12::core::Core;
 use crate::d3d12::device::Device;
+use crate::d3d12::draw::Scope;
+use crate::d3d12::exclusive::Exclusive;
 use crate::d3d12::object::{Base, device_child, stub};
+use crate::d3d12::query::ListQueryState;
 use crate::d3d12::resource::Resource;
 use crate::d3d12::texwork::Textures;
 use crate::d3d12::transient::Transient;
@@ -226,9 +241,9 @@ struct Recording {
     command: vk::CommandBuffer,
 }
 
-struct ListState {
-    /// The pool and command buffer of the last reset, kept after `Close`
-    /// for the submission.
+/// A list's recording state (the module's notes).
+pub(crate) struct ListState {
+    /// The pool and command buffer of the last reset.
     current: Option<Recording>,
     open: bool,
     /// The first error of the recording, which `Close` answers.
@@ -237,7 +252,48 @@ struct ListState {
     textures: Textures,
     /// The rendering scope draws left open ([`crate::d3d12::draw`]): ended
     /// by every other command before it records.
-    scope: Option<crate::d3d12::draw::Scope>,
+    scope: Option<Scope>,
+    /// Pipeline, root signatures and arguments, heaps, draw state
+    /// ([`crate::d3d12::bind`]).
+    binder: Binder,
+    /// The pipeline states the recording set, held until it is reset.
+    held: Held,
+    /// Queries and labels ([`crate::d3d12::query`]).
+    queries: ListQueryState,
+}
+
+/// What a queue submits of a closed list.
+#[derive(Clone)]
+struct Closed {
+    command: vk::CommandBuffer,
+    family: u32,
+    summary: Arc<crate::d3d12::layout::Summary>,
+}
+
+/// The open list's state as a command records with it.
+pub(crate) struct Open<'a> {
+    pub device: &'a ash::Device,
+    pub command: vk::CommandBuffer,
+    pub pool: &'a Pool,
+    pub textures: &'a mut Textures,
+    pub scope: &'a mut Option<Scope>,
+    pub binder: &'a mut Binder,
+    pub held: &'a mut Held,
+    pub queries: &'a mut ListQueryState,
+    /// The first error of the recording, which `Close` answers.
+    pub error: &'a mut Option<HRESULT>,
+}
+
+impl Open<'_> {
+    /// Ends the rendering scope draws left open, if any.
+    pub fn end_scope(&mut self) {
+        crate::d3d12::draw::end_scope(self.device, self.command, self.textures, self.scope);
+    }
+
+    /// Notes `e` for `Close` (the first error stays).
+    pub fn fail(&mut self, e: HRESULT) {
+        self.error.get_or_insert(e);
+    }
 }
 
 /// `ID3D12GraphicsCommandList`.
@@ -246,12 +302,9 @@ pub struct List {
     pub base: Base,
     pub device: ComObject<Device>,
     pub kind: D3D12_COMMAND_LIST_TYPE,
-    state: Mutex<ListState>,
-    /// Pipeline, root signatures and arguments, heaps, draw state
-    /// ([`crate::d3d12::bind`]).
-    pub(super) binder: Mutex<crate::d3d12::bind::Binder>,
-    /// Queries and labels ([`crate::d3d12::query`]).
-    pub queries: crate::d3d12::query::ListQueries,
+    state: Exclusive<ListState>,
+    /// What the queues submit, once closed.
+    closed: Mutex<Option<Closed>>,
 }
 
 /// A barrier from all work and its writes to all later work, and to the
@@ -411,36 +464,81 @@ impl List {
             base: Base::default(),
             device: device.clone(),
             kind,
-            state: Mutex::new(ListState {
+            state: Exclusive::new(ListState {
                 current: None,
                 open: false,
                 error: None,
                 textures: Textures::default(),
                 scope: None,
+                binder: Binder::default(),
+                held: Held::default(),
+                queries: ListQueryState::default(),
             }),
-            binder: Mutex::default(),
-            queries: Default::default(),
+            closed: Mutex::new(None),
         })
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, ListState> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    fn closed(&self) -> std::sync::MutexGuard<'_, Option<Closed>> {
+        self.closed.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// The closed recording to submit, with the family it is for; `None`
     /// for a list open or never recorded.
     pub fn submission(&self) -> Option<(vk::CommandBuffer, u32)> {
-        let s = self.lock();
-        if s.open {
-            return None;
-        }
-        s.current.as_ref().map(|r| (r.command, r.pool.family))
+        self.closed().as_ref().map(|c| (c.command, c.family))
     }
 
     /// The closed recording's texture layouts ([`crate::d3d12::layout`]),
     /// which a submission joins.
     pub fn texture_summary(&self) -> Option<Arc<crate::d3d12::layout::Summary>> {
-        self.lock().textures.summary.clone()
+        self.closed().as_ref().map(|c| c.summary.clone())
+    }
+
+    /// Runs `f` with the open list's state, the rendering scope left as
+    /// it is (`f` ends it where it records what may not be inside one:
+    /// [`Open::end_scope`]); nothing where the list is not open (D3D12
+    /// removes the device then; here the call is dropped and `Close` says
+    /// so). The one way into the recording state while the list is open:
+    /// the binding state's setters and draws come in here directly, every
+    /// other command through [`List::record_open`].
+    #[inline]
+    pub(crate) fn with_open<R>(&self, f: impl FnOnce(&mut Open<'_>) -> R) -> Option<R> {
+        let mut s = self.state.lock();
+        if !s.open {
+            s.error.get_or_insert(E_FAIL);
+            return None;
+        }
+        let ListState {
+            current,
+            error,
+            textures,
+            scope,
+            binder,
+            held,
+            queries,
+            ..
+        } = &mut *s;
+        let r = current.as_ref().expect("an open list records");
+        Some(f(&mut Open {
+            device: self.device.core.vk.raw(),
+            command: r.command,
+            pool: &r.pool,
+            textures,
+            scope,
+            binder,
+            held,
+            queries,
+            error,
+        }))
+    }
+
+    /// [`List::with_open`] outside any rendering scope (an open one is
+    /// ended first: [`crate::d3d12::draw`]).
+    pub(crate) fn record_open<R>(&self, f: impl FnOnce(&mut Open<'_>) -> R) -> Option<R> {
+        self.with_open(|o| {
+            o.end_scope();
+            f(o)
+        })
     }
 
     /// Runs `f` with the open command buffer, its pool and the list's
@@ -450,60 +548,17 @@ impl List {
         &self,
         f: impl FnOnce(&ash::Device, vk::CommandBuffer, &Pool, &mut Textures),
     ) {
-        self.with_scope(|device, command, pool, textures, scope| {
-            crate::d3d12::draw::end_scope(device, command, textures, scope);
-            f(device, command, pool, textures)
-        });
+        self.record_open(|o| f(o.device, o.command, o.pool, o.textures));
     }
 
-    /// Records with the open command buffer, outside any rendering scope
-    /// (an open one is ended first: [`crate::d3d12::draw`]): nothing where
-    /// the list is not open (D3D12 removes the device then; here the call
-    /// is dropped and `Close` says so). With [`List::with_textures`], the
-    /// one way commands other than draws reach the command buffer.
+    /// Records with the open command buffer, outside any rendering scope:
+    /// [`List::record_open`] for what needs none of the list's state.
     pub(crate) fn record(&self, f: impl FnOnce(&ash::Device, vk::CommandBuffer, &Pool)) {
-        self.with_scope(|device, command, pool, textures, scope| {
-            crate::d3d12::draw::end_scope(device, command, textures, scope);
-            f(device, command, pool)
-        });
-    }
-
-    /// Runs `f` with the open command buffer and the rendering scope left
-    /// as it is: for what records nothing (the binding state's setters)
-    /// and for draws, which keep a scope open or begin one.
-    pub(crate) fn with_scope(
-        &self,
-        f: impl FnOnce(
-            &ash::Device,
-            vk::CommandBuffer,
-            &Pool,
-            &mut Textures,
-            &mut Option<crate::d3d12::draw::Scope>,
-        ),
-    ) {
-        let mut s = self.lock();
-        if !s.open {
-            s.error.get_or_insert(E_FAIL);
-            return;
-        }
-        let ListState {
-            current,
-            textures,
-            scope,
-            ..
-        } = &mut *s;
-        let r = current.as_ref().expect("an open list records");
-        f(
-            self.device.core.vk.raw(),
-            r.command,
-            &r.pool,
-            textures,
-            scope,
-        );
+        self.record_open(|o| f(o.device, o.command, o.pool));
     }
 
     pub(crate) fn fail(&self, e: HRESULT) {
-        self.lock().error.get_or_insert(e);
+        self.state.lock().error.get_or_insert(e);
     }
 
     /// `Reset`: opens the list on `allocator`, whose type must be the
@@ -520,11 +575,12 @@ impl List {
         if allocator.kind != self.kind {
             return Err(E_INVALIDARG.into());
         }
-        let mut s = self.lock();
+        let mut s = self.state.lock();
         if s.open {
             return Err(E_FAIL.into());
         }
         let command = allocator.pool.begin()?;
+        *self.closed() = None;
         s.current = Some(Recording {
             pool: allocator.pool.clone(),
             command,
@@ -533,35 +589,33 @@ impl List {
         s.error = None;
         s.textures.reset();
         s.scope = None;
-        let initial = state.as_ref().and_then(crate::d3d12::pso::of);
-        *self.binder.lock().unwrap_or_else(|e| e.into_inner()) =
-            crate::d3d12::bind::Binder::new(initial);
-        self.queries.reset();
+        s.held.clear();
+        let initial = state.as_ref().and_then(|p| s.held.hold(p));
+        s.binder = Binder::new(initial);
+        s.queries = ListQueryState::default();
         Ok(())
     }
 
     /// `Close`: ends the recording with the barrier every list ends with
     /// (the module's notes). The first error of the recording, if any.
     fn close(&self) -> windows_core::Result<()> {
-        let mut s = self.lock();
+        let mut s = self.state.lock();
         if !s.open {
             return Err(E_FAIL.into());
         }
         s.open = false;
         let device = self.device.core.vk.raw();
-        {
-            let ListState {
-                current,
-                textures,
-                scope,
-                ..
-            } = &mut *s;
-            let r = current.as_ref().expect("an open list records");
-            crate::d3d12::draw::end_scope(device, r.command, textures, scope);
-        }
-        s.textures.close();
-        let r = s.current.as_ref().expect("an open list records");
-        self.queries.close(&self.device.core.vk, r.command);
+        let ListState {
+            current,
+            textures,
+            scope,
+            queries,
+            ..
+        } = &mut *s;
+        let r = current.as_ref().expect("an open list records");
+        crate::d3d12::draw::end_scope(device, r.command, textures, scope);
+        let summary = textures.close();
+        queries.close(&self.device.core.vk, r.command);
         full_barrier(device, r.command, true);
         // SAFETY: recording, its pool held by this list's recording.
         let ended = unsafe { device.end_command_buffer(r.command) };
@@ -569,6 +623,11 @@ impl List {
         if let Err(e) = ended {
             return Err(self.device.core.failed(e).into());
         }
+        *self.closed() = Some(Closed {
+            command: r.command,
+            family: r.pool.family,
+            summary,
+        });
         match s.error.take() {
             Some(e) => Err(e.into()),
             None => Ok(()),
@@ -739,7 +798,7 @@ fn buffer_of<'a>(resource: &'a Ref<'_, ID3D12Resource>) -> Option<&'a Resource> 
 
 impl Drop for List {
     fn drop(&mut self) {
-        let s = self.state.get_mut().unwrap_or_else(|e| e.into_inner());
+        let s = self.state.get_mut();
         if s.open
             && let Some(r) = &s.current
         {
