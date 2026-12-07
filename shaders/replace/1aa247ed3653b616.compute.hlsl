@@ -39,13 +39,16 @@
 // views' shifts (t253), as the translation.
 
 #include "view_heap_layout.hlsli"
+#include "larp_bindings.hlsli"
 
 #define P precise
 
-cbuffer UserData : register(b0, space0) { uint4 ud[2]; };
-
-ByteAddressBuffer table_lists : register(t252, space1);
-ByteAddressBuffer view_shifts : register(t253, space1);
+// The bindings: by register on D3D12, as larp-bind lays them out on the Vulkan host (larp_bindings.hlsli).
+#define BINDINGS(X) \
+    X(USER, UserData, uint4, ud, 2) \
+    X(SRV_TABLE, ByteAddressBuffer, table_lists, 252) \
+    X(SRV, ByteAddressBuffer, view_shifts, 253)
+LARP_BINDINGS(BINDINGS)
 
 static const uint MAX_BYTE = 2147483584u;
 static const uint MAX_ELEMENT = 134217727u;
@@ -210,7 +213,7 @@ void main(uint3 gid : SV_GroupID, uint idx : SV_GroupIndex)
     entries[min(slot, MAX_ELEMENT)] = asfloat((y << 19u) | (x << 3u)).xxxx;
 
     // 0x79c: the tile's bit in the output mask.
-    RWTexture2D<uint> out_mask = ResourceDescriptorHeap[min(tbl_b(0xa0u), NULL_SLOT)];
+    RWTexture2D<uint> out_mask = LARP_HEAP_R32UI(RWTexture2D, min(tbl_b(0xa0u), NULL_SLOT));
     uint was;
     InterlockedOr(out_mask[uint2(x >> 3u, y >> 2u)], bit, was);
 }

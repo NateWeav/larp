@@ -107,23 +107,25 @@
 // Names are the decompile's; what the title calls the values is not known.
 
 #include "view_heap_layout.hlsli"
+#include "larp_bindings.hlsli"
 
 static uint _235;
 
 static const uint _75[74] = { 0u, 2u, 1u, 3u, 0u, 0u, 0u, 1056964608u, 0u, 0u, 0u, 1056964608u, 0u, 0u, 0u, 1056964608u, 1056964608u, 1056964608u, 0u, 1056964608u, 0u, 1056964608u, 0u, 1056964608u, 1056964608u, 1056964608u, 1056964608u, 1056964608u, 0u, 0u, 0u, 3212902400u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u };
 
-cbuffer UserData : register(b0, space0) { uint4 ud[2]; };   // ud[1].x table 0, .y table 1, .w Other(260)
-
-ByteAddressBuffer table_lists : register(t252, space1);
-ByteAddressBuffer view_shifts : register(t253, space1);
-
-SamplerState samp0 : register(s0, space0);
-SamplerState samp1 : register(s1, space0);
-SamplerState samp2 : register(s2, space0);
-SamplerState samp3 : register(s3, space0);
-SamplerState samp4 : register(s4, space0);
-SamplerState samp5 : register(s5, space0);
-SamplerComparisonState samp6 : register(s6, space0);
+// The bindings: by register on D3D12, as larp-bind lays them out on the Vulkan host (larp_bindings.hlsli).
+#define BINDINGS(X) \
+    X(USER, UserData, uint4, ud, 2) /* ud[1].x table 0, .y table 1, .w Other(260) */ \
+    X(SRV_TABLE, ByteAddressBuffer, table_lists, 252) \
+    X(SRV, ByteAddressBuffer, view_shifts, 253) \
+    X(SAMPLER, SamplerState, samp0, 0) \
+    X(SAMPLER, SamplerState, samp1, 1) \
+    X(SAMPLER, SamplerState, samp2, 2) \
+    X(SAMPLER, SamplerState, samp3, 3) \
+    X(SAMPLER, SamplerState, samp4, 4) \
+    X(SAMPLER, SamplerState, samp5, 5) \
+    X(SAMPLER, SamplerComparisonState, samp6, 6)
+LARP_BINDINGS(BINDINGS)
 
 ByteAddressBuffer heap_bab(uint i) { ByteAddressBuffer r = ResourceDescriptorHeap[i]; return r; }
 Buffer<float4> heap_buf(uint i) { Buffer<float4> r = ResourceDescriptorHeap[i]; return r; }

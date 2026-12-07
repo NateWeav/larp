@@ -22,6 +22,7 @@ larp-shader.workspace = true
 # and Anti-Lag 2 on it (`crate::ffx`, `crate::fsr`, `crate::fsrfg`,
 # `crate::reflex`).
 larp-vk.workspace = true
+# The layout a SPIR-V replacement is laid out by (`shader_replace`).
 larp-bind.workspace = true
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_WinTrust", "Win32_Security_Cryptography", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Performance", "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading"] }
 windows = { workspace = true, features = [

@@ -206,8 +206,10 @@ fn run_inner(
     list: bool,
     jobs: Option<usize>,
 ) -> Result<()> {
-    // As the layer does, with our replacements (`shader_replace`).
-    shader_replace::open().map_err(anyhow::Error::msg)?;
+    // As the layer does, with our replacements (`shader_replace`): the
+    // SPIR-V ones for a SPIR-V translation.
+    let code = if SPIRV.get().is_some() { shader_replace::Code::Spirv } else { shader_replace::Code::Dxil };
+    shader_replace::open_for(code).map_err(anyhow::Error::msg)?;
     // `LARP_HOST_MAX_WAVE=32`: translate as for a host whose waves have
     // at most 32 lanes (as the runtime does on such a card).
     if let Some(n) = std::env::var("LARP_HOST_MAX_WAVE").ok().and_then(|v| v.parse().ok()) {
@@ -547,9 +549,7 @@ fn translate_program(
                         }
                         // As the layer does, our own code in place of
                         // the translation's; the checks below are then of it.
-                        // (No replacements for SPIR-V: they are DXIL.)
                         let replaced = shader_replace::stage_name(shader.stage)
-                            .filter(|_| shader.spirv().is_none())
                             .and_then(|stage| shader_replace::apply(hash, stage, &mut shader));
                         if let Some(file) = replaced {
                             t.replaced += 1;
@@ -576,13 +576,13 @@ fn translate_program(
         }
     }
     if !emitted
-        && SPIRV.get().is_none()
         && let Some(stage) = shader_replace::stage_name(p.stage)
     {
-        // As the layer does: a replacement with an interface of its own made from the layout.
-        let replaced = shader_replace::without_translation(hash, stage, p).and_then(|mut shader| {
-            shader_replace::apply(hash, stage, &mut shader).map(|file| (shader, file))
-        });
+        // As the layer does: a replacement with an interface of its own made from the layout, or a SPIR-V one
+        // with its program's DXIL translation's.
+        let replaced = shader_replace::without_translation(hash, stage, p)
+            .or_else(|| shader_replace::spirv_without_its_translation(hash, stage, container.raw))
+            .and_then(|mut shader| shader_replace::apply(hash, stage, &mut shader).map(|file| (shader, file)));
         match replaced {
             Some((shader, file)) => {
                 t.replaced += 1;

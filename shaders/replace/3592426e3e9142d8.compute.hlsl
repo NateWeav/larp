@@ -197,24 +197,24 @@
 //   +48.
 
 #include "view_heap_layout.hlsli"
+#include "larp_bindings.hlsli"
 
 static uint _571;
 
-ByteAddressBuffer table_lists : register(t252, space1);
-ByteAddressBuffer view_shifts : register(t253, space1);
-ByteAddressBuffer view_strides : register(t255, space1);
-cbuffer _58_60 : register(b0, space0)
-{
-    float4 _60_m0[5] : packoffset(c0);
-};
-
-// The host top level of structure view 0 (table at root parameter 1, dword 32; sites 1, 4, 5).
-uniform RaytracingAccelerationStructure _48 : register(t248, space1);
-// The host top level of structure view 1 (table at root parameter 1, dword 16; sites 2, 3, 6, 8).
-uniform RaytracingAccelerationStructure _49 : register(t249, space1);
-// The host top level of structure view 2 (table at root parameter 1, dword 48; site 7).
-uniform RaytracingAccelerationStructure _54 : register(t250, space1);
-SamplerState _63 : register(s0, space0);
+// The bindings: by register on D3D12, as larp-bind lays them out on the Vulkan host (larp_bindings.hlsli).
+#define BINDINGS(X) \
+    X(SRV_TABLE, ByteAddressBuffer, table_lists, 252) \
+    X(SRV, ByteAddressBuffer, view_shifts, 253) \
+    X(SRV, ByteAddressBuffer, view_strides, 255) \
+    X(USER_PACKED, _58_60, float4, _60_m0, 5) \
+    /* The host top level of structure view 0 (table at root parameter 1, dword 32; sites 1, 4, 5). */ \
+    X(STRUCTURE, uniform RaytracingAccelerationStructure, _48, 248) \
+    /* The host top level of structure view 1 (table at root parameter 1, dword 16; sites 2, 3, 6, 8). */ \
+    X(STRUCTURE, uniform RaytracingAccelerationStructure, _49, 249) \
+    /* The host top level of structure view 2 (table at root parameter 1, dword 48; site 7). */ \
+    X(STRUCTURE, uniform RaytracingAccelerationStructure, _54, 250) \
+    X(SAMPLER, SamplerState, _63, 0)
+LARP_BINDINGS(BINDINGS)
 
 // The views the code takes from the view heap by index, typed as the translation's handles.
 Buffer<float4> heap_Buffer_float4(uint i) { Buffer<float4> r = ResourceDescriptorHeap[i]; return r; }
@@ -246,7 +246,7 @@ static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> _6502;
 uint spvTextureSize(Texture1D<float4> Tex, uint Level, out uint Param)
 {
     uint ret;
-    Tex.GetDimensions(Level, ret.x, Param);
+    Tex.GetDimensions(Level, ret, Param);
     return ret;
 }
 

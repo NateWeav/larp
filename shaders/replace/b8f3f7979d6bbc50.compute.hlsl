@@ -104,11 +104,14 @@
 // - The bounds kept above, for want of a bound in the listing.
 
 #include "view_heap_layout.hlsli"
+#include "larp_bindings.hlsli"
 
-cbuffer UserData : register(b0, space0) { uint4 ud[2]; };   // ud[1].x table 0 (dword 4), .y table 1 (dword 5), .z Other(260)
-
-ByteAddressBuffer table_lists : register(t252, space1);
-ByteAddressBuffer view_shifts : register(t253, space1);
+// The bindings: by register on D3D12, as larp-bind lays them out on the Vulkan host (larp_bindings.hlsli).
+#define BINDINGS(X) \
+    X(USER, UserData, uint4, ud, 2) /* ud[1].x table 0 (dword 4), .y table 1 (dword 5), .z Other(260) */ \
+    X(SRV_TABLE, ByteAddressBuffer, table_lists, 252) \
+    X(SRV, ByteAddressBuffer, view_shifts, 253)
+LARP_BINDINGS(BINDINGS)
 
 static const uint MAX_BYTE = 2147483584u;
 static const uint MAX_ELEMENT = 134217727u;

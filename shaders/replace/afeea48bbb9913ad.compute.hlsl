@@ -31,6 +31,7 @@
 // The rest is the translation as it came: every name is a number of the decompile.
 
 #include "view_heap_layout.hlsli"
+#include "larp_bindings.hlsli"
 
 static uint _15107;
 static bool _15120;
@@ -40,7 +41,22 @@ struct BindlessCBV_1_1_1
     float4 _m0[4096];
 };
 
-ByteAddressBuffer _39 : register(t252, space1);
+// The bindings: by register on D3D12, as larp-bind lays them out on the Vulkan host (larp_bindings.hlsli).
+#define BINDINGS(X) \
+    X(SRV_TABLE, ByteAddressBuffer, _39, 252) \
+    /* The host top levels of the structure views the three sites trace */ \
+    /* (afeea48bbb9913ad.compute.views): view C (table slot 1 +0xA0), P (+0x60), Q (+0x20). */ \
+    X(STRUCTURE, RaytracingAccelerationStructure, scene_c, 248) \
+    X(STRUCTURE, RaytracingAccelerationStructure, scene_p, 249) \
+    X(STRUCTURE, RaytracingAccelerationStructure, scene_q, 250) \
+    /* The bytes (0, 4, 8 or 12) by which the raw view at each host view heap slot begins before the */ \
+    /* console's view (larp_shader::emit::SLOT_SHIFTS, t253 space1): added to every byte offset through a */ \
+    /* view from the heap, except where the sum passes 2^32, as the translation does. */ \
+    X(SRV, ByteAddressBuffer, view_shifts, 253) \
+    X(USER_PACKED, _50_52, float4, _52_m0, 4) \
+    X(SAMPLER, SamplerState, _55, 0) \
+    X(SAMPLER, SamplerState, _56, 1)
+LARP_BINDINGS(BINDINGS)
 // A table's constant view, by its dword of the table's list (t252): with the top bit set its constants lie in
 // the heap view (the raw view of the title's graphics heap as the card reads it in place, at the view heap
 // slot after the null slot that ends the title's slots) at the offset in its low 28 bits times 16; otherwise
@@ -53,27 +69,10 @@ float4 table_cbv(uint e, uint row)
 }
 RWBuffer<float4> heap_rwbuf(uint i) { RWBuffer<float4> r = ResourceDescriptorHeap[i]; return r; }
 RWTexture2D<float4> heap_rwtex2d(uint i) { RWTexture2D<float4> r = ResourceDescriptorHeap[i]; return r; }
-// The host top levels of the structure views the three sites trace
-// (afeea48bbb9913ad.compute.views): view C (table slot 1 +0xA0), P (+0x60), Q (+0x20).
-RaytracingAccelerationStructure scene_c : register(t248, space1);
-RaytracingAccelerationStructure scene_p : register(t249, space1);
-RaytracingAccelerationStructure scene_q : register(t250, space1);
 
-// The bytes (0, 4, 8 or 12) by which the raw view at each host view heap slot begins before the
-// console's view (larp_shader::emit::SLOT_SHIFTS, t253 space1): added to every byte offset through a
-// view from the heap, except where the sum passes 2^32, as the translation does.
-ByteAddressBuffer view_shifts : register(t253, space1);
 uint shifted(uint slot, uint off) { uint s = view_shifts.Load<uint>(min(slot, 2097151u) * 4); uint b = off + s; return b < s ? off : b; }
 ByteAddressBuffer heap_srv_raw(uint i) { ByteAddressBuffer r = ResourceDescriptorHeap[i]; return r; }
 Texture2D<float4> heap_tex2d(uint i) { Texture2D<float4> r = ResourceDescriptorHeap[i]; return r; }
-
-cbuffer _50_52 : register(b0, space0)
-{
-    float4 _52_m0[4] : packoffset(c0);
-};
-
-SamplerState _55 : register(s0, space0);
-SamplerState _56 : register(s1, space0);
 
 static uint3 gl_WorkGroupID;
 static uint gl_LocalInvocationIndex;

@@ -76,24 +76,22 @@
 // site 3; how often the console's cap is reached for these rays.
 
 #include "view_heap_layout.hlsli"
+#include "larp_bindings.hlsli"
 
 static uint _743;
 static bool _16628;
 
-ByteAddressBuffer table_lists : register(t252, space1);
-ByteAddressBuffer view_shifts : register(t253, space1);
-cbuffer _48_50 : register(b0, space0)
-{
-    float4 _50_m0[3] : packoffset(c0);
-};
-
-
-// The host top level of structure view 0 (the table at root parameter 1, dword 16; sites 1 and 3).
-RaytracingAccelerationStructure scene0 : register(t248, space1);
-// The host top level of structure view 1 (the table at root parameter 1, dword 8; sites 2 and 4).
-RaytracingAccelerationStructure scene1 : register(t249, space1);
-
-SamplerState _53 : register(s0, space0);
+// The bindings: by register on D3D12, as larp-bind lays them out on the Vulkan host (larp_bindings.hlsli).
+#define BINDINGS(X) \
+    X(SRV_TABLE, ByteAddressBuffer, table_lists, 252) \
+    X(SRV, ByteAddressBuffer, view_shifts, 253) \
+    X(USER_PACKED, _48_50, float4, _50_m0, 3) \
+    /* The host top level of structure view 0 (the table at root parameter 1, dword 16; sites 1 and 3). */ \
+    X(STRUCTURE, RaytracingAccelerationStructure, scene0, 248) \
+    /* The host top level of structure view 1 (the table at root parameter 1, dword 8; sites 2 and 4). */ \
+    X(STRUCTURE, RaytracingAccelerationStructure, scene1, 249) \
+    X(SAMPLER, SamplerState, _53, 0)
+LARP_BINDINGS(BINDINGS)
 
 Buffer<float4> heap_Buffer_float4(uint i) { Buffer<float4> r = ResourceDescriptorHeap[i]; return r; }
 ByteAddressBuffer heap_ByteAddressBuffer(uint i) { ByteAddressBuffer r = ResourceDescriptorHeap[i]; return r; }

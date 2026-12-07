@@ -35,6 +35,7 @@
 // The rest is the translation as it came: every name is a number of the decompile.
 
 #include "view_heap_layout.hlsli"
+#include "larp_bindings.hlsli"
 
 static bool _10055;
 static uint _10291;
@@ -44,23 +45,25 @@ struct BindlessCBV_1_1_1
     float4 _m0[4096];
 };
 
-ByteAddressBuffer _35 : register(t252, space1);
-ByteAddressBuffer _43 : register(t255, space1);
-cbuffer _50_52 : register(b0, space0)
-{
-    float4 _52_m0[4] : packoffset(c0);
-};
+// The bindings: by register on D3D12, as larp-bind lays them out on the Vulkan host (larp_bindings.hlsli).
+#define BINDINGS(X) \
+    X(SRV_TABLE, ByteAddressBuffer, _35, 252) \
+    X(SRV, ByteAddressBuffer, _43, 255) \
+    X(USER_PACKED, _50_52, float4, _52_m0, 4) \
+    X(SAMPLER, SamplerState, _55, 0) \
+    X(SAMPLER, SamplerState, _56, 1) \
+    X(SAMPLER, SamplerState, _57, 2) \
+    /* The view heap, directly indexed (README "Descriptors"), with the view types the translation's */ \
+    /* handles have; *_nu: the index differs between lanes (NonUniformResourceIndex). */ \
+    /* The bytes (0, 4, 8 or 12) by which the raw view at each host view heap slot begins before the */ \
+    /* console's view (larp_shader::emit::SLOT_SHIFTS, t253 space1): added to every byte offset through a */ \
+    /* view from the heap, except where the sum passes 2^32, as the translation does. */ \
+    X(SRV, ByteAddressBuffer, view_shifts, 253) \
+    /* The host top level of the structure view this program traces (caf96a3229145fa6.compute.views): */ \
+    /* view 0, table root parameter 1 +0x60 (console s_load_dwordx4 at 0x227C). */ \
+    X(STRUCTURE, RaytracingAccelerationStructure, scene, 248)
+LARP_BINDINGS(BINDINGS)
 
-SamplerState _55 : register(s0, space0);
-SamplerState _56 : register(s1, space0);
-SamplerState _57 : register(s2, space0);
-
-// The view heap, directly indexed (README "Descriptors"), with the view types the translation's
-// handles have; *_nu: the index differs between lanes (NonUniformResourceIndex).
-// The bytes (0, 4, 8 or 12) by which the raw view at each host view heap slot begins before the
-// console's view (larp_shader::emit::SLOT_SHIFTS, t253 space1): added to every byte offset through a
-// view from the heap, except where the sum passes 2^32, as the translation does.
-ByteAddressBuffer view_shifts : register(t253, space1);
 uint shifted(uint slot, uint off) { uint s = view_shifts.Load<uint>(min(slot, 2097151u) * 4); uint b = off + s; return b < s ? off : b; }
 ByteAddressBuffer heap_srv_raw(uint i) { ByteAddressBuffer r = ResourceDescriptorHeap[i]; return r; }
 ByteAddressBuffer heap_srv_raw_nu(uint i) { ByteAddressBuffer r = ResourceDescriptorHeap[NonUniformResourceIndex(i)]; return r; }
@@ -87,10 +90,6 @@ struct SPIRV_Cross_Input
 {
     uint3 gl_WorkGroupID : SV_GroupID;
 };
-
-// The host top level of the structure view this program traces (caf96a3229145fa6.compute.views):
-// view 0, table root parameter 1 +0x60 (console s_load_dwordx4 at 0x227C).
-RaytracingAccelerationStructure scene : register(t248, space1);
 
 // Group-shared memory: words 1024 to 1026 are the translation's exchange between the console wave's
 // two halves; the walk's stack, which used the words below them, is gone.

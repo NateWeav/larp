@@ -51,18 +51,20 @@
 // translation as here); only lane 0's code uses what it reads.
 
 #include "view_heap_layout.hlsli"
+#include "larp_bindings.hlsli"
 
 static uint _1338;
 static bool _7550;
 
-ByteAddressBuffer table_lists : register(t252, space1);
-ByteAddressBuffer view_shifts : register(t253, space1);
-cbuffer _56_58 : register(b0, space0)
-{
-    float4 _58_m0[3] : packoffset(c0);
-};
-
-SamplerState _61 : register(s0, space0);
+// The bindings: by register on D3D12, as larp-bind lays them out on the Vulkan host (larp_bindings.hlsli).
+#define BINDINGS(X) \
+    X(SRV_TABLE, ByteAddressBuffer, table_lists, 252) \
+    X(SRV, ByteAddressBuffer, view_shifts, 253) \
+    X(USER_PACKED, _56_58, float4, _58_m0, 3) \
+    X(SAMPLER, SamplerState, _61, 0) \
+    /* The host top level of structure view 0 (table at root parameter 1, dword 24: console slot 1 +0x60; site 1). */ \
+    X(STRUCTURE, RaytracingAccelerationStructure, _scene0, 248)
+LARP_BINDINGS(BINDINGS)
 
 // The views the code takes from the view heap by index, typed as the translation's handles.
 Buffer<float4> heap_Buffer_float4(uint i) { Buffer<float4> r = ResourceDescriptorHeap[i]; return r; }
@@ -72,8 +74,6 @@ RWByteAddressBuffer heap_RWByteAddressBuffer(uint i) { RWByteAddressBuffer r = R
 RWTexture2D<float4> heap_RWTexture2D_float4(uint i) { RWTexture2D<float4> r = ResourceDescriptorHeap[i]; return r; }
 Texture2D<float4> heap_Texture2D_float4(uint i) { Texture2D<float4> r = ResourceDescriptorHeap[i]; return r; }
 
-// The host top level of structure view 0 (table at root parameter 1, dword 24: console slot 1 +0x60; site 1).
-RaytracingAccelerationStructure _scene0 : register(t248, space1);
 static RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> _q1;
 
 // The translator's guard of a substituted site: no NaN among t min, t max, origin and direction, and

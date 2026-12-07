@@ -356,6 +356,7 @@ dependencies = [
  "blake3",
  "clap",
  "iced-x86",
+ "larp-bind",
  "larp-core",
  "larp-game",
  "larp-hle",
