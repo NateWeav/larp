@@ -115,15 +115,17 @@
 // Names are the decompile's; what the title calls the values is not known.
 
 #include "view_heap_layout.hlsli"
+#include "larp_bindings.hlsli"
 
-cbuffer UserData : register(b0, space0) { uint4 ud[3]; };   // ud[2].x table A (dword 8), .y table B (dword 9)
-
-ByteAddressBuffer _9 : register(t252, space1);    // the tables' lists of view slots
-ByteAddressBuffer _10 : register(t253, space1);   // per slot, the raw view's shift
-
-SamplerState _12 : register(s0, space0);
-SamplerState _13 : register(s1, space0);
-SamplerState _14 : register(s2, space0);
+// The bindings: by register on D3D12, as larp-bind lays them out on the Vulkan host (larp_bindings.hlsli).
+#define BINDINGS(X) \
+    X(USER, UserData, uint4, ud, 3) /* ud[2].x table A (dword 8), .y table B (dword 9) */ \
+    X(SRV_TABLE, ByteAddressBuffer, _9, 252) /* the tables' lists of view slots */ \
+    X(SRV, ByteAddressBuffer, _10, 253) /* per slot, the raw view's shift */ \
+    X(SAMPLER, SamplerState, _12, 0) \
+    X(SAMPLER, SamplerState, _13, 1) \
+    X(SAMPLER, SamplerState, _14, 2)
+LARP_BINDINGS(BINDINGS)
 
 ByteAddressBuffer heap_bab(uint i) { ByteAddressBuffer r = ResourceDescriptorHeap[i]; return r; }
 // A row (16 bytes) and a dword of the constant view cb at byte off, as the translation reads them.
@@ -147,8 +149,8 @@ static float4 SV_Target;
 struct SPIRV_Cross_Input
 {
     float4 gl_FragCoord : SV_Position;
-    float4 TEXCOORD : TEXCOORD0;
-    float TEXCOORD_1 : TEXCOORD1;
+    LARP_LOCATION(1) float4 TEXCOORD : TEXCOORD0;
+    LARP_LOCATION(2) float TEXCOORD_1 : TEXCOORD1;
 };
 
 struct SPIRV_Cross_Output

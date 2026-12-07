@@ -73,25 +73,26 @@
 // only in arms the candidate does not take (the compiled body does not depend on them).
 
 #include "view_heap_layout.hlsli"
+#include "larp_bindings.hlsli"
 
 static uint _738;
 
-ByteAddressBuffer table_lists : register(t252, space1);
-ByteAddressBuffer view_shifts : register(t253, space1);
-// The host top levels of the structure views (the table at root parameter 1: +0x00 sites 1 and 3, +0x20 site 2,
-// +0x80 sites 4 and 5).
-RaytracingAccelerationStructure scene0 : register(t248, space1);
-RaytracingAccelerationStructure scene1 : register(t249, space1);
-RaytracingAccelerationStructure scene2 : register(t250, space1);
+// The bindings: by register on D3D12, as larp-bind lays them out on the Vulkan host (larp_bindings.hlsli).
+#define BINDINGS(X) \
+    X(SRV_TABLE, ByteAddressBuffer, table_lists, 252) \
+    X(SRV, ByteAddressBuffer, view_shifts, 253) \
+    /* The host top levels of the structure views (the table at root parameter 1: +0x00 sites 1 and 3, +0x20 site 2, */ \
+    /* +0x80 sites 4 and 5). */ \
+    X(STRUCTURE, RaytracingAccelerationStructure, scene0, 248) \
+    X(STRUCTURE, RaytracingAccelerationStructure, scene1, 249) \
+    X(STRUCTURE, RaytracingAccelerationStructure, scene2, 250) \
+    X(USER_PACKED, _44_46, float4, _46_m0, 4)
+LARP_BINDINGS(BINDINGS)
 // The committed hit of site 2, or of site 3 where it ran, whose pointers the code after site 3 loads through.
 static uint rq23_contribution;
 static uint rq23_geometry;
 static uint rq23_instance_index;
 static uint rq23_primitive;
-cbuffer _44_46 : register(b0, space0)
-{
-    float4 _46_m0[4] : packoffset(c0);
-};
 
 
 // The views the code takes from the view heap by index, typed as the translation's handles.

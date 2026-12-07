@@ -89,17 +89,20 @@
 // - What the items are (lights, volumes, decals) and what the two tests stand for is not read here.
 
 #include "view_heap_layout.hlsli"
+#include "larp_bindings.hlsli"
 
-cbuffer UserData : register(b0, space0) { uint4 ud[3]; };   // ud[2].x table A (dword 8), .y table B (dword 9)
-
-ByteAddressBuffer _27 : register(t252, space1);   // the tables' lists of view slots
-ByteAddressBuffer _31 : register(t253, space1);   // per slot, the raw view's shift
+// The bindings: by register on D3D12, as larp-bind lays them out on the Vulkan host (larp_bindings.hlsli).
+#define BINDINGS(X) \
+    X(USER, UserData, uint4, ud, 3) /* ud[2].x table A (dword 8), .y table B (dword 9) */ \
+    X(SRV_TABLE, ByteAddressBuffer, _27, 252) /* the tables' lists of view slots */ \
+    X(SRV, ByteAddressBuffer, _31, 253) /* per slot, the raw view's shift */
+LARP_BINDINGS(BINDINGS)
 
 ByteAddressBuffer heap_bab(uint i) { ByteAddressBuffer r = ResourceDescriptorHeap[i]; return r; }
 Texture2D<float4> heap_tex2d(uint i) { Texture2D<float4> r = ResourceDescriptorHeap[i]; return r; }
 // The translation's image atomics (atomicBinOp OR, its result not read) through the view at heap slot i.
-void or_tex3d(uint i, uint3 c, uint v) { RWTexture3D<uint> t = ResourceDescriptorHeap[i]; uint o; InterlockedOr(t[c], v, o); }
-void or_tex2d(uint i, uint2 c, uint v) { RWTexture2D<uint> t = ResourceDescriptorHeap[i]; uint o; InterlockedOr(t[c], v, o); }
+void or_tex3d(uint i, uint3 c, uint v) { RWTexture3D<uint> t = LARP_HEAP_R32UI(RWTexture3D, i); uint o; InterlockedOr(t[c], v, o); }
+void or_tex2d(uint i, uint2 c, uint v) { RWTexture2D<uint> t = LARP_HEAP_R32UI(RWTexture2D, i); uint o; InterlockedOr(t[c], v, o); }
 
 // The console's v_max_f32 of 0 and x as the translation gives it: +0 for +-0 and a NaN, x above 0.
 float max_zero(float x) { return x > 0.0f ? x : 0.0f; }
@@ -112,7 +115,7 @@ static uint TEXCOORD_3;
 struct SPIRV_Cross_Input
 {
     noperspective float4 gl_FragCoord : SV_Position;
-    nointerpolation uint TEXCOORD_3 : TEXCOORD3;
+    LARP_LOCATION(1) nointerpolation uint TEXCOORD_3 : TEXCOORD3;
 };
 
 uint spvPackHalf2x16(float2 value)

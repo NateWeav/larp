@@ -56,20 +56,20 @@
 //   and read the first site's v15 after it.
 
 #include "view_heap_layout.hlsli"
+#include "larp_bindings.hlsli"
 
 static uint _1420;
 
-ByteAddressBuffer table_lists : register(t252, space1);
-ByteAddressBuffer view_shifts : register(t253, space1);
-cbuffer _44_46 : register(b0, space0)
-{
-    float4 _46_m0[5] : packoffset(c0);
-};
-
-// The host top level of structure view 0 (table at root parameter 1, dword 32; site 1).
-uniform RaytracingAccelerationStructure _39 : register(t248, space1);
-// The host top level of structure view 1 (table at root parameter 1, dword 8; sites 2, 3).
-uniform RaytracingAccelerationStructure _40 : register(t249, space1);
+// The bindings: by register on D3D12, as larp-bind lays them out on the Vulkan host (larp_bindings.hlsli).
+#define BINDINGS(X) \
+    X(SRV_TABLE, ByteAddressBuffer, table_lists, 252) \
+    X(SRV, ByteAddressBuffer, view_shifts, 253) \
+    X(USER_PACKED, _44_46, float4, _46_m0, 5) \
+    /* The host top level of structure view 0 (table at root parameter 1, dword 32; site 1). */ \
+    X(STRUCTURE, uniform RaytracingAccelerationStructure, _39, 248) \
+    /* The host top level of structure view 1 (table at root parameter 1, dword 8; sites 2, 3). */ \
+    X(STRUCTURE, uniform RaytracingAccelerationStructure, _40, 249)
+LARP_BINDINGS(BINDINGS)
 
 // The views the code takes from the view heap by index, typed as the translation's handles.
 Buffer<float4> heap_Buffer_float4(uint i) { Buffer<float4> r = ResourceDescriptorHeap[i]; return r; }

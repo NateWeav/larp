@@ -104,17 +104,20 @@
 // Names are from what the console code does with each value; what the title calls them is not known.
 
 #include "view_heap_layout.hlsli"
+#include "larp_bindings.hlsli"
 
-cbuffer UserData : register(b0, space0) { uint4 ud[3]; };
-
-// The lists of host view slots view tables are read through (README "Descriptors").
-ByteAddressBuffer table_lists : register(t252, space1);
-// The bytes (0, 4, 8 or 12) by which the raw view at each host view heap slot begins before the
-// console's view (larp_shader::emit::SLOT_SHIFTS): added to every byte offset through a view from
-// the heap, except where the sum passes 2^32, as the translation does.
-ByteAddressBuffer view_shifts : register(t253, space1);
-// The console's immediate sampler (s[0:3] = 0x92, 0x00c00000, 0x14500000, 0 at every sample).
-SamplerState decal_sampler : register(s0, space0);
+// The bindings: by register on D3D12, as larp-bind lays them out on the Vulkan host (larp_bindings.hlsli).
+#define BINDINGS(X) \
+    X(USER, UserData, uint4, ud, 3) \
+    /* The lists of host view slots view tables are read through (README "Descriptors"). */ \
+    X(SRV_TABLE, ByteAddressBuffer, table_lists, 252) \
+    /* The bytes (0, 4, 8 or 12) by which the raw view at each host view heap slot begins before the */ \
+    /* console's view (larp_shader::emit::SLOT_SHIFTS): added to every byte offset through a view from */ \
+    /* the heap, except where the sum passes 2^32, as the translation does. */ \
+    X(SRV, ByteAddressBuffer, view_shifts, 253) \
+    /* The console's immediate sampler (s[0:3] = 0x92, 0x00c00000, 0x14500000, 0 at every sample). */ \
+    X(SAMPLER, SamplerState, decal_sampler, 0)
+LARP_BINDINGS(BINDINGS)
 
 static const uint TITLE_SLOTS_END = TITLE_LIMIT;  // the null slot that ends the title's slots
 static const uint MAX_BYTE = 2147483584u;     // the translation's bound on a raw byte offset

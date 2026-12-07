@@ -94,28 +94,28 @@
 // The rest is the translation as it came: every name is a number of the decompile.
 
 #include "view_heap_layout.hlsli"
+#include "larp_bindings.hlsli"
 
 static uint _348;
 static bool _112708;
 
 static const uint _77[64] = { 0u, 0u, 0u, 2u, 1u, 1u, 1u, 3u, 0u, 1u, 0u, 3u, 1u, 0u, 1u, 2u, 3212902400u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u };
 
-ByteAddressBuffer table_lists : register(t252, space1);
-ByteAddressBuffer view_shifts : register(t253, space1);
-ByteAddressBuffer view_strides : register(t255, space1);
-cbuffer _60_62 : register(b0, space0)
-{
-    float4 _62_m0[4] : packoffset(c0);
-};
+// The bindings: by register on D3D12, as larp-bind lays them out on the Vulkan host (larp_bindings.hlsli).
+#define BINDINGS(X) \
+    X(SRV_TABLE, ByteAddressBuffer, table_lists, 252) \
+    X(SRV, ByteAddressBuffer, view_shifts, 253) \
+    X(SRV, ByteAddressBuffer, view_strides, 255) \
+    X(USER_PACKED, _60_62, float4, _62_m0, 4) \
+    X(SAMPLER, SamplerState, _65, 0) \
+    X(SAMPLER, SamplerState, _66, 1) \
+    X(SAMPLER, SamplerState, _67, 2) \
+    X(SAMPLER, SamplerState, _68, 3) \
+    /* The host top levels of the structure views (7ec122fc9eedf367.compute.views). */ \
+    X(STRUCTURE, RaytracingAccelerationStructure, scene0, 248) /* table at root parameter 1, dword 24 (+0x60): sites 0, 1, 3, 4, 6, 7, 9, 10, 12, 13, 15, 16 */ \
+    X(STRUCTURE, RaytracingAccelerationStructure, scene1, 249) /* table at root parameter 1, dword 8 (+0x20): sites 2, 5, 8, 11, 14, 17 */
+LARP_BINDINGS(BINDINGS)
 
-SamplerState _65 : register(s0, space0);
-SamplerState _66 : register(s1, space0);
-SamplerState _67 : register(s2, space0);
-SamplerState _68 : register(s3, space0);
-
-// The host top levels of the structure views (7ec122fc9eedf367.compute.views).
-RaytracingAccelerationStructure scene0 : register(t248, space1); // table at root parameter 1, dword 24 (+0x60): sites 0, 1, 3, 4, 6, 7, 9, 10, 12, 13, 15, 16
-RaytracingAccelerationStructure scene1 : register(t249, space1); // table at root parameter 1, dword 8 (+0x20): sites 2, 5, 8, 11, 14, 17
 // The committed hit's fields the code after a site reads through the node pointers it leaves:
 // set at each commit, so that after a trace's last site they are those of the site that
 // committed last, as the console's shared committed registers are.

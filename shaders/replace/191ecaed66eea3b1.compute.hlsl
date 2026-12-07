@@ -101,21 +101,24 @@
 // Bindings: the translation's interface (README "Bindings").
 
 #include "view_heap_layout.hlsli"
+#include "larp_bindings.hlsli"
 
-cbuffer UserData : register(b0, space0) { uint4 ud[2]; };   // ud[1].x table 0, .y table 1, .w Other(260)
+// The bindings: by register on D3D12, as larp-bind lays them out on the Vulkan host (larp_bindings.hlsli).
+#define BINDINGS(X) \
+    X(USER, UserData, uint4, ud, 2) /* ud[1].x table 0, .y table 1, .w Other(260) */ \
+    /* The lists of host view slots the tables are read through, and the bytes (0, 4, 8, 12) the raw view at */ \
+    /* each slot begins before the console's view. */ \
+    X(SRV_TABLE, ByteAddressBuffer, table_lists, 252) \
+    X(SRV, ByteAddressBuffer, view_shifts, 253) \
+    /* The immediate samplers, from the console's words (s[0:3] of each sample), numbered in the order the */ \
+    /* translation numbers them. */ \
+    X(SAMPLER, SamplerState, samp_0, 0) /* 0x0, 0x00c00000, 0x18500000, 0 (table 0 +0x2c0) */ \
+    X(SAMPLER, SamplerState, samp_1, 1) /* 0x92, 0x00c00000, 0x14500000, 0 */ \
+    X(SAMPLER, SamplerState, samp_2, 2) /* 0x92, 0x00c00000, 0x14000000, 0 */ \
+    X(SAMPLER, SamplerComparisonState, samp_3, 3) /* 0x3092, 0x00c00000, 0x18500000, 0 (the compares) */ \
+    X(SAMPLER, SamplerState, samp_4, 4) /* 0x1b6, 0x00c00000, 0x14000000, 0 */
+LARP_BINDINGS(BINDINGS)
 
-// The lists of host view slots the tables are read through, and the bytes (0, 4, 8, 12) the raw view at
-// each slot begins before the console's view.
-ByteAddressBuffer table_lists : register(t252, space1);
-ByteAddressBuffer view_shifts : register(t253, space1);
-
-// The immediate samplers, from the console's words (s[0:3] of each sample), numbered in the order the
-// translation numbers them.
-SamplerState samp_0 : register(s0, space0);               // 0x0, 0x00c00000, 0x18500000, 0 (table 0 +0x2c0)
-SamplerState samp_1 : register(s1, space0);               // 0x92, 0x00c00000, 0x14500000, 0
-SamplerState samp_2 : register(s2, space0);               // 0x92, 0x00c00000, 0x14000000, 0
-SamplerComparisonState samp_3 : register(s3, space0);     // 0x3092, 0x00c00000, 0x18500000, 0 (the compares)
-SamplerState samp_4 : register(s4, space0);               // 0x1b6, 0x00c00000, 0x14000000, 0
 #define SAMPLER_00000000_00c00000_18500000_00000000 samp_0
 #define SAMPLER_00000092_00c00000_14500000_00000000 samp_1
 #define SAMPLER_00000092_00c00000_14000000_00000000 samp_2

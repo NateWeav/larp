@@ -177,22 +177,22 @@
 //   kind v52, the bit v54 (0), triangle pointer v31.
 
 #include "view_heap_layout.hlsli"
+#include "larp_bindings.hlsli"
 
 static uint _587;
 
-ByteAddressBuffer table_lists : register(t252, space1);
-ByteAddressBuffer view_shifts : register(t253, space1);
-cbuffer _42_44 : register(b0, space0)
-{
-    float4 _44_m0[4] : packoffset(c0);
-};
-
-// The host top level of structure view 0 (table at root parameter 1, dword 8; sites 1, 3).
-uniform RaytracingAccelerationStructure _36 : register(t248, space1);
-// The host top level of structure view 1 (table at root parameter 1, dword 24; site 2).
-uniform RaytracingAccelerationStructure _37 : register(t249, space1);
-// The host top level of structure view 2 (table at root parameter 1, dword 48; sites 4, 5).
-uniform RaytracingAccelerationStructure _38 : register(t250, space1);
+// The bindings: by register on D3D12, as larp-bind lays them out on the Vulkan host (larp_bindings.hlsli).
+#define BINDINGS(X) \
+    X(SRV_TABLE, ByteAddressBuffer, table_lists, 252) \
+    X(SRV, ByteAddressBuffer, view_shifts, 253) \
+    X(USER_PACKED, _42_44, float4, _44_m0, 4) \
+    /* The host top level of structure view 0 (table at root parameter 1, dword 8; sites 1, 3). */ \
+    X(STRUCTURE, uniform RaytracingAccelerationStructure, _36, 248) \
+    /* The host top level of structure view 1 (table at root parameter 1, dword 24; site 2). */ \
+    X(STRUCTURE, uniform RaytracingAccelerationStructure, _37, 249) \
+    /* The host top level of structure view 2 (table at root parameter 1, dword 48; sites 4, 5). */ \
+    X(STRUCTURE, uniform RaytracingAccelerationStructure, _38, 250)
+LARP_BINDINGS(BINDINGS)
 
 // The views the code takes from the view heap by index, typed as the translation's handles.
 Buffer<float4> heap_Buffer_float4(uint i) { Buffer<float4> r = ResourceDescriptorHeap[i]; return r; }

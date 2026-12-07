@@ -119,6 +119,7 @@
 //   the same in every lane once that descriptor is.
 
 #include "view_heap_layout.hlsli"
+#include "larp_bindings.hlsli"
 
 static uint _31330;
 
@@ -129,26 +130,36 @@ struct BindlessCBV_1_1_1
     float4 _m0[4096];
 };
 
-ByteAddressBuffer _50 : register(t252, space1);
-// The host top level of structure view 0 (table at root parameter 1, +0x20: sites 1, 3, 5, 6).
-RaytracingAccelerationStructure scene0 : register(t248, space1);
-// The host top level of structure view 1 (table at root parameter 1, +0x80: sites 2, 4).
-RaytracingAccelerationStructure scene1 : register(t249, space1);
-// The host top level of structure view 2 (table at root parameter 1, +0xE0: site 7).
-RaytracingAccelerationStructure scene2 : register(t250, space1);
-// The layer's copies of its bottom levels' triangle positions (crates/larp-gpu/src/rt.rs, Range):
-// a copy is dword 0 the geometries G, dwords 1..G each geometry's first triangle, dword G + 1 the
-// triangles, then from byte 4 (G + 2) 36 bytes a triangle: its vertices' float3 in index order,
-// in the bottom level's space. Read only.
-RWByteAddressBuffer rt_pool : register(u254, space1);
-// The instance arrays of the top levels at t248 and t249: per instance index, the pool offset of
-// the copy of its bottom level, or all ones. Read only.
-RWByteAddressBuffer rt_instances0 : register(u248, space1);
-RWByteAddressBuffer rt_instances1 : register(u249, space1);
-// The counters: from byte RT_COUNTS_AT, block b (0 site 1, 1 sites 2 and 5, 2 site 3, 3 sites 4
-// and 6) at dword 3b lanes at its position test, 3b + 1 lanes with positions, 3b + 2 normals of
-// length 0; dword 12 lanes at the facing test, 13 lanes passing it.
-RWByteAddressBuffer rt_counts : register(u252, space1);
+// The bindings: by register on D3D12, as larp-bind lays them out on the Vulkan host (larp_bindings.hlsli).
+#define BINDINGS(X) \
+    X(SRV_TABLE, ByteAddressBuffer, _50, 252) \
+    /* The host top level of structure view 0 (table at root parameter 1, +0x20: sites 1, 3, 5, 6). */ \
+    X(STRUCTURE, RaytracingAccelerationStructure, scene0, 248) \
+    /* The host top level of structure view 1 (table at root parameter 1, +0x80: sites 2, 4). */ \
+    X(STRUCTURE, RaytracingAccelerationStructure, scene1, 249) \
+    /* The host top level of structure view 2 (table at root parameter 1, +0xE0: site 7). */ \
+    X(STRUCTURE, RaytracingAccelerationStructure, scene2, 250) \
+    /* The layer's copies of its bottom levels' triangle positions (crates/larp-gpu/src/rt.rs, Range): */ \
+    /* a copy is dword 0 the geometries G, dwords 1..G each geometry's first triangle, dword G + 1 the */ \
+    /* triangles, then from byte 4 (G + 2) 36 bytes a triangle: its vertices' float3 in index order, */ \
+    /* in the bottom level's space. Read only. */ \
+    X(UAV, RWByteAddressBuffer, rt_pool, 254) \
+    /* The instance arrays of the top levels at t248 and t249: per instance index, the pool offset of */ \
+    /* the copy of its bottom level, or all ones. Read only. */ \
+    X(UAV, RWByteAddressBuffer, rt_instances0, 248) \
+    X(UAV, RWByteAddressBuffer, rt_instances1, 249) \
+    /* The counters: from byte RT_COUNTS_AT, block b (0 site 1, 1 sites 2 and 5, 2 site 3, 3 sites 4 */ \
+    /* and 6) at dword 3b lanes at its position test, 3b + 1 lanes with positions, 3b + 2 normals of */ \
+    /* length 0; dword 12 lanes at the facing test, 13 lanes passing it. */ \
+    X(UAV, RWByteAddressBuffer, rt_counts, 252) \
+    /* The bytes (0, 4, 8 or 12) by which the raw view at each host view heap slot begins before the */ \
+    /* console's view (larp_shader::emit::SLOT_SHIFTS, t253 space1): added to every byte offset through a */ \
+    /* view from the heap, except where the sum passes 2^32, as the translation does. */ \
+    X(SRV, ByteAddressBuffer, view_shifts, 253) \
+    X(USER_PACKED, _65_67, float4, _67_m0, 5) \
+    X(SAMPLER, SamplerState, _70, 0) \
+    X(SAMPLER, SamplerState, _71, 1)
+LARP_BINDINGS(BINDINGS)
 #define RT_NONE 4294967295u
 #define RT_COUNTS_AT 34000u
 // The pool address of triangle `primitive` of geometry `geometry` in the copy at `copy`, or
@@ -188,24 +199,12 @@ float4 cbv_row(ByteAddressBuffer b, uint o, uint row)
 {
     return asfloat(b.Load4(o + (row << 4u)));
 }
-// The bytes (0, 4, 8 or 12) by which the raw view at each host view heap slot begins before the
-// console's view (larp_shader::emit::SLOT_SHIFTS, t253 space1): added to every byte offset through a
-// view from the heap, except where the sum passes 2^32, as the translation does.
-ByteAddressBuffer view_shifts : register(t253, space1);
 // The same with the slot's shift read already (the table views' sh_ in comp_main).
 uint shifted_by(uint s, uint off) { uint b = off + s; return b < s ? off : b; }
 uint shifted(uint slot, uint off) { uint s = view_shifts.Load<uint>(min(slot, 2097151u) * 4); uint b = off + s; return b < s ? off : b; }
 ByteAddressBuffer heap_srv_raw(uint i) { ByteAddressBuffer r = ResourceDescriptorHeap[i]; return r; }
 Texture2D<float4> heap_tex2d(uint i) { Texture2D<float4> r = ResourceDescriptorHeap[i]; return r; }
 RWByteAddressBuffer heap_uav_raw(uint i) { RWByteAddressBuffer r = ResourceDescriptorHeap[i]; return r; }
-
-cbuffer _65_67 : register(b0, space0)
-{
-    float4 _67_m0[5] : packoffset(c0);
-};
-
-SamplerState _70 : register(s0, space0);
-SamplerState _71 : register(s1, space0);
 
 static uint3 gl_WorkGroupID;
 static uint gl_LocalInvocationIndex;

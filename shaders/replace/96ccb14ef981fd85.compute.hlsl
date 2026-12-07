@@ -23,22 +23,25 @@
 // the title's area, which is not traced.
 // The walk's scratch registers that reach code after X keep their root-skip values (at the walk).
 #include "view_heap_layout.hlsli"
+#include "larp_bindings.hlsli"
 
 static uint _4259;
 static bool _24107;
 
 static const uint _86[84] = { 0u, 1u, 2u, 3u, 0u, 1u, 2u, 3u, 0u, 0u, 0u, 0u, 1u, 1u, 1u, 1u, 0u, 4u, 0u, 4u, 0u, 4u, 0u, 4u, 0u, 0u, 2u, 2u, 4u, 4u, 6u, 6u, 1065353216u, 1065353216u, 1065353216u, 1065353216u, 1065353216u, 1065353216u, 1065353216u, 1065353216u, 3212902400u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u };
 
-ByteAddressBuffer _54 : register(t252, space1);
-RaytracingAccelerationStructure scene0 : register(t248, space1); // structure view 0 (.views): the pass's fixed view
-ByteAddressBuffer _62 : register(t255, space1);
-cbuffer _69_71 : register(b0, space0)
-{
-    float4 _71_m0[2] : packoffset(c0); // user data 0 to 7
-};
-
-SamplerState _74 : register(s0, space0);
-SamplerState _75 : register(s1, space0);
+// The bindings: by register on D3D12, as larp-bind lays them out on the Vulkan host (larp_bindings.hlsli).
+#define BINDINGS(X) \
+    X(SRV_TABLE, ByteAddressBuffer, _54, 252) \
+    X(STRUCTURE, RaytracingAccelerationStructure, scene0, 248) /* structure view 0 (.views): the pass's fixed view */ \
+    X(SRV, ByteAddressBuffer, _62, 255) \
+    X(USER_PACKED, _69_71, float4, _71_m0, 2) /* user data 0 to 7 */ \
+    X(SAMPLER, SamplerState, _74, 0) \
+    X(SAMPLER, SamplerState, _75, 1) \
+    /* The bytes (0, 4, 8 or 12) by which the raw view at each host view heap slot begins before the */ \
+    /* console's view (larp_shader::emit::SLOT_SHIFTS, t253 space1): trace_shadow_rays.hlsli reads it. */ \
+    X(SRV, ByteAddressBuffer, view_shifts, 253)
+LARP_BINDINGS(BINDINGS)
 
 static uint3 gl_WorkGroupID;
 static uint gl_LocalInvocationIndex;

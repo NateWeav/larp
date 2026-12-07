@@ -90,20 +90,20 @@
 // - Site 2: whether a triangle was committed and its t; no structure memory is read.
 
 #include "view_heap_layout.hlsli"
+#include "larp_bindings.hlsli"
 
 static uint _400;
 
-ByteAddressBuffer table_lists : register(t252, space1);
-ByteAddressBuffer view_shifts : register(t253, space1);
-ByteAddressBuffer view_strides : register(t255, space1);
-cbuffer _56_58 : register(b0, space0)
-{
-    float4 _58_m0[4] : packoffset(c0);
-};
-
-// The host top level of structure view 0 (table at root parameter 1, dword 24; sites 1, 2).
-uniform RaytracingAccelerationStructure _48 : register(t248, space1);
-SamplerState _61 : register(s0, space0);
+// The bindings: by register on D3D12, as larp-bind lays them out on the Vulkan host (larp_bindings.hlsli).
+#define BINDINGS(X) \
+    X(SRV_TABLE, ByteAddressBuffer, table_lists, 252) \
+    X(SRV, ByteAddressBuffer, view_shifts, 253) \
+    X(SRV, ByteAddressBuffer, view_strides, 255) \
+    X(USER_PACKED, _56_58, float4, _58_m0, 4) \
+    /* The host top level of structure view 0 (table at root parameter 1, dword 24; sites 1, 2). */ \
+    X(STRUCTURE, uniform RaytracingAccelerationStructure, _48, 248) \
+    X(SAMPLER, SamplerState, _61, 0)
+LARP_BINDINGS(BINDINGS)
 
 // The views the code takes from the view heap by index, typed as the translation's handles.
 Buffer<float4> heap_Buffer_float4(uint i) { Buffer<float4> r = ResourceDescriptorHeap[i]; return r; }
@@ -129,7 +129,7 @@ static RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES> _2265;
 uint spvTextureSize(Texture1D<float4> Tex, uint Level, out uint Param)
 {
     uint ret;
-    Tex.GetDimensions(Level, ret.x, Param);
+    Tex.GetDimensions(Level, ret, Param);
     return ret;
 }
 

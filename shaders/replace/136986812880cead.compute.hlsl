@@ -103,16 +103,18 @@
 // Names are from what the console code does with each value; what the title calls them is not known.
 
 #include "view_heap_layout.hlsli"
+#include "larp_bindings.hlsli"
 
-cbuffer UserData : register(b0, space0) { uint4 ud[2]; };
-
-ByteAddressBuffer table_lists : register(t252, space1);
-ByteAddressBuffer view_shifts : register(t253, space1);
-
-SamplerState samp0 : register(s0, space0);   // table 0 +0x340's (0x69c: 0x180, 0xc00000, 0x14500000, 0)
-SamplerState samp1 : register(s1, space0);   // table 0 +0x300's (0x70c: 0, 0xc00000, 0x18500000, 0)
-SamplerState samp2 : register(s2, space0);   // table 0 +0x320's (0xbc8: 0x1b6, 0xc00000, 0x18500000, 0)
-SamplerState samp3 : register(s3, space0);   // table 0 +0x400's (0xc4c: 0, 0xc00000, 0x14500000, 0)
+// The bindings: by register on D3D12, as larp-bind lays them out on the Vulkan host (larp_bindings.hlsli).
+#define BINDINGS(X) \
+    X(USER, UserData, uint4, ud, 2) \
+    X(SRV_TABLE, ByteAddressBuffer, table_lists, 252) \
+    X(SRV, ByteAddressBuffer, view_shifts, 253) \
+    X(SAMPLER, SamplerState, samp0, 0) /* table 0 +0x340's (0x69c: 0x180, 0xc00000, 0x14500000, 0) */ \
+    X(SAMPLER, SamplerState, samp1, 1) /* table 0 +0x300's (0x70c: 0, 0xc00000, 0x18500000, 0) */ \
+    X(SAMPLER, SamplerState, samp2, 2) /* table 0 +0x320's (0xbc8: 0x1b6, 0xc00000, 0x18500000, 0) */ \
+    X(SAMPLER, SamplerState, samp3, 3) /* table 0 +0x400's (0xc4c: 0, 0xc00000, 0x14500000, 0) */
+LARP_BINDINGS(BINDINGS)
 
 static const uint MAX_BYTE = 2147483584u;
 

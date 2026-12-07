@@ -14,6 +14,7 @@
 // The rest is the translation as it came: every name is a number of the decompile.
 
 #include "view_heap_layout.hlsli"
+#include "larp_bindings.hlsli"
 
 static int _6435;
 static bool _6441;
@@ -24,9 +25,18 @@ struct BindlessCBV_1_1_1
     float4 _m0[4096];
 };
 
-ByteAddressBuffer _47 : register(t252, space1);
-// The host top level of structure view 0 (559d9f0184e15fe3.compute.views: table slot 1 +0x60).
-RaytracingAccelerationStructure scene : register(t248, space1);
+// The bindings: by register on D3D12, as larp-bind lays them out on the Vulkan host (larp_bindings.hlsli).
+#define BINDINGS(X) \
+    X(SRV_TABLE, ByteAddressBuffer, _47, 252) \
+    /* The host top level of structure view 0 (559d9f0184e15fe3.compute.views: table slot 1 +0x60). */ \
+    X(STRUCTURE, RaytracingAccelerationStructure, scene, 248) \
+    /* The bytes (0, 4, 8 or 12) by which the raw view at each host view heap slot begins before the */ \
+    /* console's view (larp_shader::emit::SLOT_SHIFTS, t253 space1): added to every byte offset through a */ \
+    /* view from the heap, except where the sum passes 2^32, as the translation does. */ \
+    X(SRV, ByteAddressBuffer, view_shifts, 253) \
+    X(USER_PACKED, _58_60, float4, _60_m0, 3) \
+    X(SAMPLER, SamplerState, _63, 0)
+LARP_BINDINGS(BINDINGS)
 
 Buffer<float4> heap_buf(uint i) { Buffer<float4> r = ResourceDescriptorHeap[i]; return r; }
 // A table's constant view, by its dword of the table's list (t252): with the top bit set its constants lie in
@@ -41,21 +51,10 @@ float4 table_cbv(uint e, uint row)
 }
 RWBuffer<float4> heap_rwbuf(uint i) { RWBuffer<float4> r = ResourceDescriptorHeap[i]; return r; }
 RWTexture2D<float4> heap_rwtex2d(uint i) { RWTexture2D<float4> r = ResourceDescriptorHeap[i]; return r; }
-// The bytes (0, 4, 8 or 12) by which the raw view at each host view heap slot begins before the
-// console's view (larp_shader::emit::SLOT_SHIFTS, t253 space1): added to every byte offset through a
-// view from the heap, except where the sum passes 2^32, as the translation does.
-ByteAddressBuffer view_shifts : register(t253, space1);
 uint shifted(uint slot, uint off) { uint s = view_shifts.Load<uint>(min(slot, 2097151u) * 4); uint b = off + s; return b < s ? off : b; }
 ByteAddressBuffer heap_srv_raw(uint i) { ByteAddressBuffer r = ResourceDescriptorHeap[i]; return r; }
 Texture2D<float4> heap_tex2d(uint i) { Texture2D<float4> r = ResourceDescriptorHeap[i]; return r; }
 RWByteAddressBuffer heap_uav_raw(uint i) { RWByteAddressBuffer r = ResourceDescriptorHeap[i]; return r; }
-
-cbuffer _58_60 : register(b0, space0)
-{
-    float4 _60_m0[3] : packoffset(c0);
-};
-
-SamplerState _63 : register(s0, space0);
 
 static uint3 gl_WorkGroupID;
 static uint gl_LocalInvocationIndex;
