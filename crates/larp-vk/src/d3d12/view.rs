@@ -34,9 +34,12 @@
 //!   the view's last mip as Vulkan asks; dropped (said once) on a device
 //!   without the extension.
 //!
-//! What is not carried: a 3D texture's unordered access view of
-//! some of its depth slices (`FirstWSlice`: the whole depth is viewed),
-//! the counter of an append buffer view. Views of acceleration structures
+//! * **A 3D texture's unordered access view of some depth slices**
+//!   (`FirstWSlice`, `WSize`) is a sliced view
+//!   (`VK_EXT_image_sliced_view_of_3d`); on a device without it, the
+//!   whole depth is viewed (said once).
+//!
+//! What is not carried: the counter of an append buffer view. Views of acceleration structures
 //! are their address, which is the structure's
 //! ([`crate::d3d12::raytracing`]).
 
@@ -67,6 +70,9 @@ pub struct ImageViewKey {
     /// The least LOD sampled (`ResourceMinLODClamp`), as `f32` bits; 0
     /// for none.
     pub min_lod: u32,
+    /// A 3D storage view's depth slices (`VK_EXT_image_sliced_view_of_3d`):
+    /// the first and the count, `(0, VK_REMAINING_3D_SLICES_EXT)` for all.
+    pub slices: (u32, u32),
 }
 
 impl ImageViewKey {
@@ -91,6 +97,7 @@ impl ImageViewKey {
             swizzle: swizzle.map(|s| s.as_raw()),
             usage: usage.as_raw(),
             min_lod: 0,
+            slices: (0, vk::REMAINING_3D_SLICES_EXT),
         }
     }
 }
@@ -134,10 +141,20 @@ pub fn image_view(
     } else {
         info
     };
+    let mut sliced = vk::ImageViewSlicedCreateInfoEXT::default()
+        .slice_offset(key.slices.0)
+        .slice_count(key.slices.1);
+    let info = if key.slices != (0, vk::REMAINING_3D_SLICES_EXT) {
+        info.push_next(&mut sliced)
+    } else {
+        info
+    };
     // SAFETY: a live device and image; the range is inside the image
     // (checked by the caller), the format of its list; a least LOD only
     // on a device made with `minLod`, at most the view's last level
-    // (VUID-VkImageViewMinLodCreateInfoEXT-minLod-06456).
+    // (VUID-VkImageViewMinLodCreateInfoEXT-minLod-06456); slices only of a
+    // 3D view of one mip on a device made with `imageSlicedViewOf3D`,
+    // inside the mip (the caller's check).
     let view = unsafe { shared.core.vk.raw().create_image_view(&info, None) }
         .map_err(|e| format!("vkCreateImageView: {e:?}"))?;
     let name = image.name.lock().unwrap_or_else(|e| e.into_inner());
@@ -587,6 +604,8 @@ pub fn uav(
     let format = desc.map_or(DXGI_FORMAT_UNKNOWN, |d| d.Format);
     let v = view_format(image, format)?;
     let l = image.layers;
+    // A 3D view's `FirstWSlice` and `WSize`.
+    let mut slices = None;
     let (ty, mip, layers) = match desc {
         None => {
             let ty = match (image.ty, l > 1) {
@@ -633,7 +652,9 @@ pub fn uav(
                     )
                 }
                 D3D12_UAV_DIMENSION_TEXTURE3D => {
-                    (T::TYPE_3D, d.Anonymous.Texture3D.MipSlice, (0, 1))
+                    let t = d.Anonymous.Texture3D;
+                    slices = Some((t.FirstWSlice, t.WSize));
+                    (T::TYPE_3D, t.MipSlice, (0, 1))
                 }
                 other => return Err(format!("an unordered access view of dimension {}", other.0)),
             }
@@ -645,7 +666,7 @@ pub fn uav(
     if v.aspects != vk::ImageAspectFlags::COLOR {
         return Err("an unordered access view of a depth texture".into());
     }
-    let key = ImageViewKey::new(
+    let mut key = ImageViewKey::new(
         ty,
         v.format,
         v.aspects,
@@ -654,6 +675,14 @@ pub fn uav(
         [vk::ComponentSwizzle::IDENTITY; 4],
         vk::ImageUsageFlags::STORAGE,
     );
+    if let Some((first, count)) = slices {
+        key.slices = depth_slices(
+            first,
+            count,
+            image.mip_extent(mip).depth,
+            shared.core.vk.caps().image_sliced_view_of_3d,
+        )?;
+    }
     let view = image_view(shared, image, key)?;
     Ok(Desc::Image {
         kind: HeapKind::StorageImage,
@@ -661,6 +690,42 @@ pub fn uav(
         view,
         layout: vk::ImageLayout::GENERAL,
     })
+}
+
+/// The depth slices `first`, `count` (`u32::MAX`: to the end) of a 3D
+/// storage view of a mip `depth` deep, as an image view key holds them;
+/// all of them where `sliced` (the device's `imageSlicedViewOf3D`) is
+/// off, said once: the view then reaches every slice, and its shader's
+/// slice 0 is the mip's first, not `first`.
+fn depth_slices(first: u32, count: u32, depth: u32, sliced: bool) -> Result<(u32, u32), String> {
+    let all = (0, vk::REMAINING_3D_SLICES_EXT);
+    if first >= depth {
+        return Err(format!("depth slice {first} of a mip of {depth}"));
+    }
+    let count = if count == u32::MAX {
+        depth - first
+    } else {
+        count.min(depth - first)
+    };
+    if count == 0 {
+        return Err("an unordered access view of no depth slices".into());
+    }
+    if first == 0 && count == depth {
+        return Ok(all);
+    }
+    if !sliced {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::warn!(
+                first,
+                count,
+                depth,
+                "d3d12 on vulkan: an unordered access view of some depth slices of a 3D                  texture on a device without VK_EXT_image_sliced_view_of_3d: it views all of                  them (said once)"
+            );
+        });
+        return Ok(all);
+    }
+    Ok((first, count))
 }
 
 /// A buffer view of `resource` from element `first`, `count` elements of
@@ -1365,7 +1430,21 @@ impl Device {
 
 #[cfg(test)]
 mod tests {
-    use super::min_lod_of;
+    use super::{depth_slices, min_lod_of, vk};
+
+    #[test]
+    fn a_3d_view_of_some_depth_slices_is_sliced_only_where_the_device_can() {
+        let all = (0, vk::REMAINING_3D_SLICES_EXT);
+        assert_eq!(depth_slices(0, u32::MAX, 8, true), Ok(all));
+        assert_eq!(depth_slices(0, 8, 8, true), Ok(all));
+        assert_eq!(depth_slices(2, 3, 8, true), Ok((2, 3)));
+        assert_eq!(depth_slices(2, u32::MAX, 8, true), Ok((2, 6)));
+        // A count past the end is held to it.
+        assert_eq!(depth_slices(6, 5, 8, true), Ok((6, 2)));
+        assert_eq!(depth_slices(2, 3, 8, false), Ok(all));
+        assert!(depth_slices(8, 1, 8, true).is_err());
+        assert!(depth_slices(0, 0, 8, true).is_err());
+    }
 
     /// `ResourceMinLODClamp` is of the resource's mips: none at or below
     /// the view's first, as it is between, the view's last above it.

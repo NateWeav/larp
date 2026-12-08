@@ -1382,3 +1382,234 @@ fn pipeline_states_of_one_stage_share_its_parsed_shader() {
         drop((a, b));
     });
 }
+
+/// Writes `(z + 1) * 100 + x + 4 * y` at `(x, y, z)` of the 3D texture
+/// `u0` (through a table at the block's start), for each thread of 4 by 4
+/// by the groups dispatched.
+fn slices_cs() -> Code {
+    Code {
+        hlsl: hlsl(
+            "RWTexture3D<uint> t : register(u0);
+             [numthreads(4, 4, 1)] void main(uint3 id : SV_DispatchThreadID) {
+                 t[id] = (id.z + 1) * 100 + id.x + id.y * 4;
+             }",
+            "cs_5_1",
+        ),
+        spirv: spirv(
+            "OpCapability Shader
+OpCapability RuntimeDescriptorArray
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %main \"main\" %gid %pc %img
+OpExecutionMode %main LocalSize 4 4 1
+OpModuleProcessed \"larp.block 4 0\"
+OpDecorate %gid BuiltIn GlobalInvocationId
+OpDecorate %Push Block
+OpMemberDecorate %Push 0 Offset 0
+OpDecorate %img DescriptorSet 1
+OpDecorate %img Binding 0
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%uint = OpTypeInt 32 0
+%v3uint = OpTypeVector %uint 3
+%v4uint = OpTypeVector %uint 4
+%im = OpTypeImage %uint 2 0 0 0 2 33
+%imArr = OpTypeRuntimeArray %im
+%pImArr = OpTypePointer UniformConstant %imArr
+%pIm = OpTypePointer UniformConstant %im
+%Push = OpTypeStruct %uint
+%pPush = OpTypePointer PushConstant %Push
+%pPushU = OpTypePointer PushConstant %uint
+%pIn = OpTypePointer Input %v3uint
+%gid = OpVariable %pIn Input
+%pc = OpVariable %pPush PushConstant
+%img = OpVariable %pImArr UniformConstant
+%c0 = OpConstant %uint 0
+%c1 = OpConstant %uint 1
+%c4 = OpConstant %uint 4
+%c100 = OpConstant %uint 100
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%pidx = OpAccessChain %pPushU %pc %c0
+%idx = OpLoad %uint %pidx
+%pi = OpAccessChain %pIm %img %idx
+%i = OpLoad %im %pi
+%id = OpLoad %v3uint %gid
+%x = OpCompositeExtract %uint %id 0
+%y = OpCompositeExtract %uint %id 1
+%z = OpCompositeExtract %uint %id 2
+%z1 = OpIAdd %uint %z %c1
+%zz = OpIMul %uint %z1 %c100
+%y4 = OpIMul %uint %y %c4
+%v0 = OpIAdd %uint %zz %x
+%v = OpIAdd %uint %v0 %y4
+%val = OpCompositeConstruct %v4uint %v %v %v %v
+OpImageWrite %i %id %val
+OpReturn
+OpFunctionEnd
+",
+        ),
+    }
+}
+
+/// An unordered access view of some depth slices of a 3D texture
+/// (`FirstWSlice`, `WSize`) writes those slices alone, its slice 0 the
+/// first of them. Before, the view was of every slice: writes landed from
+/// slice 0. On a device without `VK_EXT_image_sliced_view_of_3d` the view
+/// is still of every slice, and this differs from D3D12.
+#[test]
+fn writes_through_a_view_of_some_slices_of_a_3d_texture_land_in_those_slices() {
+    const DEPTH: u32 = 8;
+    let cs = slices_cs();
+    let results = run(|host, device| {
+        let rs = root_signature(
+            device,
+            &[table(&[range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0)])],
+            &[],
+            D3D12_ROOT_SIGNATURE_FLAG_NONE,
+        );
+        let pso = compute_pso(device, &rs, cs.on(host), &[]).expect("a pipeline");
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+            Width: 4,
+            Height: 4,
+            DepthOrArraySize: DEPTH as u16,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R32_UINT,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut t: Option<ID3D12Resource> = None;
+        // SAFETY: plain object creation.
+        unsafe {
+            device.CreateCommittedResource(
+                &heap(D3D12_HEAP_TYPE_DEFAULT),
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                None,
+                &mut t,
+            )
+        }
+        .expect("a texture");
+        let t = t.expect("a texture");
+        let views = view_heap(device, host, 2).expect("a view heap");
+        // Slices 2 to 4, and 6 to the end.
+        for (slot, (first, size)) in [(2, 3), (6, u32::MAX)].into_iter().enumerate() {
+            let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_UINT,
+                ViewDimension: D3D12_UAV_DIMENSION_TEXTURE3D,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Texture3D: D3D12_TEX3D_UAV {
+                        MipSlice: 0,
+                        FirstWSlice: first,
+                        WSize: size,
+                    },
+                },
+            };
+            // SAFETY: plain view creation in the heap.
+            unsafe {
+                let start = views.GetCPUDescriptorHandleForHeapStart();
+                let inc =
+                    device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                device.CreateUnorderedAccessView(
+                    &t,
+                    None,
+                    Some(&uav),
+                    D3D12_CPU_DESCRIPTOR_HANDLE {
+                        ptr: start.ptr + slot * inc as usize,
+                    },
+                );
+            }
+        }
+        let (_alloc, list) = list(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+        let mut fp = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        let mut rows = 0u32;
+        let mut total = 0u64;
+        // SAFETY: live objects.
+        let back = unsafe {
+            device.GetCopyableFootprints(
+                &desc,
+                0,
+                1,
+                0,
+                Some(&mut fp),
+                Some(&mut rows),
+                None,
+                Some(&mut total),
+            );
+            list.SetDescriptorHeaps(&heaps_of(&views));
+            list.SetComputeRootSignature(&rs);
+            list.SetPipelineState(&pso);
+            list.SetComputeRootDescriptorTable(0, gpu_handle(device, &views, 0));
+            list.Dispatch(1, 1, 3);
+            list.SetComputeRootDescriptorTable(0, gpu_handle(device, &views, 1));
+            list.Dispatch(1, 1, 2);
+            transition(
+                &list,
+                &t,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            );
+            let back = committed(
+                device,
+                D3D12_HEAP_TYPE_READBACK,
+                total,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            );
+            let dst = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::ManuallyDrop::new(Some(back.clone())),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: fp,
+                },
+            };
+            let src = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::ManuallyDrop::new(Some(t.clone())),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    SubresourceIndex: 0,
+                },
+            };
+            list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+            drop(std::mem::ManuallyDrop::into_inner(dst.pResource));
+            drop(std::mem::ManuallyDrop::into_inner(src.pResource));
+            back
+        };
+        let q = queue(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+        let f = fence(device, 0);
+        submit(&q, &list, &f, 1);
+        wait(&f, 1);
+        let pitch = fp.Footprint.RowPitch as usize;
+        let all = read(&back, 0, total as usize);
+        // Each slice's 16 texels, row by row.
+        (0..DEPTH as usize)
+            .map(|z| {
+                (0..4usize)
+                    .flat_map(|y| {
+                        let at = (z * rows as usize + y) * pitch;
+                        all[at..at + 16]
+                            .chunks(4)
+                            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+                            .collect::<Vec<_>>()
+                    })
+                    .collect::<Vec<u32>>()
+            })
+            .collect::<Vec<_>>()
+    });
+    let Some(slices) = same("slices of a 3D texture", &results) else {
+        return;
+    };
+    let written = |z: u32| (0..16).map(|i| (z + 1) * 100 + i).collect::<Vec<u32>>();
+    assert_eq!(slices[0], [0; 16]);
+    assert_eq!(slices[1], [0; 16]);
+    assert_eq!(slices[2], written(0));
+    assert_eq!(slices[3], written(1));
+    assert_eq!(slices[4], written(2));
+    assert_eq!(slices[5], [0; 16]);
+    assert_eq!(slices[6], written(0));
+    assert_eq!(slices[7], written(1));
+}

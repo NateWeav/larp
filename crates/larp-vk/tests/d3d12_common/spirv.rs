@@ -49,6 +49,7 @@ const OPS: &[(&str, u32)] = &[
     ("OpSampledImage", 86),
     ("OpImageSampleExplicitLod", 88),
     ("OpImageFetch", 95),
+    ("OpImageWrite", 99),
     ("OpConvertFToU", 109),
     ("OpConvertUToF", 112),
     ("OpBitcast", 124),

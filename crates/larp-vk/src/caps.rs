@@ -268,6 +268,9 @@ pub struct Caps {
     /// (the least mip level it samples, of the resource's), where the
     /// streamed textures' views say which mips are there.
     pub image_view_min_lod: bool,
+    /// `VK_EXT_image_sliced_view_of_3d`: a 3D texture's storage view of
+    /// some of its depth slices, as D3D12's `FirstWSlice` and `WSize`.
+    pub image_sliced_view_of_3d: bool,
     /// `separateDepthStencilLayouts` (1.2 core, optional): the depth and
     /// stencil planes of a texture in layouts of their own, as D3D12's
     /// barriers on one plane of a depth-stencil texture move them.

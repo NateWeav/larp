@@ -316,6 +316,8 @@ impl Device {
             .robust_buffer_access2(c.robust_buffer_access2)
             .robust_image_access2(c.robust_image_access2);
         let mut min_lod = vk::PhysicalDeviceImageViewMinLodFeaturesEXT::default().min_lod(true);
+        let mut sliced = vk::PhysicalDeviceImageSlicedViewOf3DFeaturesEXT::default()
+            .image_sliced_view_of3_d(true);
         let mut m5 = vk::PhysicalDeviceMaintenance5FeaturesKHR::default().maintenance5(true);
         let mut m6 = vk::PhysicalDeviceMaintenance6FeaturesKHR::default().maintenance6(true);
         let mut unused = vk::PhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT::default()
@@ -390,6 +392,7 @@ impl Device {
             c.depth_bias_control => &mut bias,
             c.null_descriptor => &mut robust,
             c.image_view_min_lod => &mut min_lod,
+            c.image_sliced_view_of_3d => &mut sliced,
             c.maintenance5 => &mut m5,
             c.maintenance6 => &mut m6,
             c.dynamic_rendering_unused_attachments => &mut unused,
@@ -932,6 +935,10 @@ pub fn extensions(c: &Caps) -> Vec<&'static CStr> {
     add(c.depth_bias_control, &[ash::ext::depth_bias_control::NAME]);
     add(c.null_descriptor, &[ash::ext::robustness2::NAME]);
     add(c.image_view_min_lod, &[ash::ext::image_view_min_lod::NAME]);
+    add(
+        c.image_sliced_view_of_3d,
+        &[ash::ext::image_sliced_view_of_3d::NAME],
+    );
     add(c.maintenance5, &[ash::khr::maintenance5::NAME]);
     add(c.maintenance6, &[ash::khr::maintenance6::NAME]);
     add(
