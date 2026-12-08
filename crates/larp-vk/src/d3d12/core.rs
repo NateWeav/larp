@@ -556,8 +556,10 @@ impl Core {
                 .signal_semaphore_infos(&signal);
             // SAFETY: the queue is held; every handle is live, and the
             // command buffers are executable (closed lists).
-            unsafe { device.queue_submit2(queue, &[submit], vk::Fence::null()) }
-                .map_err(|r| self.failed(r))?;
+            unsafe { device.queue_submit2(queue, &[submit], vk::Fence::null()) }.map_err(|r| {
+                tracing::error!(result = ?r, slot, buffers = commands.len(), "d3d12 on vulkan: vkQueueSubmit2 failed");
+                self.failed(r)
+            })?;
             s.submitted.store(value, Ordering::Release);
             s.bound.store(0, Ordering::Relaxed);
             s.zero_waited
@@ -815,8 +817,10 @@ impl Core {
                 .command_buffer_infos(&commands)
                 .signal_semaphore_infos(&signal);
             // SAFETY: the queue is held; the command buffer is executable.
-            unsafe { device.queue_submit2(queue, &[submit], vk::Fence::null()) }
-                .map_err(|r| self.failed(r))
+            unsafe { device.queue_submit2(queue, &[submit], vk::Fence::null()) }.map_err(|r| {
+                tracing::error!(result = ?r, "d3d12 on vulkan: vkQueueSubmit2 of the zero fills failed");
+                self.failed(r)
+            })
         })?;
         z.flushed = value;
         self.zero_flushed.store(value, Ordering::Release);
