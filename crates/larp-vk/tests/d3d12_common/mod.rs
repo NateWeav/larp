@@ -13,6 +13,7 @@
 
 pub mod draws;
 pub mod pipelines;
+pub mod rax;
 pub mod spirv;
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};

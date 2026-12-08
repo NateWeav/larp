@@ -8,6 +8,7 @@ mod d3d12_common;
 use std::mem::ManuallyDrop;
 use std::sync::Once;
 
+use d3d12_common::rax::through_rax;
 use d3d12_common::*;
 use larp_vk::ash::vk;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -648,6 +649,57 @@ fn frames_cleared_and_copied_into_the_back_buffers_are_presented_in_every_format
             }
         }
     });
+}
+
+/// A back buffer is a resource made otherwise than by the device: its
+/// `GetDesc` and `GetDesc1` return their result's address as C++ calls
+/// them, as every resource's do (`struct_return.rs`).
+#[test]
+fn a_back_buffers_descriptions_are_returned_at_the_address_given_as_cpp_calls_them() {
+    let results = both(|host, device| {
+        let Some(window) = Window::new(64, 48) else {
+            return Vec::new();
+        };
+        let q = queue(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+        let sc = swap_chain(
+            host,
+            &q,
+            &window,
+            &desc(64, 48, DXGI_FORMAT_R8G8B8A8_UNORM, 2),
+        );
+        let mut called = Vec::new();
+        for i in 0..2 {
+            // SAFETY: a live swap chain of two buffers.
+            let b: ID3D12Resource = unsafe { sc.GetBuffer(i) }.expect("a back buffer");
+            called.extend(through_rax!(
+                b, ID3D12Resource::GetDesc -> D3D12_RESOURCE_DESC, (),
+                [ID3D12Resource, ID3D12Resource1, ID3D12Resource2],
+                |o| o.GetDesc()
+            ));
+            if let Ok(b2) = b.cast::<ID3D12Resource2>() {
+                called.extend(through_rax!(
+                    b2, ID3D12Resource2::GetDesc1 -> D3D12_RESOURCE_DESC1, (),
+                    [ID3D12Resource2],
+                    |o| o.GetDesc1()
+                ));
+            }
+        }
+        called
+    });
+    for (host, called) in &results {
+        eprintln!("{host:?}: called through {called:?}");
+    }
+    if let Some((_, called)) = results.iter().find(|(h, _)| *h == Host::Vulkan)
+        && !called.is_empty()
+    {
+        let one = [
+            "ID3D12Resource",
+            "ID3D12Resource1",
+            "ID3D12Resource2",
+            "ID3D12Resource2",
+        ];
+        assert_eq!(called, &[one, one].concat());
+    }
 }
 
 #[test]
