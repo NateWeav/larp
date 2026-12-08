@@ -411,3 +411,37 @@ fn whole_pipelines_made_cold_and_from_the_store() {
         );
     }
 }
+
+#[test]
+#[ignore = "a measurement: run with --ignored --nocapture"]
+fn an_optimised_link_against_a_whole_pipeline_of_the_same_shaders() {
+    let Some(gpu) = gpu() else { return };
+    if !gpu.device.caps().graphics_pipeline_library {
+        return eprintln!("skipped: no graphics pipeline libraries");
+    }
+    for round in 0..2 {
+        // Shaders of their own each time: the driver's cache has none.
+        let salt = nonce().wrapping_add(round);
+        let options = |mode| EngineOptions {
+            link_mode: Some(mode),
+            heap_capacity: HEAP,
+            ..EngineOptions::default()
+        };
+        let whole = Engine::new(gpu.device.clone(), options(LinkMode::Whole)).unwrap();
+        let (_, took) = make(&whole, &permutations(salt));
+        let w = whole.counts().whole;
+        drop(whole);
+        let fast = Engine::new(gpu.device.clone(), options(LinkMode::FastLink)).unwrap();
+        let c = optimise_all(&fast, &permutations(salt.wrapping_add(7)));
+        eprintln!(
+            "round {round}: {} whole pipelines {:.1} ms each ({:.0} ms on {THREADS} threads); \
+             {} optimised links {:.1} ms each, their libraries {:.1} ms each",
+            w.n(),
+            w.ms() / w.n().max(1) as f64,
+            took.as_secs_f64() * 1e3,
+            c.optimised.n(),
+            c.optimised.ms() / c.optimised.n().max(1) as f64,
+            c.libraries.iter().map(Made::ms).sum::<f64>() / c.libraries_made().max(1) as f64,
+        );
+    }
+}
