@@ -427,7 +427,7 @@ impl Core {
 }
 
 /// `ID3D12Heap`: one allocation, in which placed resources lie.
-#[implement(ID3D12Heap1)]
+#[implement(ID3D12Heap1, Agile = false)]
 pub struct Heap {
     pub base: Base,
     pub device: ComObject<Device>,

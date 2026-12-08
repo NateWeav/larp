@@ -52,11 +52,14 @@
 //! as stubs, and a `Drop` that hands what it owns of Vulkan to
 //! `Core::retire` with its private data (`Base::take`) behind it.
 //!
-//! **Methods that return a structure** (`GetDesc`,
-//! `GetResourceAllocationInfo`) return its address as C++ expects only
-//! from an object made by `into_com` ([`abi::object!`]), never
-//! `ComObject::new` or `.into()`; an interface implemented with such a
-//! method has it in [`abi::METHODS`], or the `struct_return` test fails.
+//! **Every object is made by `into_com`** ([`abi::object!`]), never
+//! `ComObject::new` or `.into()`, and its `#[implement]` says
+//! `Agile = false`: only so does it answer `QueryInterface` as D3D12's
+//! objects do (none of `IInspectable`, `IAgileObject`, `IMarshal`; the
+//! `query_interface` test), and do its methods that return a structure
+//! (`GetDesc`, `GetResourceAllocationInfo`) return its address as C++
+//! expects. An interface implemented with such a method has it in
+//! [`abi::METHODS`], or the `struct_return` test fails.
 
 pub mod abi;
 pub mod bind;

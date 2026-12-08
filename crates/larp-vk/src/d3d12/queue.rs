@@ -22,7 +22,7 @@ use crate::d3d12::object::{Base, device_child, stub};
 use crate::d3d12::resource::{Resource, TILE, To, tile_binds};
 
 /// `ID3D12CommandQueue`.
-#[implement(ID3D12CommandQueue)]
+#[implement(ID3D12CommandQueue, Agile = false)]
 pub struct Queue {
     pub base: Base,
     pub device: ComObject<Device>,

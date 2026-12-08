@@ -483,3 +483,54 @@ pub fn probe() -> (IUnknown, Arc<AtomicBool>) {
     // `IUnknown` owns the reference it was made with.
     (unsafe { IUnknown::from_raw(raw.cast()) }, released)
 }
+
+/// The interfaces D3D12's and DXGI's objects do not answer for, which a
+/// `windows` crate `#[implement]` object answers unless told otherwise.
+pub const NOT_ANSWERED: [(&str, GUID); 3] = [
+    ("IInspectable", windows_core::IInspectable::IID),
+    (
+        "IAgileObject",
+        GUID::from_u128(0x94ea2b94_e9cc_49e0_c0ff_ee64ca8f5b90),
+    ),
+    (
+        "IMarshal",
+        GUID::from_u128(0x00000003_0000_0000_c000_000000000046),
+    ),
+];
+
+/// What `object` answers for each of [`NOT_ANSWERED`] and for `IUnknown`:
+/// the `HRESULT`, and whether the out-pointer (set to a value that is no
+/// object first) was left null.
+pub fn answers(object: &IUnknown) -> Vec<(&'static str, i32, bool)> {
+    let mut out = Vec::new();
+    for (name, iid) in NOT_ANSWERED
+        .into_iter()
+        .chain([("IUnknown", IUnknown::IID)])
+    {
+        let mut got = 8 as *mut core::ffi::c_void;
+        // SAFETY: a live object; `got` is written by the call.
+        let hr = unsafe { object.query(&iid, &mut got) };
+        if hr.is_ok() && !got.is_null() {
+            // SAFETY: the reference the call gave.
+            drop(unsafe { IUnknown::from_raw(got) });
+        }
+        out.push((name, hr.0, got.is_null()));
+    }
+    out
+}
+
+/// Asserts `answers` is D3D12's: none of [`NOT_ANSWERED`], the
+/// out-pointer nulled, and `IUnknown`.
+pub fn assert_answers_as_d3d12(what: &str, answers: &[(&'static str, i32, bool)]) {
+    for &(interface, hr, nulled) in answers {
+        if interface == "IUnknown" {
+            assert!(hr >= 0, "{what} does not answer for IUnknown");
+            continue;
+        }
+        assert_eq!(
+            (hr, nulled),
+            (windows::Win32::Foundation::E_NOINTERFACE.0, true),
+            "{what} answers {interface} with {hr:#x}"
+        );
+    }
+}

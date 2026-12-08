@@ -38,7 +38,7 @@ use larp_bind::{Notes, Stage};
 use windows::Win32::Foundation::{
     D3D12_ERROR_ADAPTER_NOT_FOUND, D3D12_ERROR_DRIVER_VERSION_MISMATCH, E_INVALIDARG,
 };
-use windows::Win32::Graphics::Direct3D::{ID3DBlob, ID3DBlob_Impl};
+use windows::Win32::Graphics::Direct3D::{ID3DBlob, ID3DBlob_Impl, ID3DBlob_Vtbl};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
 use windows_core::{ComObject, GUID, HRESULT, IUnknownImpl, Interface, implement};
@@ -932,8 +932,10 @@ pub fn check_blob(
 }
 
 /// A blob of bytes (`ID3DBlob`).
-#[implement(ID3DBlob)]
+#[implement(ID3DBlob, Agile = false)]
 pub struct Blob(pub Vec<u8>);
+
+crate::d3d12::abi::object!(Blob, Blob_Impl, interface1_id3dblob: ID3DBlob_Vtbl {});
 
 impl ID3DBlob_Impl for Blob_Impl {
     fn GetBufferPointer(&self) -> *mut core::ffi::c_void {
@@ -960,7 +962,7 @@ impl std::fmt::Display for Code {
 impl std::error::Error for Code {}
 
 /// `ID3D12PipelineState`.
-#[implement(ID3D12PipelineState)]
+#[implement(ID3D12PipelineState, Agile = false)]
 pub struct PipelineState {
     pub base: Base,
     pub device: ComObject<Device>,
@@ -983,6 +985,8 @@ pub struct PipelineState {
     /// Its name as the breadcrumbs keep it ([`PipelineState::label`]).
     label: std::sync::OnceLock<Arc<str>>,
 }
+
+crate::d3d12::abi::object!(PipelineState, PipelineState_Impl, interface1_id3d12pipelinestate: ID3D12PipelineState_Vtbl {});
 
 impl PipelineState {
     pub fn pipeline(&self) -> &Pipeline {
@@ -1020,7 +1024,7 @@ impl ID3D12Pageable_Impl for PipelineState_Impl {}
 
 impl ID3D12PipelineState_Impl for PipelineState_Impl {
     fn GetCachedBlob(&self) -> windows_core::Result<ID3DBlob> {
-        Ok(Blob(self.blob.clone()).into())
+        Ok(Blob(self.blob.clone()).into_com().into_interface())
     }
 }
 
@@ -1394,7 +1398,7 @@ impl Device_Impl {
         check_out(riid, out)?;
         match d.and_then(|d| self.make(&d)) {
             Ok(pso) => {
-                let pso: ID3D12PipelineState = pso.into();
+                let pso: ID3D12PipelineState = pso.into_com().into_interface();
                 hand_out(&pso, riid, out)
             }
             Err(e) => Err(answer(what, e).into()),

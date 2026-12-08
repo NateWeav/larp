@@ -28,13 +28,15 @@ use crate::d3d12::device::Device;
 use crate::d3d12::object::{Base, device_child};
 
 /// `ID3D12Fence`.
-#[implement(ID3D12Fence1)]
+#[implement(ID3D12Fence1, Agile = false)]
 pub struct Fence {
     pub base: Base,
     pub device: ComObject<Device>,
     pub timeline: Arc<Timeline>,
     flags: D3D12_FENCE_FLAGS,
 }
+
+crate::d3d12::abi::object!(Fence, Fence_Impl, interface1_id3d12fence1: ID3D12Fence1_Vtbl {});
 
 impl Fence {
     pub fn new(

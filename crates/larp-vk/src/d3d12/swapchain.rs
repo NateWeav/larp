@@ -206,7 +206,7 @@ impl Mode {
 }
 
 /// `IDXGISwapChain4`.
-#[implement(IDXGISwapChain4)]
+#[implement(IDXGISwapChain4, Agile = false)]
 pub struct SwapChain {
     base: Base,
     queue: ComObject<Queue>,
@@ -217,6 +217,8 @@ pub struct SwapChain {
     tearing: bool,
     state: Mutex<State>,
 }
+
+crate::d3d12::abi::object!(SwapChain, SwapChain_Impl, interface1_idxgiswapchain4: IDXGISwapChain4_Vtbl {});
 
 struct State {
     desc: DXGI_SWAP_CHAIN_DESC1,
@@ -1111,7 +1113,7 @@ pub fn create_swap_chain(
         tearing,
         "d3d12 on vulkan: swap chain made"
     );
-    let made: IDXGISwapChain4 = chain.into();
+    let made: IDXGISwapChain4 = chain.into_com().into_interface();
     made.cast()
 }
 

@@ -890,7 +890,7 @@ fn classic_sets(core: &Core, sampler: bool, capacity: u32) -> Result<Classic, HR
 }
 
 /// `ID3D12DescriptorHeap`.
-#[implement(ID3D12DescriptorHeap)]
+#[implement(ID3D12DescriptorHeap, Agile = false)]
 pub struct DescriptorHeap {
     pub base: Base,
     pub device: ComObject<Device>,

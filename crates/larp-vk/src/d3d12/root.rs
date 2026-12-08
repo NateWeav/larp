@@ -198,12 +198,14 @@ fn static_sampler(s: &Sampler, (max_anisotropy, max_bias): (f32, f32)) -> Result
 }
 
 /// `ID3D12RootSignature`.
-#[implement(ID3D12RootSignature)]
+#[implement(ID3D12RootSignature, Agile = false)]
 pub struct RootSignature {
     pub base: Base,
     pub device: ComObject<Device>,
     pub info: Arc<RootInfo>,
 }
+
+crate::d3d12::abi::object!(RootSignature, RootSignature_Impl, interface1_id3d12rootsignature: ID3D12RootSignature_Vtbl {});
 
 impl Drop for RootSignature {
     fn drop(&mut self) {
@@ -246,7 +248,8 @@ impl Device_Impl {
             device: self.to_object(),
             info: Arc::new(info),
         }
-        .into();
+        .into_com()
+        .into_interface();
         hand_out(&rs, riid, out)
     }
 }

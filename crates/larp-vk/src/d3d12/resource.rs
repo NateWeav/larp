@@ -155,7 +155,7 @@ impl<H: Clone> Mapped<H> {
 }
 
 /// `ID3D12Resource`.
-#[implement(ID3D12Resource2)]
+#[implement(ID3D12Resource2, Agile = false)]
 pub struct Resource {
     pub base: Base,
     pub device: ComObject<Device>,

@@ -32,7 +32,7 @@ use crate::d3d12::resource::{self, Resource};
 use crate::d3d12::texture;
 
 /// `ID3D12Device`.
-#[implement(ID3D12Device14)]
+#[implement(ID3D12Device14, Agile = false)]
 pub struct Device {
     pub base: Base,
     pub core: Arc<Core>,
@@ -534,7 +534,9 @@ impl Device_Impl {
         out: *mut *mut core::ffi::c_void,
     ) -> windows_core::Result<()> {
         check_out(riid, out)?;
-        let allocator: ID3D12CommandAllocator = Allocator::new(&self.to_object(), kind)?.into();
+        let allocator: ID3D12CommandAllocator = Allocator::new(&self.to_object(), kind)?
+            .into_com()
+            .into_interface();
         hand_out(&allocator, riid, out)
     }
 
@@ -548,7 +550,9 @@ impl Device_Impl {
         out: *mut *mut core::ffi::c_void,
     ) -> windows_core::Result<()> {
         check_out(riid, out)?;
-        let list: ID3D12GraphicsCommandList10 = List::new(&self.to_object(), kind)?.into();
+        let list: ID3D12GraphicsCommandList10 = List::new(&self.to_object(), kind)?
+            .into_com()
+            .into_interface();
         // SAFETY: a list of ours, closed, and the caller's allocator.
         unsafe { list.Reset(allocator.ok()?, state.as_ref()) }?;
         hand_out(&list, riid, out)
@@ -563,7 +567,9 @@ impl Device_Impl {
         out: *mut *mut core::ffi::c_void,
     ) -> windows_core::Result<()> {
         check_out(riid, out)?;
-        let list: ID3D12GraphicsCommandList10 = List::new(&self.to_object(), kind)?.into();
+        let list: ID3D12GraphicsCommandList10 = List::new(&self.to_object(), kind)?
+            .into_com()
+            .into_interface();
         hand_out(&list, riid, out)
     }
 
@@ -575,7 +581,9 @@ impl Device_Impl {
         out: *mut *mut core::ffi::c_void,
     ) -> windows_core::Result<()> {
         check_out(riid, out)?;
-        let fence: ID3D12Fence1 = Fence::new(&self.to_object(), initial, flags)?.into();
+        let fence: ID3D12Fence1 = Fence::new(&self.to_object(), initial, flags)?
+            .into_com()
+            .into_interface();
         hand_out(&fence, riid, out)
     }
 

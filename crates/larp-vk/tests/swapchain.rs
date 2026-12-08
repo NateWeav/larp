@@ -652,6 +652,37 @@ fn frames_cleared_and_copied_into_the_back_buffers_are_presented_in_every_format
 }
 
 /// A back buffer is a resource made otherwise than by the device: its
+/// A swap chain and its back buffers answer `QueryInterface` as DXGI's
+/// and D3D12's do: none of `IInspectable`, `IAgileObject` and `IMarshal`
+/// (`query_interface.rs` for the other kinds of object).
+#[test]
+fn a_swap_chain_and_its_buffers_answer_query_interface_as_dxgis_do() {
+    let results = both(|host, device| {
+        let Some(window) = Window::new(64, 48) else {
+            return Vec::new();
+        };
+        let q = queue(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+        let sc = swap_chain(
+            host,
+            &q,
+            &window,
+            &desc(64, 48, DXGI_FORMAT_R8G8B8A8_UNORM, 2),
+        );
+        // SAFETY: a live swap chain of two buffers.
+        let buffer: ID3D12Resource = unsafe { sc.GetBuffer(0) }.expect("a back buffer");
+        vec![
+            ("swap chain", answers(&sc.cast().unwrap())),
+            ("back buffer", answers(&buffer.cast().unwrap())),
+        ]
+    });
+    for (host, kinds) in &results {
+        for (kind, answered) in kinds {
+            assert_answers_as_d3d12(&format!("{host:?}: the {kind}"), answered);
+        }
+    }
+    same("what a swap chain and its buffer answer", &results);
+}
+
 /// `GetDesc` and `GetDesc1` return their result's address as C++ calls
 /// them, as every resource's do (`struct_return.rs`).
 #[test]

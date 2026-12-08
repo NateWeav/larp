@@ -194,13 +194,15 @@ impl Drop for Pool {
 }
 
 /// `ID3D12CommandAllocator`.
-#[implement(ID3D12CommandAllocator)]
+#[implement(ID3D12CommandAllocator, Agile = false)]
 pub struct Allocator {
     pub base: Base,
     pub device: ComObject<Device>,
     pub kind: D3D12_COMMAND_LIST_TYPE,
     pub pool: Arc<Pool>,
 }
+
+crate::d3d12::abi::object!(Allocator, Allocator_Impl, interface1_id3d12commandallocat: ID3D12CommandAllocator_Vtbl {});
 
 impl Allocator {
     pub fn new(
@@ -382,7 +384,7 @@ fn crumb_name(why: End) -> Option<&'static str> {
 }
 
 /// `ID3D12GraphicsCommandList`.
-#[implement(ID3D12GraphicsCommandList10)]
+#[implement(ID3D12GraphicsCommandList10, Agile = false)]
 pub struct List {
     pub base: Base,
     pub device: ComObject<Device>,
@@ -391,6 +393,8 @@ pub struct List {
     /// What the queues submit, once closed.
     closed: Mutex<Option<Closed>>,
 }
+
+crate::d3d12::abi::object!(List, List_Impl, interface1_id3d12graphicscomman: ID3D12GraphicsCommandList10_Vtbl {});
 
 /// A barrier from all work and its writes to all later work, and to the
 /// CPU's reads and writes.
