@@ -1071,13 +1071,28 @@ impl Device_Impl {
                     .enumerate()
                     .map(|(i, &f)| {
                         let a = &blend.attachments[i];
+                        // A `B8G8R8X8` target is a `B8G8R8A8` image here:
+                        // D3D12 reads its destination alpha as 1, Vulkan
+                        // would read the byte in memory.
+                        let x8 = matches!(d.targets.get(i).map(|f| f.0), Some(88 | 93));
+                        let factor = |f: vk::BlendFactor| match f {
+                            vk::BlendFactor::DST_ALPHA if x8 => vk::BlendFactor::ONE,
+                            vk::BlendFactor::ONE_MINUS_DST_ALPHA if x8 => vk::BlendFactor::ZERO,
+                            f => f,
+                        };
+                        // min(As, 1 - Ad) for colour is 0 where Ad is 1;
+                        // for alpha the factor is 1 whatever Ad is.
+                        let colour_factor = |f: vk::BlendFactor| match f {
+                            vk::BlendFactor::SRC_ALPHA_SATURATE if x8 => vk::BlendFactor::ZERO,
+                            f => factor(f),
+                        };
                         pl::AttachmentBlend {
                             enable: a.blend,
-                            src_color: a.src_color,
-                            dst_color: a.dst_color,
+                            src_color: colour_factor(a.src_color),
+                            dst_color: colour_factor(a.dst_color),
                             color_op: a.color_op,
-                            src_alpha: a.src_alpha,
-                            dst_alpha: a.dst_alpha,
+                            src_alpha: factor(a.src_alpha),
+                            dst_alpha: factor(a.dst_alpha),
                             alpha_op: a.alpha_op,
                             write_mask: if f == vk::Format::UNDEFINED {
                                 vk::ColorComponentFlags::empty()

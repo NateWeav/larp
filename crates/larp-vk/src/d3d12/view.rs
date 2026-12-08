@@ -951,22 +951,20 @@ pub fn sampler(shared: &Shared, desc: &state::SamplerDesc) -> Result<vk::Sampler
         });
         s.unnormalized = false;
     }
-    // A custom colour without a format needs `customBorderColorWithoutFormat`,
-    // which the device is not made with: the nearest of Vulkan's three.
-    if s.custom_border.is_some() {
+    // A custom colour without a format needs `customBorderColorWithoutFormat`:
+    // on a device made without it, the nearest of Vulkan's three.
+    let caps = *shared.core.vk.caps();
+    if s.custom_border.is_some()
+        && !(caps.custom_border_color && caps.custom_border_color_without_format)
+    {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
             tracing::warn!(
                 "d3d12 on vulkan: a sampler's border colour is none of Vulkan's three: transparent black (said once)"
             )
         });
-        s.custom_border = None;
-        s.border_color = match s.border_color {
-            vk::BorderColor::INT_CUSTOM_EXT => vk::BorderColor::INT_TRANSPARENT_BLACK,
-            _ => vk::BorderColor::FLOAT_TRANSPARENT_BLACK,
-        };
+        plain_border(&mut s);
     }
-    let caps = *shared.core.vk.caps();
     if !caps.sampler_mirror_clamp_to_edge {
         for a in &mut s.address {
             if *a == vk::SamplerAddressMode::MIRROR_CLAMP_TO_EDGE {
@@ -980,6 +978,23 @@ pub fn sampler(shared: &Shared, desc: &state::SamplerDesc) -> Result<vk::Sampler
     let mut samplers = shared.samplers.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(&made) = samplers.get(&s) {
         return Ok(made);
+    }
+    // `maxCustomBorderColorSamplers` is at least 32 where the extension
+    // is: past that many colours of the title's own, the nearest of
+    // Vulkan's three again.
+    if s.custom_border.is_some()
+        && samplers.keys().filter(|k| k.custom_border.is_some()).count() >= CUSTOM_BORDERS
+    {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::warn!(
+                "d3d12 on vulkan: more than {CUSTOM_BORDERS} samplers with border colours of their own: transparent black for the rest (said once)"
+            )
+        });
+        plain_border(&mut s);
+        if let Some(&made) = samplers.get(&s) {
+            return Ok(made);
+        }
     }
     if samplers.len() as u64 >= u64::from(l.max_samplers) {
         return Err(format!("past the device's {} samplers", l.max_samplers));
@@ -1017,6 +1032,19 @@ pub fn sampler(shared: &Shared, desc: &state::SamplerDesc) -> Result<vk::Sampler
         .map_err(|e| format!("vkCreateSampler: {e:?}"))?;
     samplers.insert(s, made);
     Ok(made)
+}
+
+/// Samplers with a border colour of the title's own a device is sure to
+/// make (`maxCustomBorderColorSamplers`' least value).
+const CUSTOM_BORDERS: usize = 32;
+
+/// `s` with transparent black for its own border colour.
+fn plain_border(s: &mut crate::convert::state::Sampler) {
+    s.custom_border = None;
+    s.border_color = match s.border_color {
+        vk::BorderColor::INT_CUSTOM_EXT => vk::BorderColor::INT_TRANSPARENT_BLACK,
+        _ => vk::BorderColor::FLOAT_TRANSPARENT_BLACK,
+    };
 }
 
 use crate::d3d12::device::Device;
