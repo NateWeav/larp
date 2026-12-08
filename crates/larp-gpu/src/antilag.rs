@@ -180,7 +180,15 @@ fn api(make: bool) -> Option<&'static Api> {
             let made = crate::host::host()
                 .map(|h| h.device.clone())
                 .ok_or_else(|| "no host device".to_owned())
-                .and_then(|device| create(&device));
+                .and_then(|device| {
+                    // The D3D12 driver's extension takes a D3D12 device: on the
+                    // Vulkan host Anti-Lag 2 is the low-latency setting's
+                    // (`LARP_REFLEX`, `VK_AMD_anti_lag`).
+                    if crate::host::on_vulkan() {
+                        return Err("not on the Vulkan host, where LARP_REFLEX turns AMD's Anti-Lag 2 on".to_owned());
+                    }
+                    create(&device)
+                });
             match &made {
                 Ok(_) => tracing::info!("Anti-Lag 2 active"),
                 Err(why) => tracing::info!("Anti-Lag 2 requested but unavailable: {why}"),
