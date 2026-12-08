@@ -121,11 +121,19 @@ struct Placed {
     size: u64,
 }
 
+/// The objects of each buffer, by offset: shared with the core's watcher,
+/// whose report of a lost device says what structure a root address's
+/// buffer holds ([`holding`]).
+type Sites = Mutex<HashMap<vk::Buffer, BTreeMap<u64, Site>>>;
+
 /// The objects at one offset of a buffer, and which is current.
 #[derive(Default)]
 struct Site {
     placed: Vec<Placed>,
     current: Option<usize>,
+    /// The level the last build or copy there wrote: top (`true`) or
+    /// bottom; `None` before one (for a device-loss report).
+    top: Option<bool>,
 }
 
 /// What [`Raytracing::place`] wants of the object at an address.
@@ -178,7 +186,7 @@ pub struct Raytracing {
     /// The vertex formats the device builds from, as D3D12 names them.
     vertex: Vec<(DXGI_FORMAT, vk::Format)>,
     /// The objects of each buffer, by offset.
-    sites: Mutex<HashMap<vk::Buffer, BTreeMap<u64, Site>>>,
+    sites: Arc<Sites>,
     /// The tile every unmapped page of a reserved structure buffer is
     /// bound to, made with the first such buffer.
     filler: Mutex<Option<Memory>>,
@@ -498,9 +506,13 @@ impl Raytracing {
             ext,
             scratch_align,
             vertex,
-            sites: Mutex::default(),
+            sites: Arc::default(),
             filler: Mutex::default(),
         };
+        {
+            let (vk, sites) = (core.vk.clone(), rt.sites.clone());
+            core.watch_structures(Box::new(move |a| holding(&vk, &sites, a)));
+        }
         match rt.identity() {
             Ok(()) => {
                 tracing::info!(
@@ -719,6 +731,29 @@ impl Raytracing {
         })
     }
 
+    /// The structure the buffer at `address` holds ([`holding`]).
+    pub fn holding(&self, address: u64) -> Option<crate::d3d12::crumbs::Structure> {
+        holding(&self.core.vk, &self.sites, address)
+    }
+
+    /// The level the structure at `found` was built as, where known.
+    fn level(&self, found: &Found) -> Option<bool> {
+        let sites = self.sites.lock().unwrap_or_else(|e| e.into_inner());
+        sites.get(&found.buffer)?.get(&found.offset)?.top
+    }
+
+    /// `found` is now what its address holds, of level `top`.
+    fn written_as(&self, found: &Found, top: Option<bool>) {
+        self.written(found);
+        let mut sites = self.sites.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(site) = sites
+            .get_mut(&found.buffer)
+            .and_then(|s| s.get_mut(&found.offset))
+        {
+            site.top = top;
+        }
+    }
+
     /// `found` is now what its address holds.
     fn written(&self, found: &Found) {
         let mut sites = self.sites.lock().unwrap_or_else(|e| e.into_inner());
@@ -845,9 +880,44 @@ impl Raytracing {
     }
 }
 
+/// The structure the buffer at `address` holds, for a device-loss
+/// report: the current one `address` lies in, else the first current
+/// one of the buffer.
+fn holding(
+    vk: &crate::Device,
+    sites: &Sites,
+    address: u64,
+) -> Option<crate::d3d12::crumbs::Structure> {
+    let holding = addresses::holding(vk, address);
+    let sites = sites.lock().unwrap_or_else(|e| e.into_inner());
+    let mut first = None;
+    for &(buffer, start, _) in &holding {
+        let Some(by_offset) = sites.get(&buffer) else {
+            continue;
+        };
+        for (&offset, site) in by_offset {
+            let Some(p) = site.current.and_then(|i| site.placed.get(i)) else {
+                continue;
+            };
+            let at = start + offset;
+            let s = crate::d3d12::crumbs::Structure {
+                address: at,
+                size: p.size,
+                top: site.top,
+                inside: (at..at + p.size).contains(&address),
+            };
+            if s.inside {
+                return Some(s);
+            }
+            first.get_or_insert(s);
+        }
+    }
+    first
+}
+
 impl Drop for Raytracing {
     fn drop(&mut self) {
-        let sites = std::mem::take(self.sites.get_mut().unwrap_or_else(|e| e.into_inner()));
+        let sites = std::mem::take(&mut *self.sites.lock().unwrap_or_else(|e| e.into_inner()));
         let raws: Vec<_> = sites
             .into_values()
             .flat_map(|s| s.into_values())
@@ -1042,7 +1112,13 @@ impl List {
             }
         };
         let mut recorded = false;
-        self.record(End::RayTracing, |_, command, _| {
+        let top = desc.Inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
+        let dst_at = desc.DestAccelerationStructureData;
+        self.record_open(End::RayTracing, |o| {
+            let command = o.command;
+            if let Some(r) = o.crumbs.as_mut() {
+                r.build(dst_at);
+            }
             let info = inputs
                 .info()
                 .src_acceleration_structure(
@@ -1064,7 +1140,7 @@ impl List {
         if !recorded {
             return;
         }
-        rt.written(&dst);
+        rt.written_as(&dst, Some(top));
         if !posts.is_empty() {
             // The build's result before its sizes are read (D3D12 writes
             // post-build information as part of the build).
@@ -1257,7 +1333,7 @@ impl List {
             recorded = true;
         });
         if recorded {
-            rt.written(&dst);
+            rt.written_as(&dst, rt.level(&src));
         }
     }
 }

@@ -326,6 +326,30 @@ impl Open<'_> {
         r.mark(crumbs, marker, self.command, what, pipeline, args, outside);
     }
 
+    /// Whether the draw or dispatch about to be recorded is one
+    /// `LARP_VK_ISOLATE` names ([`crate::d3d12::core::Isolate`]): its
+    /// pipeline state's name holds one of the shader hashes. One load of
+    /// a flag where the variable is not set.
+    #[inline]
+    pub fn isolated(&self) -> bool {
+        if !self.core.isolate.on() {
+            return false;
+        }
+        self.isolated_slow()
+    }
+
+    #[cold]
+    fn isolated_slow(&self) -> bool {
+        let Some(label) = self.binder.pipeline.and_then(|i| self.held.get(i).label()) else {
+            return false;
+        };
+        let hit = self.core.isolate.matches(&label);
+        if hit {
+            self.core.isolate.count();
+        }
+        hit
+    }
+
     /// A barrier was recorded: the breadcrumbs' `done` follows it
     /// ([`crate::d3d12::crumbs::Recorder::passed`]).
     pub fn passed(&mut self) {
@@ -370,7 +394,7 @@ pub struct List {
 
 /// A barrier from all work and its writes to all later work, and to the
 /// CPU's reads and writes.
-fn full_barrier(device: &ash::Device, command: vk::CommandBuffer, host: bool) {
+pub(crate) fn full_barrier(device: &ash::Device, command: vk::CommandBuffer, host: bool) {
     let mut dst_stage = vk::PipelineStageFlags2::ALL_COMMANDS;
     let mut dst_access = vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE;
     if host {
@@ -726,6 +750,7 @@ impl List {
                     texts: std::mem::take(&mut rec.texts),
                     args: std::mem::take(&mut rec.args),
                     pipelines: held.labels(),
+                    builds: std::mem::take(&mut rec.builds),
                 },
             );
         }

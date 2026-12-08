@@ -1633,3 +1633,37 @@ fn rays_through_a_top_level_of_no_instances_miss_everything() {
         }
     }
 }
+
+/// A device-loss report says of a root address in a structure's buffer
+/// which structure that is: its level and size, as built here
+/// ([`larp_vk::d3d12::crumbs::structure_at`]). Ours alone.
+#[test]
+fn an_address_in_a_structure_s_buffer_is_said_to_be_in_it_with_its_level_and_size() {
+    let first = scene();
+    each(|gpu| {
+        if gpu.host != Host::Vulkan {
+            return None;
+        }
+        let flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_NONE;
+        let (_u, b) = gpu.upload(&first);
+        let (offsets, top_at, size) = gpu.layout(&first, &b, flags);
+        let holder = structures(&gpu.device, size);
+        let base = address(&holder);
+        let at: Vec<u64> = offsets.iter().map(|o| base + o).collect();
+        let top = base + top_at;
+        let before = larp_vk::d3d12::crumbs::structure_at(&gpu.device, top);
+        gpu.run(|l| gpu.build_scene(l, &first, &b, &at, &holder, top, flags));
+        let t = larp_vk::d3d12::crumbs::structure_at(&gpu.device, top + 8).expect("the top level");
+        assert_eq!((t.address, t.top, t.inside), (top, Some(true), true));
+        assert!(t.size > 0 && t.size <= size - top_at);
+        let bottom =
+            larp_vk::d3d12::crumbs::structure_at(&gpu.device, at[0]).expect("a bottom level");
+        assert_eq!(
+            (bottom.address, bottom.top, bottom.inside),
+            (at[0], Some(false), true)
+        );
+        // Nothing was built there before.
+        assert_eq!(before, None);
+        Some(())
+    });
+}

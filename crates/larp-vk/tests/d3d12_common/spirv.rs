@@ -63,6 +63,13 @@ const OPS: &[(&str, u32)] = &[
     ("OpEmitVertex", 218),
     ("OpAtomicIAdd", 234),
     ("OpEndPrimitive", 219),
+    ("OpLogicalAnd", 167),
+    ("OpIEqual", 170),
+    ("OpULessThan", 176),
+    ("OpPhi", 245),
+    ("OpLoopMerge", 246),
+    ("OpBranch", 249),
+    ("OpBranchConditional", 250),
     ("OpLabel", 248),
     ("OpReturn", 253),
     ("OpModuleProcessed", 330),
@@ -126,7 +133,8 @@ const STORAGE: &[(&str, u32)] = &[
     ("PhysicalStorageBuffer", 5349),
 ];
 const CONTROL: &[(&str, u32)] = &[("None", 0)];
-const ACCESS: &[(&str, u32)] = &[("None", 0), ("Aligned", 2)];
+// `VolatileAligned`: both bits (one word for the two, as the mask is).
+const ACCESS: &[(&str, u32)] = &[("None", 0), ("Aligned", 2), ("VolatileAligned", 3)];
 const IMAGE_OPERANDS: &[(&str, u32)] = &[("Lod", 2)];
 
 /// The enumerants operand `index` (after the result id, if any, is taken
@@ -144,7 +152,7 @@ fn enumerants(op: &str, index: usize, before: &[String]) -> Option<&'static [(&'
         ("OpMemberDecorate", 3) if before[2] == "BuiltIn" => BUILTINS,
         ("OpTypePointer", 0) => STORAGE,
         ("OpVariable", 1) => STORAGE,
-        ("OpFunction", 1) => CONTROL,
+        ("OpFunction", 1) | ("OpLoopMerge", 2) => CONTROL,
         ("OpLoad", 2) | ("OpStore", 2) => ACCESS,
         ("OpImageSampleExplicitLod", 3) | ("OpImageFetch", 3) => IMAGE_OPERANDS,
         _ => return None,

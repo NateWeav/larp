@@ -1596,6 +1596,13 @@ impl List {
         let functions = &self.device.draws;
         self.with_open(|o| {
             o.mark(what, Some(true));
+            // `LARP_VK_ISOLATE`: the draw alone between two full barriers,
+            // outside any scope.
+            let isolated = o.isolated();
+            if isolated {
+                o.end_scope(End::Barrier);
+                crate::d3d12::list::full_barrier(o.device, o.command, false);
+            }
             let b = &mut *o.binder;
             let drawn = if b.ready & shape.bit() != 0 && o.scopes.is_open() {
                 // Nothing set since a draw of this shape readied the
@@ -1624,6 +1631,10 @@ impl List {
                     tracing::error!(error = %format!("{e:#}"), "{what}: dropped");
                     o.fail(E_INVALIDARG);
                 }
+            }
+            if isolated {
+                o.end_scope(End::Barrier);
+                crate::d3d12::list::full_barrier(o.device, o.command, false);
             }
         });
     }

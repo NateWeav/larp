@@ -23,18 +23,26 @@
 //! in flight when the GPU stopped (those started since the last barrier
 //! it passed); one whose `done` is its count had finished. Barriers,
 //! setters and markers are not numbered: they read no memory a shader
-//! names.
+//! names. At [`Level::Each`] a `done` is recorded after every command
+//! too (ahead of the next one's `started`), so `done` says which commands
+//! had really finished, not only those before the last barrier, and the
+//! span in flight narrows to what the GPU had started and not finished;
+//! nothing waits for it (unlike [`Level::Serial`]).
 //!
 //! **On the CPU.** Each numbered command is noted as the list records it
 //! ([`Mark`]): what it is, the pipeline state bound (named by the layer:
 //! the title's shader hashes), the last marker or event text the layer
 //! set before it, and, at [`Level::Arguments`], the root arguments and
-//! the view heap it ran with. At `Close` the notes become the slot's
+//! the view heap it ran with; a structure build, the address it builds
+//! at. At `Close` the notes become the slot's
 //! [`Trail`], with the names of the recording's pipeline states (each
 //! read once and shared, [`crate::d3d12::pso::PipelineState::label`]; a
 //! trail holding the states would hold the device). When the device
 //! is lost, [`Crumbs::report`] reads the slots and names, for every list
-//! that started and did not finish, the commands in flight.
+//! that started and did not finish, the commands in flight; a root
+//! argument that is an address in a buffer holding a ray-tracing
+//! structure is said to be, with the structure's level and size and the
+//! state of any build of it in a list that had not finished.
 //!
 //! **Cost.** One marker command per numbered command and one per barrier
 //! (a few dwords each in the command buffer; the GPU does not wait for
@@ -71,6 +79,10 @@ pub enum Level {
     /// As `Commands`, with the root arguments and the view heap of each
     /// draw and dispatch.
     Arguments,
+    /// As `Arguments`, and a `done` after every numbered command, not
+    /// only at barriers: what a report says was in flight is what had
+    /// started and not finished. Nothing waits for the markers.
+    Each,
     /// As `Arguments`, and every numbered command outside a rendering
     /// scope waits for all work before it (a barrier from all commands to
     /// all commands ahead of it): one command at a time in flight, so a
@@ -82,19 +94,20 @@ pub enum Level {
 impl Level {
     /// Whether root arguments are kept.
     pub fn arguments(self) -> bool {
-        matches!(self, Level::Arguments | Level::Serial)
+        matches!(self, Level::Arguments | Level::Each | Level::Serial)
     }
 }
 
 impl Level {
-    /// `LARP_VK_BREADCRUMBS`'s words: `0`/`off`, `1`/`on`, `args`.
-    /// `None` for anything else.
+    /// `LARP_VK_BREADCRUMBS`'s words: `0`/`off`, `1`/`on`, `args`,
+    /// `each`, `serial`. `None` for anything else.
     pub fn parse(text: &str) -> Option<Self> {
         match text.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "false" | "no" => Some(Level::Off),
             "1" | "on" | "true" | "yes" | "" => Some(Level::Commands),
             "2" | "args" | "arguments" => Some(Level::Arguments),
             "3" | "serial" => Some(Level::Serial),
+            "each" => Some(Level::Each),
             _ => None,
         }
     }
@@ -132,6 +145,8 @@ pub(crate) struct Recorder {
     pub hint: usize,
     /// The count `done` was last recorded at ([`Recorder::passed`]).
     pub passed: u32,
+    /// Structure builds: the command's number and the address built at.
+    pub builds: Vec<(u32, u64)>,
 }
 
 /// A closed recording's notes, kept with its slot.
@@ -144,6 +159,8 @@ pub struct Trail {
     /// The names of the recording's pipeline states, by the index the
     /// marks use (`None`: not named).
     pub pipelines: Vec<Option<Arc<str>>>,
+    /// Structure builds: the command's number and the address built at.
+    pub builds: Vec<(u32, u64)>,
 }
 
 /// The device's breadcrumbs: the slots' buffer and the trails.
@@ -266,6 +283,7 @@ impl Crumbs {
             last: [(u32::MAX, u32::MAX); 2],
             hint,
             passed: 0,
+            builds: Vec::new(),
         }
     }
 
@@ -290,8 +308,23 @@ impl Crumbs {
     /// The lists that started and did not finish, each with the commands
     /// it had in flight (and the two before them, done), for a log line.
     /// `root` lets a report say what a root address is (a live buffer or
-    /// none: [`crate::d3d12::query::addresses`]).
-    pub fn report(&self, root: &dyn Fn(u64) -> String) -> String {
+    /// none: [`crate::d3d12::query::addresses`]); `structure` what
+    /// ray-tracing structure the buffer at an address holds
+    /// ([`crate::d3d12::raytracing::Raytracing::holding`]).
+    pub fn report(
+        &self,
+        root: &dyn Fn(u64) -> String,
+        structure: &dyn Fn(u64) -> Option<Structure>,
+    ) -> String {
+        let pending = self.pending_builds();
+        let root = |a: u64| {
+            let mut s = root(a);
+            if let Some(st) = structure(a) {
+                s.push_str(&st.describe(&pending));
+            }
+            s
+        };
+        let root: &dyn Fn(u64) -> String = &root;
         let mut out = String::new();
         let mut unfinished = 0;
         for slot in 0..SLOTS {
@@ -342,6 +375,99 @@ impl Crumbs {
     }
 }
 
+/// A ray-tracing structure a root address's buffer holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Structure {
+    /// Where it starts and its bytes.
+    pub address: u64,
+    pub size: u64,
+    /// Top level (`Some(true)`), bottom (`Some(false)`), or not built
+    /// here (made for a copy or a view alone).
+    pub top: Option<bool>,
+    /// The address lies in it (else elsewhere in its buffer).
+    pub inside: bool,
+}
+
+/// A build of a structure in a list that had not finished: the list,
+/// the command's number, and whether it had finished, started or not.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingBuild {
+    pub address: u64,
+    pub list: String,
+    pub n: u32,
+    pub state: &'static str,
+}
+
+impl Structure {
+    /// The words a report adds to a root address in its buffer.
+    pub fn describe(&self, pending: &[PendingBuild]) -> String {
+        let level = match self.top {
+            Some(true) => "a top-level structure",
+            Some(false) => "a bottom-level structure",
+            None => "a structure of no build here",
+        };
+        let place = if self.inside {
+            "in"
+        } else {
+            "in the buffer of"
+        };
+        let mut s = format!(
+            ", {place} {level} at {:#x}, {} bytes",
+            self.address, self.size
+        );
+        let builds: Vec<String> = pending
+            .iter()
+            .filter(|b| b.address == self.address)
+            .map(|b| format!("#{} of list {} ({})", b.n, b.list, b.state))
+            .collect();
+        if builds.is_empty() {
+            s.push_str(", built in no list left unfinished");
+        } else {
+            s.push_str(&format!(
+                ", built in a list left unfinished: {}",
+                builds.join(", ")
+            ));
+        }
+        s
+    }
+}
+
+impl Crumbs {
+    /// The structure builds of every list that started and did not
+    /// finish, with each build's state.
+    pub fn pending_builds(&self) -> Vec<PendingBuild> {
+        let mut out = Vec::new();
+        for slot in 0..SLOTS {
+            let Some(trail) = self.trails[slot as usize]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+            else {
+                continue;
+            };
+            let (started, done) = self.numbers(slot);
+            if started == 0 || done >= trail.marks.len() as u32 {
+                continue;
+            }
+            for &(n, address) in &trail.builds {
+                out.push(PendingBuild {
+                    address,
+                    list: trail.list.clone().unwrap_or_else(|| "unnamed".to_owned()),
+                    n,
+                    state: if n <= done {
+                        "done"
+                    } else if n <= started {
+                        "IN FLIGHT"
+                    } else {
+                        "not begun"
+                    },
+                });
+            }
+        }
+        out
+    }
+}
+
 impl Recorder {
     /// Notes a command about to be recorded and records its markers;
     /// `args` gives the bind point's arguments (`(point, version,
@@ -357,6 +483,12 @@ impl Recorder {
         outside: Option<&ash::Device>,
     ) {
         let n = self.marks.len() as u32 + 1;
+        if self.level == Level::Each {
+            // The command before is done once all work before this point
+            // is: written at the bottom of the pipe, ahead of this one's
+            // start, waiting for nothing.
+            self.passed(crumbs, marker, command);
+        }
         if self.level == Level::Serial
             && let Some(device) = outside
         {
@@ -441,6 +573,11 @@ impl Recorder {
     pub(crate) fn text(&mut self, text: String) {
         self.texts.push(text);
     }
+
+    /// The command numbered last builds a structure at `address`.
+    pub(crate) fn build(&mut self, address: u64) {
+        self.builds.push((self.marks.len() as u32, address));
+    }
 }
 
 /// What `address` (a root view's) is: null, inside a live buffer of
@@ -469,11 +606,71 @@ pub fn loss_report(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device) 
         .cast_object_ref::<crate::d3d12::device::Device>()
         .ok()?;
     let core = &ours.core;
+    let structure = |a: u64| ours.raytracing.as_ref().and_then(|rt| rt.holding(a));
     let crumbs = core.crumbs.as_ref().map_or_else(
         || "breadcrumbs off".to_owned(),
-        |c| format!("breadcrumbs: {}", c.report(&|a| where_is(&core.vk, a))),
+        |c| {
+            format!(
+                "breadcrumbs: {}",
+                c.report(&|a| where_is(&core.vk, a), &structure)
+            )
+        },
     );
     Some(format!("{}; {crumbs}", core.vk.fault_report()))
+}
+
+/// This crate's device behind `device`.
+fn ours(
+    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+) -> Option<windows_core::ComObject<crate::d3d12::device::Device>> {
+    use windows_core::Interface;
+    let ours = device
+        .cast::<windows::Win32::Graphics::Direct3D12::ID3D12Device14>()
+        .ok()?;
+    ours.cast_object::<crate::d3d12::device::Device>().ok()
+}
+
+/// Sets the shader hashes `LARP_VK_ISOLATE` names on `device` (for tests:
+/// the variable is read when the device is made); none turns it off.
+/// `false` for a device not of this crate.
+pub fn set_isolate(
+    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    hashes: &str,
+) -> bool {
+    let Some(d) = ours(device) else {
+        return false;
+    };
+    d.core
+        .isolate
+        .set(crate::d3d12::core::Isolate::parse(hashes));
+    true
+}
+
+/// The draws and dispatches recorded on `device` with `LARP_VK_ISOLATE`'s
+/// barriers around them; `None` for a device not of this crate.
+pub fn isolated_commands(
+    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+) -> Option<u64> {
+    Some(ours(device)?.core.isolate.counted())
+}
+
+/// What the breadcrumbs say of the lists not finished on `device` now
+/// (as [`loss_report`] does of a lost device's); `None` for a device not
+/// of this crate or without breadcrumbs.
+pub fn crumbs_now(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device) -> Option<String> {
+    let d = ours(device)?;
+    let c = d.core.crumbs.as_ref()?;
+    let structure = |a: u64| d.raytracing.as_ref().and_then(|rt| rt.holding(a));
+    Some(c.report(&|a| where_is(&d.core.vk, a), &structure))
+}
+
+/// What ray-tracing structure the buffer at `address` holds on `device`,
+/// as a device-loss report says it; `None` where none is known there.
+pub fn structure_at(
+    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    address: u64,
+) -> Option<Structure> {
+    ours(device)?.raytracing.as_ref()?.holding(address)
 }
 
 /// Root arguments as a snapshot: the view heap's start (two words), the
@@ -555,6 +752,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_root_address_in_a_structure_s_buffer_names_it_and_its_unfinished_builds() {
+        let st = Structure {
+            address: 0x10_0000,
+            size: 4096,
+            top: Some(true),
+            inside: true,
+        };
+        let pending = [
+            PendingBuild {
+                address: 0x10_0000,
+                list: "rays".to_owned(),
+                n: 3,
+                state: "IN FLIGHT",
+            },
+            PendingBuild {
+                address: 0x20_0000,
+                list: "rays".to_owned(),
+                n: 2,
+                state: "done",
+            },
+        ];
+        assert_eq!(
+            st.describe(&pending),
+            ", in a top-level structure at 0x100000, 4096 bytes, built in a list left \
+             unfinished: #3 of list rays (IN FLIGHT)"
+        );
+        let bottom = Structure {
+            top: Some(false),
+            inside: false,
+            ..st
+        };
+        assert_eq!(
+            bottom.describe(&[]),
+            ", in the buffer of a bottom-level structure at 0x100000, 4096 bytes, built in \
+             no list left unfinished"
+        );
+    }
+
+    #[test]
     fn root_arguments_read_back_as_they_were_kept() {
         let values = vec![
             Value::Unset,
@@ -575,6 +811,8 @@ mod tests {
         assert_eq!(Level::parse("1"), Some(Level::Commands));
         assert_eq!(Level::parse("args"), Some(Level::Arguments));
         assert_eq!(Level::parse("serial"), Some(Level::Serial));
+        assert_eq!(Level::parse("each"), Some(Level::Each));
+        assert!(Level::Each.arguments());
         assert_eq!(Level::parse("sometimes"), None);
     }
 }

@@ -1115,9 +1115,18 @@ impl List {
         let core = &self.device.core;
         self.record_open(End::Dispatch, |o| {
             o.binder.ready = 0;
+            // `LARP_VK_ISOLATE`: the dispatch alone between two full
+            // barriers.
+            let isolated = o.isolated();
+            if isolated {
+                crate::d3d12::list::full_barrier(o.device, o.command, false);
+            }
             if let Err(e) = f(o.binder, o.held, core, o.command, o.pool) {
                 tracing::warn!(error = %format!("{e:#}"), "{what}: dropped");
                 o.fail(E_INVALIDARG);
+            }
+            if isolated {
+                crate::d3d12::list::full_barrier(o.device, o.command, false);
             }
         });
     }

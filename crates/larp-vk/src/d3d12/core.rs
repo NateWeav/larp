@@ -141,6 +141,89 @@ struct Watch {
     lost: AtomicBool,
     /// The breadcrumbs, read when the device is lost ([`Watch::lose`]).
     crumbs: std::sync::OnceLock<Arc<crate::d3d12::crumbs::Crumbs>>,
+    /// What ray-tracing structure the buffer at an address holds, for the
+    /// breadcrumbs' report ([`crate::d3d12::raytracing::holding`]).
+    structures: std::sync::OnceLock<Structures>,
+}
+
+/// [`Watch::structures`].
+type Structures = Box<dyn Fn(u64) -> Option<crate::d3d12::crumbs::Structure> + Send + Sync>;
+
+/// `LARP_VK_ISOLATE`: draws and dispatches whose pipeline state's name
+/// holds one of these shader hashes (16 hex digits each) get a full
+/// barrier just before and just after them, to see whether separating
+/// one from its neighbours changes a fault. Read once per device; a test
+/// sets it ([`crate::d3d12::crumbs::set_isolate`]).
+#[derive(Default)]
+pub struct Isolate {
+    on: AtomicBool,
+    hashes: Mutex<Vec<String>>,
+    /// Draws and dispatches recorded with the barriers.
+    counted: AtomicU64,
+}
+
+impl Isolate {
+    /// The variable's hashes, lower case; anything not 16 hex digits is
+    /// said and left out.
+    pub fn parse(text: &str) -> Vec<String> {
+        text.split(',')
+            .map(|h| h.trim().to_ascii_lowercase())
+            .filter(|h| !h.is_empty())
+            .filter(|h| {
+                let ok = h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit());
+                if !ok {
+                    tracing::warn!(value = %h, "LARP_VK_ISOLATE: not a 16-hex-digit shader hash: left out");
+                }
+                ok
+            })
+            .collect()
+    }
+
+    fn from_env() -> Self {
+        let i = Self::default();
+        if let Ok(text) = std::env::var("LARP_VK_ISOLATE") {
+            i.set(Self::parse(&text));
+            if i.on() {
+                tracing::warn!(
+                    hashes = %text,
+                    "d3d12 on vulkan: LARP_VK_ISOLATE: a full barrier before and after each draw \
+                     and dispatch of these shaders"
+                );
+            }
+        }
+        i
+    }
+
+    pub fn set(&self, hashes: Vec<String>) {
+        let on = !hashes.is_empty();
+        *self.hashes.lock().unwrap_or_else(|e| e.into_inner()) = hashes;
+        self.on.store(on, Ordering::Release);
+    }
+
+    /// Whether any hash is set.
+    #[inline]
+    pub fn on(&self) -> bool {
+        self.on.load(Ordering::Relaxed)
+    }
+
+    /// Whether a pipeline state's name holds one of the hashes.
+    pub fn matches(&self, name: &str) -> bool {
+        let name = name.to_ascii_lowercase();
+        self.hashes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|h| name.contains(h.as_str()))
+    }
+
+    pub fn count(&self) {
+        self.counted.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Draws and dispatches recorded with the barriers so far.
+    pub fn counted(&self) -> u64 {
+        self.counted.load(Ordering::Relaxed)
+    }
 }
 
 /// Memory waiting to be filled with zeros ([`Core::zero`]).
@@ -204,6 +287,8 @@ pub struct Core {
     /// ([`crate::d3d12::crumbs`]); `None` where they are off or the device
     /// has no `VK_AMD_buffer_marker`.
     pub crumbs: Option<Arc<crate::d3d12::crumbs::Crumbs>>,
+    /// `LARP_VK_ISOLATE`'s shaders ([`Isolate`]).
+    pub isolate: Isolate,
 }
 
 /// A new timeline semaphore at `initial`.
@@ -278,6 +363,7 @@ impl Core {
             stop: AtomicBool::new(false),
             lost: AtomicBool::new(false),
             crumbs: std::sync::OnceLock::new(),
+            structures: std::sync::OnceLock::new(),
             vk: vk.clone(),
         });
         let pool_info = vk::CommandPoolCreateInfo::default()
@@ -311,6 +397,7 @@ impl Core {
             zero_flushed: AtomicU64::new(0),
             scopes: Mutex::default(),
             crumbs: None,
+            isolate: Isolate::from_env(),
         };
         let mut families = Vec::new();
         let info = core.buffer_info(1 << 16, false, &mut families);
@@ -602,6 +689,12 @@ impl Core {
             }
             m != memory
         });
+    }
+
+    /// Lets the report of a lost device say what ray-tracing structure the
+    /// buffer at an address holds (the device's ray tracing, once).
+    pub(crate) fn watch_structures(&self, f: Structures) {
+        let _ = self.watch.structures.set(f);
     }
 
     /// Brings the new texture `image` out of `UNDEFINED` before any queue
@@ -904,7 +997,10 @@ impl Watch {
                 report = %self.vk.fault_report(),
                 breadcrumbs = %self.crumbs.get().map_or_else(
                     || "off".to_owned(),
-                    |c| c.report(&|a| crate::d3d12::crumbs::where_is(&self.vk, a))
+                    |c| c.report(
+                        &|a| crate::d3d12::crumbs::where_is(&self.vk, a),
+                        &|a| self.structures.get().and_then(|f| f(a)),
+                    )
                 ),
                 "d3d12 on vulkan: the device was lost"
             );
