@@ -1333,7 +1333,10 @@ impl Binder {
                 }
                 Some(_) => (false, 0, 0, false),
             };
-            if new_pso && (all || handle != g.handle) {
+            // Also with the pipeline state unchanged: its optimised link
+            // may have replaced the fast one since the last bind, and the
+            // handle noted below is taken as the one bound.
+            if all || handle != g.handle {
                 // SAFETY: recording inside a rendering scope whose
                 // attachments are the pipeline's (the key).
                 unsafe {
