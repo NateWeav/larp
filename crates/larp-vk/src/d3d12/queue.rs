@@ -309,7 +309,6 @@ impl Queue {
             {
                 return Err("a range past the heap's end");
             }
-            resource.holds(heap);
         }
         // A buffer of structures has its NULL tiles bound to the filler,
         // one tile each ([`crate::d3d12::raytracing`]).
@@ -343,7 +342,14 @@ impl Queue {
             .buffer(resource.buffer)
             .binds(&memory_binds)];
         core.bind_sparse(self.slot, &buffer_binds)
-            .map_err(|_| "vkQueueBindSparse failed")
+            .map_err(|_| "vkQueueBindSparse failed")?;
+        // The buffer holds the heaps it has tiles in; one it has none in
+        // any more goes once the binding (and all before it) has run.
+        let released = resource.remap(&binds, heap.as_ref());
+        if !released.is_empty() {
+            core.retire(move |_| drop(released));
+        }
+        Ok(())
     }
 }
 

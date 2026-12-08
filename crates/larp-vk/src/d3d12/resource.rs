@@ -42,9 +42,116 @@ enum Place {
     /// tiles not mapped are bound to the device's filler tile
     /// ([`crate::d3d12::raytracing`]).
     Reserved {
-        heaps: Mutex<Vec<ComObject<Heap>>>,
+        heaps: Mutex<Mapped<ComObject<Heap>>>,
         structures: bool,
     },
+}
+
+/// The heaps a reserved buffer's tiles are mapped to: each tile's heap,
+/// and each heap with the number of tiles in it. A heap no tile is mapped
+/// to any more is let go ([`Mapped::remap`]), so a long-lived buffer does
+/// not hold every heap it was ever mapped to.
+pub struct Mapped<H> {
+    /// Each tile's heap, by its place in `heaps`; [`Mapped::NONE`] for
+    /// none.
+    tiles: Vec<u32>,
+    /// The heaps, each with its key and its tiles mapped; `None` where a
+    /// heap was let go (its place reused).
+    heaps: Vec<Option<(H, u64, u64)>>,
+}
+
+impl<H> Default for Mapped<H> {
+    fn default() -> Self {
+        Self {
+            tiles: Vec::new(),
+            heaps: Vec::new(),
+        }
+    }
+}
+
+impl<H: Clone> Mapped<H> {
+    const NONE: u32 = u32::MAX;
+
+    /// Tiles mapped as `binds` say (each run of tiles to a heap, named by
+    /// `heap` and its key, or to NULL), the buffer of `total` tiles: the
+    /// heaps no tile is mapped to any more, to let go once the binding
+    /// that unmapped them has run.
+    pub fn remap(
+        &mut self,
+        total: u64,
+        binds: &[(u64, u64, To)],
+        heap: Option<(&H, u64)>,
+    ) -> Vec<H> {
+        if self.tiles.len() < total as usize {
+            self.tiles.resize(total as usize, Self::NONE);
+        }
+        let place = heap.map(|(h, key)| {
+            if let Some(i) = self
+                .heaps
+                .iter()
+                .position(|e| e.as_ref().is_some_and(|e| e.1 == key))
+            {
+                return i as u32;
+            }
+            let entry = Some((h.clone(), key, 0));
+            match self.heaps.iter().position(Option::is_none) {
+                Some(i) => {
+                    self.heaps[i] = entry;
+                    i as u32
+                }
+                None => {
+                    self.heaps.push(entry);
+                    (self.heaps.len() - 1) as u32
+                }
+            }
+        });
+        let mut touched = Vec::new();
+        for &(tile, count, to) in binds {
+            let new = match to {
+                To::Heap(_) => place.unwrap_or(Self::NONE),
+                To::Null => Self::NONE,
+            };
+            for t in tile..(tile + count).min(self.tiles.len() as u64) {
+                let old = std::mem::replace(&mut self.tiles[t as usize], new);
+                if old == new {
+                    continue;
+                }
+                if old != Self::NONE
+                    && let Some(Some(e)) = self.heaps.get_mut(old as usize)
+                {
+                    e.2 -= 1;
+                    touched.push(old);
+                }
+                if new != Self::NONE
+                    && let Some(Some(e)) = self.heaps.get_mut(new as usize)
+                {
+                    e.2 += 1;
+                }
+            }
+        }
+        if let Some(p) = place {
+            touched.push(p);
+        }
+        touched.sort_unstable();
+        touched.dedup();
+        touched
+            .into_iter()
+            .filter_map(|i| {
+                let e = &mut self.heaps[i as usize];
+                if e.as_ref().is_some_and(|e| e.2 == 0) {
+                    e.take().map(|(h, _, _)| h)
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    /// Every heap held, for the buffer's end.
+    pub fn take_all(&mut self) -> Vec<H> {
+        self.tiles.clear();
+        self.heaps.drain(..).flatten().map(|(h, _, _)| h).collect()
+    }
 }
 
 /// `ID3D12Resource`.
@@ -513,14 +620,20 @@ impl Resource {
         matches!(self.place, Place::Reserved { .. })
     }
 
-    /// Holds `heap` while the buffer may have tiles of it.
-    pub fn holds(&self, heap: &ComObject<Heap>) {
-        if let Place::Reserved { heaps, .. } = &self.place {
-            let mut heaps = heaps.lock().unwrap_or_else(|e| e.into_inner());
-            if !heaps.iter().any(|h| h.raw == heap.raw) {
-                heaps.push(heap.clone());
-            }
-        }
+    /// Notes the tiles `binds` mapped (to `heap`, or to NULL): the buffer
+    /// holds a heap while it has tiles in it, and gives back the heaps it
+    /// has none in any more (to let go once the binding has run).
+    pub fn remap(
+        &self,
+        binds: &[(u64, u64, To)],
+        heap: Option<&ComObject<Heap>>,
+    ) -> Vec<ComObject<Heap>> {
+        let Place::Reserved { heaps, .. } = &self.place else {
+            return Vec::new();
+        };
+        let total = self.desc.Width.div_ceil(TILE);
+        let mut heaps = heaps.lock().unwrap_or_else(|e| e.into_inner());
+        heaps.remap(total, binds, heap.map(|h| (h, vk::Handle::as_raw(h.raw))))
     }
 
     fn map(
@@ -663,7 +776,10 @@ impl Drop for Resource {
             Place::Placed { heap } => (None, vec![heap.clone()]),
             Place::Reserved { heaps, .. } => (
                 None,
-                std::mem::take(heaps.get_mut().unwrap_or_else(|e| e.into_inner())),
+                heaps
+                    .get_mut()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take_all(),
             ),
         };
         let memory = memory.map(|m| {
@@ -821,6 +937,40 @@ pub fn tile_binds(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A heap a reserved buffer no longer has a tile in is given back; one
+    /// it still has tiles in is kept; one mapped again is held again.
+    #[test]
+    fn a_reserved_buffer_lets_go_of_a_heap_once_no_tile_is_mapped_to_it() {
+        let mut m: Mapped<&str> = Mapped::default();
+        // Tiles 0..4 to heap a, 4..6 to heap b.
+        assert!(
+            m.remap(8, &[(0, 4, To::Heap(0))], Some((&"a", 1)))
+                .is_empty()
+        );
+        assert!(
+            m.remap(8, &[(4, 2, To::Heap(0))], Some((&"b", 2)))
+                .is_empty()
+        );
+        // Half of a unmapped: a kept.
+        assert!(m.remap(8, &[(0, 2, To::Null)], None).is_empty());
+        // Tiles 2..4 moved from a to b: a given back.
+        assert_eq!(
+            m.remap(8, &[(2, 2, To::Heap(8))], Some((&"b", 2))),
+            vec!["a"]
+        );
+        // b unmapped whole: given back.
+        assert_eq!(m.remap(8, &[(0, 8, To::Null)], None), vec!["b"]);
+        // a mapped again: held again, and given back at the end.
+        assert!(
+            m.remap(8, &[(7, 1, To::Heap(3))], Some((&"a", 1)))
+                .is_empty()
+        );
+        assert_eq!(m.take_all(), vec!["a"]);
+        // A heap mapped to no tile at all (every tile skipped) is not kept.
+        let mut m: Mapped<&str> = Mapped::default();
+        assert_eq!(m.remap(8, &[], Some((&"c", 3))), vec!["c"]);
+    }
 
     fn buffer(width: u64) -> D3D12_RESOURCE_DESC1 {
         D3D12_RESOURCE_DESC1 {
