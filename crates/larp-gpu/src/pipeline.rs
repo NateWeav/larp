@@ -64,7 +64,17 @@ pub(crate) struct Shader {
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
+    /// The host code of the translation and of the quad mask variant
+    /// ([`Shader::code`]), kept apart from the rest of each so that it can
+    /// be let go of ([`let_go_of_code`]).
+    pub(crate) code: [Code; 2],
 }
+
+/// A translation's host code ([`Shader::code`]): `None` once let go of,
+/// until it is next asked for; with the [`let_go_of_code`] round it was
+/// last asked for in.
+#[derive(Default)]
+pub(crate) struct Code(Mutex<(Option<Arc<[u8]>>, u64)>);
 
 impl std::fmt::Debug for Shader {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -76,7 +86,7 @@ impl std::fmt::Debug for Shader {
 static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None);
 
 /// For the memory lines: containers kept and their bytes, translations
-/// kept and the bytes of their host code. None of them is ever let go.
+/// kept and the bytes of their host code held now ([`let_go_of_code`]).
 static KEPT: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// What the shader table keeps in memory: containers and their bytes,
@@ -112,6 +122,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 container: Arc::from(bytes),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
+                code: Default::default(),
             })
         })
         .clone()
@@ -135,6 +146,12 @@ pub(crate) struct Translated {
     pub(crate) threads: Option<[u32; 3]>,
     /// Its code is a replacement's (`crate::shader_replace`), not the translation's.
     pub(crate) replaced: bool,
+    /// Its code is SPIR-V (`HostShader::spirv`). The code itself is in
+    /// [`Shader::code`], not in `host.dxil`.
+    pub(crate) spirv: bool,
+    /// Its code is the shader cache's translation of the container as it
+    /// is, which [`Shader::code`] can read again once it was let go of.
+    reloadable: bool,
 }
 
 impl Shader {
@@ -207,7 +224,10 @@ impl Shader {
                         );
                     }
                     KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                }
+                if let Ok(t) = &mut done {
+                    t.reloadable = !without && !t.replaced;
+                    self.code[0].keep(std::mem::take(&mut t.host.dxil));
                 }
                 match &done {
                     Ok(t) => tracing::trace!(
@@ -293,6 +313,9 @@ impl Shader {
                         );
                         #[cfg(feature = "diagnostics")]
                         crate::draw::quad_variant_translated(first, stores);
+                        let mut t = t;
+                        t.reloadable = true;
+                        self.code[1].keep(std::mem::take(&mut t.host.dxil));
                         Some(t)
                     }
                     Err(e) => {
@@ -307,6 +330,119 @@ impl Shader {
             },
         )
     }
+}
+
+impl Code {
+    /// Keeps `code` (a translation's, just made or read again).
+    fn keep(&self, code: Vec<u8>) {
+        KEPT[3].fetch_add(code.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        let mut c = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        c.0 = Some(Arc::from(code));
+        c.1 = ROUND.load(std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The code, if held, now marked as asked for in this round.
+    fn get(&self) -> Option<Arc<[u8]>> {
+        let mut c = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        c.1 = ROUND.load(std::sync::atomic::Ordering::Relaxed);
+        c.0.clone()
+    }
+
+    /// Lets go of the code unless it was asked for in round `since` or
+    /// later; its bytes.
+    fn let_go(&self, since: u64) -> u64 {
+        let mut c = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if c.1 >= since {
+            return 0;
+        }
+        let bytes = c.0.take().map_or(0, |code| code.len() as u64);
+        KEPT[3].fetch_sub(bytes, std::sync::atomic::Ordering::Relaxed);
+        bytes
+    }
+}
+
+/// The round of [`let_go_of_code`]: code asked for in it is kept by the
+/// next.
+static ROUND: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+impl Shader {
+    /// The host code of its translation, or with `quad` of its quad mask
+    /// variant: what a host pipeline is made from. Read again from the
+    /// shader cache where it was let go of ([`let_go_of_code`]); `None` for
+    /// a shader that does not translate.
+    pub(crate) fn code(&self, quad: bool) -> Option<Arc<[u8]>> {
+        let t = if quad { self.quad_translated()? } else { self.translated()? };
+        let cell = &self.code[usize::from(quad)];
+        if let Some(code) = cell.get() {
+            return Some(code);
+        }
+        if !t.reloadable {
+            return None;
+        }
+        let read = if quad {
+            crate::shader_cache::host_shader_quad_masked(&self.container)
+        } else {
+            crate::shader_cache::host_shader(&self.container)
+        };
+        match read {
+            Ok(host) => {
+                READ_AGAIN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                cell.keep(host.dxil);
+                cell.get()
+            }
+            Err(e) => {
+                tracing::warn!(stage = self.stage, hash = %self.hash, error = %e, "shader: its code, let go of, did not read again");
+                None
+            }
+        }
+    }
+}
+
+/// Translations' code read again after it was let go of ([`Shader::code`]).
+static READ_AGAIN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// On the Vulkan host: lets go of the host code of every translation (with
+/// `all`), or of those not asked for since the last call, keeping the rest
+/// of each. A translation's code is
+/// needed only to make a host pipeline, and the warm-up translates every
+/// program the title made in earlier runs: some 19,000 SPIR-V modules,
+/// about 3.5 GB, held for the run though nearly all their pipelines are
+/// made (or passed over) by then. Code let go of is read again from the
+/// shader cache when a pipeline is next made with it ([`Shader::code`]),
+/// or translated again where the cache is off.
+/// Says what it let go of. Nothing on D3D12, whose translations stay as
+/// they were.
+pub(crate) fn let_go_of_code(all: bool) {
+    if !crate::host::on_vulkan() {
+        return;
+    }
+    // The round that ends now: code asked for in it is kept, unless `all`.
+    let ended = ROUND.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let keep_from = if all { u64::MAX } else { ended };
+    let shaders: Vec<Arc<Shader>> = SHADERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|m| m.values().cloned().collect())
+        .unwrap_or_default();
+    let (mut bytes, mut codes) = (0, 0);
+    for s in &shaders {
+        for (i, cell) in s.code.iter().enumerate() {
+            let t = if i == 0 { s.translated.get() } else { s.quad.get() };
+            if t.and_then(Option::as_ref).is_some_and(|t| t.reloadable) {
+                let b = cell.let_go(keep_from);
+                bytes += b;
+                codes += u64::from(b > 0);
+            }
+        }
+    }
+    tracing::info!(
+        codes,
+        mb = bytes >> 20,
+        held_mb = KEPT[3].load(std::sync::atomic::Ordering::Relaxed) >> 20,
+        read_again = READ_AGAIN.load(std::sync::atomic::Ordering::Relaxed),
+        "shader translations: host code not asked for lately let go of (read again from the shader cache when needed)"
+    );
 }
 
 /// The time taken to have a shader's translation (or its quad mask
@@ -366,7 +502,10 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
             first.translated()?;
             larp_shader::emit::quad_mask_ps_for(&first.container, &larp_shader::emit::Target::Spirv(options))
         }
-        None => larp_shader::emit::quad_mask_ps(&first.translated()?.host.dxil),
+        None => {
+            first.translated()?;
+            larp_shader::emit::quad_mask_ps(&first.code(false)?)
+        }
     };
     let host = match made {
         Ok(host) => host,
@@ -375,6 +514,9 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
             return None;
         }
     };
+    let mut host = host;
+    let spirv = host.spirv().is_some();
+    let code = std::mem::take(&mut host.dxil);
     let translated = OnceLock::new();
     let _ = translated.set(Some(Translated {
         host,
@@ -384,15 +526,20 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         stores_images: false,
         threads: None,
         replaced: false,
+        spirv,
+        reloadable: false,
     }));
-    Some(Arc::new(Shader {
+    let shader = Shader {
         stage: "pixel",
         // (not a program's hash: nothing is found by it)
         hash: format!("{}-quad-mask", first.hash),
         container: Arc::from([]),
         translated,
         quad: OnceLock::new(),
-    }))
+        code: Default::default(),
+    };
+    shader.code[0].keep(code);
+    Some(Arc::new(shader))
 }
 
 /// For a program that does not translate, what its replacement binds when
@@ -450,7 +597,8 @@ fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::N
         })
         .map(|p| p.used)
         .unwrap_or_default();
-    Translated { host, used, stores, stores_by_address, stores_images, threads, replaced: false }
+    let spirv = host.spirv().is_some();
+    Translated { host, used, stores, stores_by_address, stores_images, threads, replaced: false, spirv, reloadable: false }
 }
 
 /// The console's ray-tracing structure builder (`XboxBvhBuilder.dll`; its programs are the
@@ -1134,5 +1282,31 @@ mod stream_tests {
         // Checked arithmetic still rejects wrapped offsets and ends.
         assert_eq!(subobject_end(usize::MAX, 8, 4, usize::MAX), None);
         assert_eq!(subobject_end(usize::MAX - 3, 8, 4, usize::MAX), None);
+    }
+}
+
+#[cfg(test)]
+mod code_tests {
+    use super::{Code, ROUND};
+    use std::sync::atomic::Ordering::Relaxed;
+
+    /// Code asked for in the round that ends is kept by a let-go of the
+    /// lately unasked, and let go of by one of all; once let go of, the
+    /// cell is empty until code is kept again.
+    #[test]
+    fn code_is_let_go_of_unless_asked_for_in_the_round_that_ends() {
+        let cell = Code::default();
+        cell.keep(vec![1, 2, 3, 4]);
+        let round = ROUND.load(Relaxed);
+        assert_eq!(cell.get().as_deref(), Some(&[1u8, 2, 3, 4][..]));
+        // Asked for in the round ending now: kept.
+        assert_eq!(cell.let_go(round), 0);
+        assert!(cell.get().is_some());
+        // A later round that it was not asked for in: let go of.
+        assert_eq!(cell.let_go(round + 1), 4);
+        assert!(cell.get().is_none());
+        assert_eq!(cell.let_go(u64::MAX), 0, "nothing left");
+        cell.keep(vec![5; 8]);
+        assert_eq!(cell.let_go(u64::MAX), 8, "all, asked for or not");
     }
 }

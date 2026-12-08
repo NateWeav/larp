@@ -1709,6 +1709,11 @@ fn progress() {
                         "pipelines: every queued one is made, the title gets its input"
                     );
                     crate::host::vulkan_pipeline_counts(true);
+                    // The warm-up's translations' code, read again when a
+                    // pipeline is made with it (Vulkan host only).
+                    let _ = std::thread::Builder::new()
+                        .name("larp-let-go-of-code".into())
+                        .spawn(|| super::let_go_of_code(true));
                     if quad_prewarm() {
                         tracing::info!(
                             quad_variants_at_creation = QUAD_AT_CREATION.load(Ordering::Relaxed),
@@ -3188,6 +3193,7 @@ mod tests {
             container: Default::default(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
+            code: Default::default(),
         });
         Arc::new(Pending::new(vec![shader], None))
     }
@@ -3997,6 +4003,7 @@ mod leave_out_tests {
                 container: Default::default(),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
+                code: Default::default(),
             })
         };
         let glass = [shader("0123456789abcdef"), shader(&AMD_GLASS_PREPASS.to_uppercase())];

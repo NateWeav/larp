@@ -14248,6 +14248,13 @@ pub(crate) fn vulkan_pipeline_counts(now: bool) {
         return;
     }
     LAST.store(at.max(1), Ordering::Relaxed);
+    if !now {
+        // The translations' code not asked for in the last minute, off the
+        // caller's thread (a walk of every shader).
+        let _ = std::thread::Builder::new()
+            .name("larp-let-go-of-code".into())
+            .spawn(|| crate::pipeline::let_go_of_code(false));
+    }
     let Ok(device) = host.device.cast::<ID3D12Device14>() else { return };
     if let Ok(device) = device.cast_object_ref::<larp_vk::d3d12::device::Device>() {
         device.core.engine.log_counts();

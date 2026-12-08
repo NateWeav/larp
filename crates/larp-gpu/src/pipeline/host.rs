@@ -693,6 +693,9 @@ impl HostPipeline {
         for &(s, _, quad) in &stages {
             translation(s, quad)?;
         }
+        // Each stage's host code, held until the pipeline is made (read
+        // again from the shader cache where it was let go of).
+        let codes: Vec<Arc<[u8]>> = stages.iter().map(|&(s, _, quad)| s.code(quad)).collect::<Option<_>>()?;
         let host = host()?;
 
         // The root signature the translated shaders' bindings define.
@@ -817,7 +820,7 @@ impl HostPipeline {
             // A SPIR-V translation reads its root arguments from a block of
             // push constants laid out from the root signature; the stage's
             // parameters must be what the translator laid the module out for.
-            if t.spirv().is_some() {
+            if translated.spirv {
                 let made: Vec<larp_bind::Arg> = params[first_param..]
                     .iter()
                     .map(|p| match p.ParameterType {
@@ -865,17 +868,14 @@ impl HostPipeline {
         // Only names the cached blobs from here on.
         root_blob.extend(places);
         let code = |i: usize| {
-            stages.get(i).and_then(|&(s, _, quad)| translation(s, quad)).map_or(
-                D3D12_SHADER_BYTECODE::default(),
-                |t| D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: t.host.dxil.as_ptr().cast(),
-                    BytecodeLength: t.host.dxil.len(),
-                },
-            )
+            codes.get(i).map_or(D3D12_SHADER_BYTECODE::default(), |c| D3D12_SHADER_BYTECODE {
+                pShaderBytecode: c.as_ptr().cast(),
+                BytecodeLength: c.len(),
+            })
         };
         // The same code as bytes for the pipeline's name on disk, borrowed
         // (a stage's DXIL runs to hundreds of kilobytes).
-        let dxil = |i: usize| code_slice(stages.get(i).and_then(|&(s, _, quad)| translation(s, quad)));
+        let dxil = |i: usize| codes.get(i).map_or(&[][..], |c| &c[..]);
         if compute.is_some() {
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 // SAFETY: a borrowed pointer the description never releases.
@@ -999,7 +999,7 @@ impl HostPipeline {
                     ps.map(|(s, _)| &s.container[..]),
                     &larp_shader::emit::Target::Spirv(options),
                 ),
-                None => larp_shader::emit::rect_list_gs(&vs.translated()?.host.dxil, ps.map(|(_, t)| &t.host.dxil[..])),
+                None => larp_shader::emit::rect_list_gs(&codes[0], ps.map(|_| &codes[1][..])),
             };
             match made {
                 Ok(gs) => rect_gs = Some(gs),
@@ -1384,13 +1384,6 @@ fn mesh_pipeline(
     }
 }
 
-/// The bytes of a stage's shader code, borrowed from its translation (none
-/// for an absent stage): what [`HostPipeline::new`]'s `code` points the
-/// description at.
-fn code_slice(t: Option<&Translated>) -> &[u8] {
-    t.map_or(&[], |t| &t.host.dxil[..])
-}
-
 fn root_signature(
     device: &ID3D12Device,
     params: &[D3D12_ROOT_PARAMETER1],
@@ -1522,7 +1515,6 @@ mod cache_tests {
                 super::super::blobs::name(kind, &root, &copies_gs, state),
             );
         }
-        assert!(code_slice(None).is_empty());
     }
 
     /// A serialized root signature with `constants` root constants.
