@@ -167,6 +167,10 @@ impl Hasher for PointerHasher {
 pub struct Held {
     list: Vec<ComObject<PipelineState>>,
     index: HashMap<usize, u32, BuildHasherDefault<PointerHasher>>,
+    /// The draws recorded with each, through its fast link and through
+    /// its final pipeline: given to the engine when the recording is let
+    /// go ([`crate::pipeline::Engine::drawn`]).
+    draws: Vec<[u32; 2]>,
 }
 
 impl Held {
@@ -185,8 +189,16 @@ impl Held {
             p.device.core.engine.wanted(p.pipeline());
         }
         self.list.push(p);
+        self.draws.push([0; 2]);
         self.index.insert(key, i);
         Some(i)
+    }
+
+    /// A draw was recorded with state `i`, its pipeline `bound` (the fast
+    /// link or the final pipeline).
+    pub fn drew(&mut self, i: u32, bound: vk::Pipeline) {
+        let fast = self.list[i as usize].pipeline().is_fast_link(bound);
+        self.draws[i as usize][usize::from(!fast)] += 1;
     }
 
     /// The pipeline state of an index [`Held::hold`] gave in this
@@ -201,9 +213,16 @@ impl Held {
         self.list.iter().map(|p| p.label()).collect()
     }
 
-    /// The recording is over: every state let go.
+    /// The recording is over: every state let go, the draws made with
+    /// each told to the engine.
     pub fn clear(&mut self) {
+        for (p, &[fast, other]) in self.list.iter().zip(&self.draws) {
+            if fast + other > 0 {
+                p.device.core.engine.drawn(p.pipeline(), fast, other);
+            }
+        }
         self.list.clear();
+        self.draws.clear();
         self.index.clear();
     }
 }

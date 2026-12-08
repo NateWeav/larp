@@ -798,6 +798,14 @@ pub fn engine_counts(device: &ID3D12Device) -> Option<pl::Counts> {
     Some(device.core.engine.counts())
 }
 
+/// Waits until every optimised link the pipeline engine of a device of
+/// ours was asked for is made; nothing for any other device.
+pub fn engine_wait_optimised(device: &ID3D12Device) {
+    if let Ok(device) = device.cast_object_ref::<Device>() {
+        device.core.engine.wait_optimised();
+    }
+}
+
 /// The device's `maxSamplerAnisotropy` and `maxSamplerLodBias`.
 fn sampler_limits(core: &crate::d3d12::core::Core) -> (f32, f32) {
     // SAFETY: the device's own physical device.

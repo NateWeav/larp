@@ -3185,3 +3185,79 @@ fn root_arguments_and_the_compute_pipeline_survive_copies_of_a_24_bit_depth_plan
     assert_eq!(px(&image, 16, 0, 0), [0, 255, 0, 255], "the first draw");
     assert_eq!(px(&image, 16, 15, 15), [0, 255, 0, 255], "the second draw");
 }
+
+// ---------------------------------------------------------------------
+// The optimised link.
+
+/// A pipeline's optimised link that lands between two draws differing in
+/// their viewport alone: the second binds it. The draw path set only the
+/// dynamic states then, and once took the pipeline's new handle as bound
+/// without binding it, so the list kept the fast link for the rest of
+/// its draws. The engine counts the draws of a list let go of by the
+/// pipeline bound for them.
+#[test]
+fn a_draw_after_the_optimised_link_lands_binds_it_when_only_the_viewport_changed() {
+    const SIZE: (u32, u32) = (16, 16);
+    let (vs, ps) = (colored_vs(), colored_ps());
+    on_vulkan_alone(|device| {
+        let counts = || larp_vk::d3d12::pso::engine_counts(&device).expect("our device");
+        let before = counts();
+        let rs = ia_root(&device);
+        let pso = Pso {
+            vs: Some(&vs),
+            ps: Some(&ps),
+            input: colored_input(),
+            ..Default::default()
+        }
+        .make(&device, Host::Vulkan, &rs)
+        .expect("a pipeline");
+        if counts().fast_links.n == before.fast_links.n {
+            eprintln!("skipped: the device does not fast-link");
+            return;
+        }
+        let t = render_target(&device, DXGI_FORMAT_R8G8B8A8_UNORM, SIZE, 1);
+        let views = rtvs(&device, &[&t]);
+        let (_vb, vb) = vertices(
+            &device,
+            &tri((-1.0, 1.0), (1.0, 1.0), (-1.0, -1.0), 0.5, RED),
+        );
+        let (allocator, list) = list(&device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+        // SAFETY: live objects.
+        unsafe {
+            list.SetGraphicsRootSignature(&rs);
+            list.SetPipelineState(&pso);
+            whole(&list, SIZE);
+            ia(&list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, &vb);
+            list.OMSetRenderTargets(1, Some(&views.handles[0]), false, None);
+            list.DrawInstanced(3, 1, 0, 0);
+        }
+        // The list set the state: its optimised link is made now.
+        larp_vk::d3d12::pso::engine_wait_optimised(&device);
+        if counts().optimised.n() == before.optimised.n() {
+            eprintln!("skipped: no optimised link was made");
+            return;
+        }
+        // SAFETY: live objects.
+        unsafe {
+            list.RSSetViewports(&[viewport(0.0, 0.0, 8.0, 8.0)]);
+            list.DrawInstanced(3, 1, 0, 0);
+        }
+        execute(&device, &list);
+        // Let go of the recording: its draws are counted.
+        // SAFETY: the list ran (`execute` waited for it).
+        unsafe {
+            allocator.Reset().expect("the allocator resets");
+            list.Reset(&allocator, None).expect("the list resets");
+            list.Close().expect("closed");
+        }
+        let after = counts();
+        assert_eq!(
+            (
+                after.draws_fast - before.draws_fast,
+                after.draws_final - before.draws_final
+            ),
+            (1, 1),
+            "draws through the fast link and through the optimised one"
+        );
+    });
+}

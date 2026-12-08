@@ -316,6 +316,8 @@ struct Counters {
     shared_computes: AtomicU64,
     optimise_dropped: AtomicU64,
     refused: AtomicU64,
+    /// Draws recorded through fast links, and through final pipelines.
+    draws: [AtomicU64; 2],
 }
 
 /// What an engine did since it was made.
@@ -348,6 +350,12 @@ pub struct Counts {
     pub shared_computes: u64,
     /// Stored entries the driver did not take whole.
     pub refused: u64,
+    /// Graphics draws recorded through a fast link (`FastLink`, its
+    /// optimised one not yet made), by lists let go of since.
+    pub draws_fast: u64,
+    /// Graphics draws recorded through a final pipeline (optimised,
+    /// whole, linked with optimisation).
+    pub draws_final: u64,
     pub store: StoreCounts,
 }
 
@@ -883,6 +891,17 @@ impl Engine {
         s.work.notify_one();
     }
 
+    /// A list let go of recorded `fast` draws with `pipeline`'s fast link
+    /// and `other` with its final pipeline.
+    pub fn drawn(&self, pipeline: &Pipeline, fast: u32, other: u32) {
+        let c = &self.shared.counts;
+        c.draws[0].fetch_add(u64::from(fast), Relaxed);
+        c.draws[1].fetch_add(u64::from(other), Relaxed);
+        if let Kind::Graphics { linked, .. } = &pipeline.inner.kind {
+            linked.drawn.fetch_add(u64::from(fast + other), Relaxed);
+        }
+    }
+
     /// Waits until every optimised link queued so far is made.
     pub fn wait_optimised(&self) {
         let s = &self.shared;
@@ -921,6 +940,8 @@ impl Engine {
             shared_computes: c.shared_computes.load(Relaxed),
             optimise_dropped: c.optimise_dropped.load(Relaxed),
             refused: c.refused.load(Relaxed),
+            draws_fast: c.draws[0].load(Relaxed),
+            draws_final: c.draws[1].load(Relaxed),
             store: self.shared.store.counts(),
         }
     }
@@ -961,6 +982,9 @@ impl Engine {
             compute_ms = format_args!("{:.0}", c.compute.ms()),
             shared_computes = c.shared_computes,
             refused = c.refused,
+            optimise_dropped = c.optimise_dropped,
+            draws_fast = c.draws_fast,
+            draws_final = c.draws_final,
             written = c.store.written,
             "vulkan pipelines since the engine was made"
         );
@@ -1161,6 +1185,7 @@ impl Shared {
             first: raw,
             optimised: Mutex::new(vk::Pipeline::null()),
             queued: AtomicBool::new(false),
+            drawn: AtomicU64::new(0),
             parts,
             libraries,
             layout,
@@ -1708,6 +1733,9 @@ struct Linked {
     optimised: Mutex<vk::Pipeline>,
     /// Its optimised link was asked for ([`Engine::wanted`]).
     queued: AtomicBool,
+    /// The draws recorded with it, by lists let go of
+    /// ([`Engine::drawn`]).
+    drawn: AtomicU64,
     parts: Parts,
     libraries: Vec<Arc<Library>>,
     layout: Arc<PipelineLayout>,
@@ -1773,6 +1801,17 @@ impl Pipeline {
                 linked.mode != LinkMode::FastLink || self.handle() != linked.first
             }
             Kind::Compute(_) => true,
+        }
+    }
+
+    /// Whether `bound`, a handle this pipeline gave, is its fast link
+    /// (`FastLink`, before the optimised one replaced it).
+    pub fn is_fast_link(&self, bound: vk::Pipeline) -> bool {
+        match &self.inner.kind {
+            Kind::Graphics { linked, .. } => {
+                linked.mode == LinkMode::FastLink && bound == linked.first
+            }
+            Kind::Compute(_) => false,
         }
     }
 

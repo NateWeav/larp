@@ -1336,15 +1336,17 @@ impl Binder {
             // Also with the pipeline state unchanged: its optimised link
             // may have replaced the fast one since the last bind, and the
             // handle noted below is taken as the one bound.
+            // `g.handle` is what the command buffer has bound, set where
+            // it is bound and nowhere else (the draws are counted by it).
             if all || handle != g.handle {
                 // SAFETY: recording inside a rendering scope whose
                 // attachments are the pipeline's (the key).
                 unsafe {
                     device.cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, handle)
                 };
+                g.handle = handle;
             }
             g.pso = Some(pso_key);
-            g.handle = handle;
             g.strides = strides_of(mask);
             let vertex_bits = dynamic::state_bit(vk::DynamicState::VERTEX_INPUT_EXT)
                 | dynamic::state_bit(vk::DynamicState::VERTEX_INPUT_BINDING_STRIDE);
@@ -1583,9 +1585,16 @@ impl List {
                     }
                 })
             };
-            if let Err(e) = drawn {
-                tracing::error!(error = %format!("{e:#}"), "{what}: dropped");
-                o.fail(E_INVALIDARG);
+            match drawn {
+                Ok(()) => {
+                    if let Some(i) = b.pipeline {
+                        o.held.drew(i, b.gfx.handle);
+                    }
+                }
+                Err(e) => {
+                    tracing::error!(error = %format!("{e:#}"), "{what}: dropped");
+                    o.fail(E_INVALIDARG);
+                }
             }
         });
     }
