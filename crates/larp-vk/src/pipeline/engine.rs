@@ -65,6 +65,10 @@ const MAIN: &CStr = c"main";
 /// The most optimised links waiting to be made ([`Engine::wanted`]).
 pub const QUEUED: usize = 1024;
 
+/// One load from the store in this many has its pipeline cache read back
+/// to check the driver took the entry ([`Shared::cached`]).
+const CHECK_LOADS: u64 = 16;
+
 /// The times an optimised link is tried before its fast link is kept for
 /// good.
 const OPTIMISE_ATTEMPTS: u8 = 3;
@@ -1306,6 +1310,18 @@ impl Shared {
             _ => make_cache(&[]).context("vkCreatePipelineCache failed")?,
         };
         let made = create(cache).map(|(pipeline, hit)| {
+            // The driver says it took what the store gave: nothing new to
+            // keep, and the cache's data (as large as the entry) is not
+            // read back to find that out. A driver that never says so (the
+            // AMD one this was written on) is taken at its word all the
+            // same for an entry of this scope (its driver and cache UUID,
+            // `crate::Identity::scope`) but one load in `CHECK_LOADS`,
+            // whose cache is read back to see the entry was taken: what
+            // `refused` counts.
+            static LOADS: AtomicU64 = AtomicU64::new(0);
+            if data.is_some() && (hit || !LOADS.fetch_add(1, Relaxed).is_multiple_of(CHECK_LOADS)) {
+                return (pipeline, Origin::Loaded);
+            }
             // SAFETY: a cache of this device no other thread uses.
             let out = unsafe { raw.get_pipeline_cache_data(cache) }.unwrap_or_default();
             let origin = match &data {
