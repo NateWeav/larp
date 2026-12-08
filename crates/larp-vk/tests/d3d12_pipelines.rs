@@ -842,8 +842,12 @@ fn blend(on: bool) -> D3D12_BLEND_DESC {
     }
 }
 
+/// An optimised link is asked for at a pipeline's first draw through its
+/// fast link, not when a list sets the state: a state set and never drawn
+/// with gets none. (Draws asking for one:
+/// `d3d12_draws::a_draw_after_the_optimised_link_lands_binds_it_when_only_the_viewport_changed`.)
 #[test]
-fn only_a_pipeline_state_a_list_sets_gets_an_optimised_link() {
+fn a_pipeline_state_a_list_sets_and_never_draws_with_gets_no_optimised_link() {
     let (vs, red, green) = (vertex(), pixel([1.0, 0.0, 0.0]), pixel([0.0, 1.0, 0.0]));
     on_vulkan_alone(|device| {
         let host = Host::Vulkan;
@@ -863,22 +867,10 @@ fn only_a_pipeline_state_a_list_sets_gets_an_optimised_link() {
             list.SetPipelineState(&set);
             list.Close().expect("closed");
         }
-        // The one set is made behind; the other never is.
-        let began = std::time::Instant::now();
-        let optimised = loop {
-            let n = larp_vk::d3d12::pso::engine_counts(&device)
-                .expect("our device")
-                .optimised
-                .n();
-            if n > c.optimised.n() || began.elapsed().as_secs() > 30 {
-                break n - c.optimised.n();
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        };
-        assert_eq!(optimised, 1);
+        larp_vk::d3d12::pso::engine_wait_optimised(&device);
         std::thread::sleep(std::time::Duration::from_millis(200));
         let after = larp_vk::d3d12::pso::engine_counts(&device).expect("our device");
-        assert_eq!(after.optimised.n() - c.optimised.n(), 1);
+        assert_eq!(after.optimised.n() - c.optimised.n(), 0);
     });
 }
 

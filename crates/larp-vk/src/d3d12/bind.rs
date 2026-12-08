@@ -183,11 +183,6 @@ impl Held {
         }
         let i = self.list.len() as u32;
         let p = pso::of(pso)?;
-        // A list sets it: something draws with it, its optimised link is
-        // worth making (`crate::pipeline::Engine::wanted`).
-        if p.kind != Kind::Compute {
-            p.device.core.engine.wanted(p.pipeline());
-        }
         self.list.push(p);
         self.draws.push([0; 2]);
         self.index.insert(key, i);
@@ -196,9 +191,18 @@ impl Held {
 
     /// A draw was recorded with state `i`, its pipeline `bound` (the fast
     /// link or the final pipeline).
+    ///
+    /// The first draw through a fast link in the recording asks for its
+    /// optimised link (`crate::pipeline::Engine::wanted`): a pipeline set
+    /// and never drawn with is not worth one.
     pub fn drew(&mut self, i: u32, bound: vk::Pipeline) {
-        let fast = self.list[i as usize].pipeline().is_fast_link(bound);
-        self.draws[i as usize][usize::from(!fast)] += 1;
+        let p = &self.list[i as usize];
+        let fast = p.pipeline().is_fast_link(bound);
+        let d = &mut self.draws[i as usize];
+        if fast && d[0] == 0 {
+            p.device.core.engine.wanted(p.pipeline());
+        }
+        d[usize::from(!fast)] += 1;
     }
 
     /// The pipeline state of an index [`Held::hold`] gave in this

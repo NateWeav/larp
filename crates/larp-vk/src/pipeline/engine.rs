@@ -65,6 +65,10 @@ const MAIN: &CStr = c"main";
 /// The most optimised links waiting to be made ([`Engine::wanted`]).
 pub const QUEUED: usize = 1024;
 
+/// The times an optimised link is tried before its fast link is kept for
+/// good.
+const OPTIMISE_ATTEMPTS: u8 = 3;
+
 /// How an engine is made. The defaults follow the device.
 #[derive(Clone, Debug, Default)]
 pub struct EngineOptions {
@@ -315,6 +319,7 @@ struct Counters {
     compute: Outcomes,
     shared_computes: AtomicU64,
     optimise_dropped: AtomicU64,
+    optimise_failed: AtomicU64,
     refused: AtomicU64,
     /// Draws recorded through fast links, and through final pipelines.
     draws: [AtomicU64; 2],
@@ -338,8 +343,11 @@ pub struct Counts {
     /// Optimised links made behind the fast ones (`FastLink`), of the
     /// pipelines something asked to draw with ([`Engine::wanted`]).
     pub optimised: Made,
-    /// Requests for an optimised link let go with [`QUEUED`] waiting.
+    /// Requests for an optimised link let go with [`QUEUED`] waiting
+    /// (the least drawn of them).
     pub optimise_dropped: u64,
+    /// Optimised links that failed (each tried up to three times).
+    pub optimise_failed: u64,
     /// Optimised links on the calling thread (`Libraries`).
     pub inline_links: Made,
     /// Whole graphics pipelines (`Whole`).
@@ -870,9 +878,11 @@ impl Engine {
         Ok(())
     }
 
-    /// Something will draw with `pipeline`: its optimised link is made
-    /// behind (`FastLink`), once. Nothing for another mode, a compute
-    /// pipeline, or one asked for already (a relaxed load then).
+    /// Something draws with `pipeline`: its optimised link is made behind
+    /// (`FastLink`), once. Nothing for another mode, a compute pipeline,
+    /// or one asked for already (a relaxed load then). With [`QUEUED`]
+    /// waiting, the least drawn of them is let go (asked for again at its
+    /// next draw); the workers take the most drawn first.
     pub fn wanted(&self, pipeline: &Pipeline) {
         let s = &self.shared;
         let Kind::Graphics { linked, .. } = &pipeline.inner.kind else {
@@ -887,10 +897,10 @@ impl Engine {
         }
         let mut queue = s.queue.lock().unwrap_or_else(|e| e.into_inner());
         if queue.jobs.len() >= QUEUED
-            && let Some(oldest) = queue.jobs.pop_front()
+            && let Some(least) = take_job(&mut queue.jobs, false)
         {
-            // Asked for again when its pipeline is.
-            if let Some(l) = oldest.upgrade() {
+            // Asked for again at its next draw.
+            if let Some(l) = least.upgrade() {
                 l.queued.store(false, Relaxed);
             }
             s.counts.optimise_dropped.fetch_add(1, Relaxed);
@@ -947,6 +957,7 @@ impl Engine {
             compute: c.compute.get(),
             shared_computes: c.shared_computes.load(Relaxed),
             optimise_dropped: c.optimise_dropped.load(Relaxed),
+            optimise_failed: c.optimise_failed.load(Relaxed),
             refused: c.refused.load(Relaxed),
             draws_fast: c.draws[0].load(Relaxed),
             draws_final: c.draws[1].load(Relaxed),
@@ -991,6 +1002,7 @@ impl Engine {
             shared_computes = c.shared_computes,
             refused = c.refused,
             optimise_dropped = c.optimise_dropped,
+            optimise_failed = c.optimise_failed,
             draws_fast = c.draws_fast,
             draws_final = c.draws_final,
             written = c.store.written,
@@ -1028,7 +1040,35 @@ fn subset(a: &Dynamics, b: &Dynamics) -> bool {
     pairs.iter().all(|&(x, y)| !x || y)
 }
 
-/// A low-priority worker's loop: optimised links, oldest first.
+/// The job of the most drawn link waiting (`most`), or of the least,
+/// taken from `jobs`; a link let go of meanwhile counts as never drawn,
+/// and the oldest of equals is taken. A scan of at most [`QUEUED`]
+/// entries, once a link (each takes milliseconds to make).
+fn take_job(jobs: &mut VecDeque<Weak<Linked>>, most: bool) -> Option<Weak<Linked>> {
+    take_by(
+        jobs,
+        |j| j.upgrade().map_or(0, |l| l.drawn.load(Relaxed)),
+        most,
+    )
+}
+
+/// [`take_job`] of any jobs, `drawn` saying each one's draws.
+fn take_by<T>(jobs: &mut VecDeque<T>, drawn: impl Fn(&T) -> u64, most: bool) -> Option<T> {
+    let mut best: Option<(usize, u64)> = None;
+    for (i, j) in jobs.iter().enumerate() {
+        let d = drawn(j);
+        let better = match best {
+            None => true,
+            Some((_, b)) => (most && d > b) || (!most && d < b),
+        };
+        if better {
+            best = Some((i, d));
+        }
+    }
+    jobs.remove(best?.0)
+}
+
+/// A low-priority worker's loop: optimised links, the most drawn first.
 fn optimiser(shared: Arc<Shared>) {
     super::store::lowest_priority();
     loop {
@@ -1038,7 +1078,7 @@ fn optimiser(shared: Arc<Shared>) {
                 if queue.stop {
                     return;
                 }
-                if let Some(job) = queue.jobs.pop_front() {
+                if let Some(job) = take_job(&mut queue.jobs, true) {
                     queue.running += 1;
                     break job;
                 }
@@ -1048,7 +1088,15 @@ fn optimiser(shared: Arc<Shared>) {
         if let Some(linked) = job.upgrade()
             && let Err(e) = shared.optimise(&linked)
         {
-            tracing::warn!(error = %e, "vulkan pipelines: an optimised link failed, the fast-linked pipeline stays");
+            shared.counts.optimise_failed.fetch_add(1, Relaxed);
+            let tried = linked.attempts.fetch_add(1, Relaxed) + 1;
+            if tried < OPTIMISE_ATTEMPTS {
+                // Asked for again at its next draw.
+                linked.queued.store(false, Relaxed);
+                tracing::debug!(error = %e, tried, "vulkan pipelines: an optimised link failed, to be tried again");
+            } else {
+                tracing::warn!(error = %e, tried, "vulkan pipelines: an optimised link failed, the fast-linked pipeline stays");
+            }
         }
         let mut queue = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
         queue.running -= 1;
@@ -1194,6 +1242,7 @@ impl Shared {
             optimised: Mutex::new(vk::Pipeline::null()),
             queued: AtomicBool::new(false),
             drawn: AtomicU64::new(0),
+            attempts: std::sync::atomic::AtomicU8::new(0),
             parts,
             libraries,
             layout,
@@ -1742,8 +1791,10 @@ struct Linked {
     /// Its optimised link was asked for ([`Engine::wanted`]).
     queued: AtomicBool,
     /// The draws recorded with it, by lists let go of
-    /// ([`Engine::drawn`]).
+    /// ([`Engine::drawn`]): what orders the optimisation queue.
     drawn: AtomicU64,
+    /// Its optimised link's failed attempts ([`OPTIMISE_ATTEMPTS`]).
+    attempts: std::sync::atomic::AtomicU8,
     parts: Parts,
     libraries: Vec<Arc<Library>>,
     layout: Arc<PipelineLayout>,
@@ -2035,6 +2086,22 @@ fn empty_fragment_shader() -> Vec<u32> {
 
 #[cfg(test)]
 mod tests {
+    /// The optimisation queue takes the most drawn link first (the
+    /// oldest of equals) and lets go of the least drawn when full.
+    #[test]
+    fn the_optimisation_queue_takes_the_most_drawn_first_and_drops_the_least() {
+        use std::collections::VecDeque;
+        let mut jobs: VecDeque<(char, u64)> =
+            [('a', 3), ('b', 9), ('c', 0), ('d', 9), ('e', 1)].into();
+        let drawn = |j: &(char, u64)| j.1;
+        assert_eq!(super::take_by(&mut jobs, drawn, true), Some(('b', 9)));
+        assert_eq!(super::take_by(&mut jobs, drawn, true), Some(('d', 9)));
+        assert_eq!(super::take_by(&mut jobs, drawn, false), Some(('c', 0)));
+        assert_eq!(super::take_by(&mut jobs, drawn, true), Some(('a', 3)));
+        assert_eq!(super::take_by(&mut jobs, drawn, true), Some(('e', 1)));
+        assert_eq!(super::take_by(&mut jobs, drawn, true), None);
+    }
+
     use super::*;
     use crate::caps::Source;
     use crate::pipeline::desc::{VertexAttribute, VertexBinding, VertexInput};

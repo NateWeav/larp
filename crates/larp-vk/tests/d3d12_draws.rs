@@ -3290,12 +3290,13 @@ fn a_draw_after_the_optimised_link_lands_binds_it_when_only_the_viewport_changed
             list.OMSetRenderTargets(1, Some(&views.handles[0]), false, None);
             list.DrawInstanced(3, 1, 0, 0);
         }
-        // The list set the state: its optimised link is made now.
+        // The first draw asked for its optimised link: made now.
         larp_vk::d3d12::pso::engine_wait_optimised(&device);
-        if counts().optimised.n() == before.optimised.n() {
-            eprintln!("skipped: no optimised link was made");
-            return;
-        }
+        assert_eq!(
+            counts().optimised.n() - before.optimised.n(),
+            1,
+            "the draw asked for one optimised link"
+        );
         // SAFETY: live objects.
         unsafe {
             list.RSSetViewports(&[viewport(0.0, 0.0, 8.0, 8.0)]);
