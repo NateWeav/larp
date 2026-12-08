@@ -1667,3 +1667,257 @@ fn an_address_in_a_structure_s_buffer_is_said_to_be_in_it_with_its_level_and_siz
         Some(())
     });
 }
+
+/// A walk that commits nothing, then the committed intersection's instance
+/// and primitive read without asking whether there is one, as HLSL lets a
+/// shader do (`q.CommittedInstanceIndex()` after a miss) and the layer's
+/// replacement programs do after every trace. SPIR-V calls those reads
+/// undefined behaviour; through a top level of no instances AMD's driver
+/// reads the instance's node at address 0 and the device is lost.
+const GLSL_UNASKED: &str = r#"#version 460
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 64) in;
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Out { uint v[]; };
+layout(push_constant) uniform P { uint64_t scene; uint64_t out_; uint mask; } p;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    vec3 origin = vec3(float(i % 16u) * 0.75 - 5.9375, float(i / 16u) * 0.5 - 2.03125, -10.0);
+    rayQueryEXT q;
+    rayQueryInitializeEXT(q, accelerationStructureEXT(p.scene), gl_RayFlagsNoneEXT, p.mask & 0xffu, origin, 0.0, vec3(0.0, 0.0, 1.0), 100.0);
+    while (rayQueryProceedEXT(q)) {}
+    Out o = Out(p.out_);
+    uint b = i * 8u;
+    o.v[b] = uint(rayQueryGetIntersectionTypeEXT(q, true));
+    o.v[b + 1u] = floatBitsToUint(rayQueryGetIntersectionTEXT(q, true));
+    o.v[b + 2u] = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, true));
+    o.v[b + 3u] = uint(rayQueryGetIntersectionInstanceIdEXT(q, true));
+    o.v[b + 4u] = rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, true);
+    o.v[b + 5u] = uint(rayQueryGetIntersectionGeometryIndexEXT(q, true));
+    o.v[b + 6u] = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, true));
+    o.v[b + 7u] = rayQueryGetIntersectionFrontFaceEXT(q, true) ? 1u : 0u;
+}
+"#;
+
+/// [`GLSL_UNASKED`] as SPIR-V for ours; `None` without `glslangValidator`.
+fn unasked_spirv() -> Option<Vec<u32>> {
+    let glslang = sdk_bin()
+        .map(|b| b.join("glslangValidator.exe"))
+        .filter(|p| p.is_file())?;
+    let src = temp("unasked.comp");
+    let out = temp("unasked.spv");
+    std::fs::write(&src, GLSL_UNASKED).ok()?;
+    let done = std::process::Command::new(&glslang)
+        .args(["-V", "--target-env", "vulkan1.3", "-S", "comp", "-o"])
+        .arg(&out)
+        .arg(&src)
+        .output()
+        .ok()?;
+    let _ = std::fs::remove_file(&src);
+    assert!(
+        done.status.success(),
+        "glslang: {}",
+        String::from_utf8_lossy(&done.stdout)
+    );
+    let bytes = std::fs::read(&out).ok()?;
+    let _ = std::fs::remove_file(&out);
+    Some(
+        bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect(),
+    )
+}
+
+/// The opcodes of a module's instructions, in order.
+fn opcodes(words: &[u32]) -> Vec<u32> {
+    let mut at = 5;
+    let mut out = Vec::new();
+    while at < words.len() {
+        out.push(words[at] & 0xffff);
+        at += (words[at] >> 16) as usize;
+    }
+    out
+}
+
+/// The host makes every read of a committed intersection that needs one
+/// ask for the committed type first ([`larp_vk::d3d12::rayquery`]): the
+/// module it makes of [`GLSL_UNASKED`] reads each of the six through a
+/// call, is valid SPIR-V (`spirv-val`, where the SDK has it), and a module
+/// with no such read is left as it is.
+#[test]
+fn committed_reads_are_made_through_a_check_of_the_committed_type() {
+    let Some(words) = unasked_spirv() else {
+        return eprintln!("skipped: no glslangValidator.exe (the Vulkan SDK's)");
+    };
+    let guarded = larp_vk::d3d12::rayquery::guard_committed_reads(&words)
+        .expect("the module reads committed intersections");
+    let ops = opcodes(&guarded);
+    // OpFunctionCall in place of each of the six reads.
+    assert_eq!(ops.iter().filter(|&&o| o == 57).count(), 6, "{ops:?}");
+    // The committed type and T are read where they were.
+    let before = opcodes(&words);
+    for kept in [4479, 6018] {
+        assert!(before.contains(&kept) && ops.contains(&kept), "{kept}");
+    }
+    if let Some(val) = sdk_bin()
+        .map(|b| b.join("spirv-val.exe"))
+        .filter(|p| p.is_file())
+    {
+        let file = temp("guarded.spv");
+        let bytes: Vec<u8> = guarded.iter().flat_map(|w| w.to_le_bytes()).collect();
+        std::fs::write(&file, bytes).unwrap();
+        let done = std::process::Command::new(val)
+            .args(["--target-env", "vulkan1.3"])
+            .arg(&file)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_file(&file);
+        assert!(
+            done.status.success(),
+            "spirv-val: {}{}",
+            String::from_utf8_lossy(&done.stdout),
+            String::from_utf8_lossy(&done.stderr)
+        );
+    }
+    // The test's other shader asks before it reads: each read is still
+    // made through a call, which asks again (harmless).
+    let asked = spirv_of(Form::Root).expect("glslang ran above");
+    let asked: Vec<u32> = asked
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    assert!(larp_vk::d3d12::rayquery::guard_committed_reads(&asked).is_some());
+    // A module without ray queries is left alone.
+    let plain = d3d12_common::pipelines::spirv(
+        "OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %main \"main\"
+OpExecutionMode %main LocalSize 1 1 1
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%main = OpFunction %void None %fn
+%entry = OpLabel
+OpReturn
+OpFunctionEnd
+",
+    );
+    let plain: Vec<u32> = plain
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    assert!(larp_vk::d3d12::rayquery::guard_committed_reads(&plain).is_none());
+}
+
+/// [`GLSL_UNASKED`] through a top level of no instances (as the layer's
+/// empty one, which it binds before the title has built a structure) keeps
+/// the device, and the committed reads give null values for every ray;
+/// through a scene the same reads give each hit's instance and primitive.
+/// Without the host's checks this loses the device on AMD's driver with a
+/// page fault at address 0.
+#[test]
+fn committed_reads_after_a_walk_through_a_top_level_of_no_instances_keep_the_device() {
+    let Some(words) = unasked_spirv() else {
+        return eprintln!("skipped: no glslangValidator.exe (the Vulkan SDK's)");
+    };
+    let code = words_bytes(&with_notes(words, &["larp.block 24 0"]));
+    let scene = scene();
+    let _ = each(|gpu| {
+        if gpu.host != Host::Vulkan {
+            return None;
+        }
+        let params = [
+            root_view(D3D12_ROOT_PARAMETER_TYPE_SRV, 0, 0),
+            root_view(D3D12_ROOT_PARAMETER_TYPE_UAV, 0, 0),
+            constants(0, 0, 1),
+        ];
+        let rs = root_signature(&gpu.device, &params, &[], D3D12_ROOT_SIGNATURE_FLAG_NONE);
+        let pso = compute_pso(&gpu.device, &rs, &code, &[]).expect("a ray-query pipeline");
+        let trace = |top: u64| -> Vec<u32> {
+            let out = output(&gpu.device, RAYS as usize * PER_RAY);
+            let (_allocator, l) = list(&gpu.device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+            // SAFETY: live objects; the structure was built on this queue
+            // and that has finished.
+            unsafe {
+                l.SetComputeRootSignature(&rs);
+                l.SetPipelineState(&pso);
+                l.SetComputeRootShaderResourceView(0, top);
+                l.SetComputeRootUnorderedAccessView(1, address(&out));
+                l.SetComputeRoot32BitConstant(2, 0xff, 0);
+                l.Dispatch(RAYS / 64, 1, 1);
+            }
+            let mut done = finish(&gpu.device, &l, &[(&out, RAYS as usize * PER_RAY)]);
+            done.remove(0)
+        };
+        // A top level of no instances, as `larp-gpu` builds its empty one.
+        let inputs = top_inputs(
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_NONE,
+            0,
+            0,
+        );
+        let info = gpu.prebuild(&inputs);
+        let holder = structures(&gpu.device, info.ResultDataMaxSizeInBytes.max(256));
+        let scratch = gpu.scratch(info.ScratchDataSizeInBytes);
+        let top = address(&holder);
+        gpu.run(|l| {
+            let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+                DestAccelerationStructureData: top,
+                Inputs: inputs,
+                SourceAccelerationStructureData: 0,
+                ScratchAccelerationStructureData: address(&scratch),
+            };
+            // SAFETY: an open list; the buffers hold what the prebuild
+            // information asks.
+            unsafe { l.BuildRaytracingAccelerationStructure(&desc, None) };
+        });
+        let empty = trace(top);
+        // This driver says a device is lost at a submission after the
+        // fault: submit again and ask, for a while.
+        for _ in 0..10 {
+            gpu.run(|_| {});
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        // SAFETY: a plain query.
+        let removed = unsafe { gpu.device.GetDeviceRemovedReason() };
+        assert!(removed.is_ok(), "the device was lost: {removed:?}");
+        for (i, ray) in empty.chunks_exact(PER_RAY).enumerate() {
+            assert_eq!(ray[0], 0, "ray {i}: a committed hit in an empty top level");
+            assert_eq!(
+                &ray[2..],
+                &[0; 6],
+                "ray {i}: null values where nothing was committed"
+            );
+        }
+        // Through a scene: each hit's instance ID, instance index and
+        // primitive, as the CPU has them.
+        let (_upload, bottoms) = gpu.upload(&scene);
+        let flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
+        let (offsets, top_at, size) = gpu.layout(&scene, &bottoms, flags);
+        let holder = structures(&gpu.device, size);
+        let base = address(&holder);
+        let at: Vec<u64> = offsets.iter().map(|o| base + o).collect();
+        gpu.run(|l| gpu.build_scene(l, &scene, &bottoms, &at, &holder, base + top_at, flags));
+        let hits = trace(base + top_at);
+        let mut seen = 0;
+        for (i, ray) in hits.chunks_exact(PER_RAY).enumerate() {
+            let Some(want) = expect(&scene, i as u32, 0xff) else {
+                continue;
+            };
+            match want {
+                None => assert_eq!(ray[0], 0, "ray {i}: a hit where the CPU has none"),
+                Some(h) => {
+                    seen += 1;
+                    assert_eq!(ray[0], 1, "ray {i}: no committed triangle");
+                    assert_eq!(
+                        (ray[2], ray[3], ray[6]),
+                        (h.id, h.index, h.primitive),
+                        "ray {i}"
+                    );
+                }
+            }
+        }
+        assert!(seen > 0, "no ray hit the scene");
+        Some(())
+    });
+}

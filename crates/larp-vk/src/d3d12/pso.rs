@@ -783,6 +783,13 @@ fn make_shader(
         hash = *h.finalize().as_bytes();
         words = patched;
     }
+    // Reads of a committed intersection that D3D12 allows with none
+    // and SPIR-V does not ([`crate::d3d12::rayquery`]). The module and
+    // so its hash change: pipelines kept from before are not reused.
+    if let Some(guarded) = crate::d3d12::rayquery::guard_committed_reads(&words) {
+        hash = crate::pipeline::desc::hash_words(&guarded);
+        words = guarded;
+    }
     if stage == Stage::Geometry {
         // The geometry stage of rectangle lists binds nothing.
         ensure!(
