@@ -875,6 +875,7 @@ fn changed_states(old: &GraphicsDesc, new: &GraphicsDesc) -> States {
     set(r.cull != q.cull, S::CULL_MODE);
     set(r.front_face != q.front_face, S::FRONT_FACE);
     set(r.depth_clip != q.depth_clip, S::DEPTH_CLAMP_ENABLE_EXT);
+    set(r.depth_clip != q.depth_clip, S::DEPTH_CLIP_ENABLE_EXT);
     set(
         r.conservative != q.conservative,
         S::CONSERVATIVE_RASTERIZATION_MODE_EXT,

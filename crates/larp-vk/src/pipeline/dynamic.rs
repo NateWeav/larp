@@ -92,7 +92,7 @@ const SLOTS: usize = 32;
 /// The dynamic states [`record`] sets, in the order of their bits in a
 /// [`States`] mask ([`state_bit`]).
 #[cfg(test)]
-const KNOWN: [vk::DynamicState; 31] = {
+const KNOWN: [vk::DynamicState; 32] = {
     use vk::DynamicState as S;
     [
         S::VIEWPORT_WITH_COUNT,
@@ -126,6 +126,7 @@ const KNOWN: [vk::DynamicState; 31] = {
         S::PRIMITIVE_RESTART_ENABLE,
         S::VERTEX_INPUT_EXT,
         S::VERTEX_INPUT_BINDING_STRIDE,
+        S::DEPTH_CLIP_ENABLE_EXT,
     ]
 };
 
@@ -171,6 +172,7 @@ pub fn state_bit(state: vk::DynamicState) -> States {
         S::PRIMITIVE_RESTART_ENABLE => 28,
         S::VERTEX_INPUT_EXT => 29,
         S::VERTEX_INPUT_BINDING_STRIDE => 30,
+        S::DEPTH_CLIP_ENABLE_EXT => 31,
         _ => 63,
     }
 }
@@ -235,6 +237,11 @@ pub unsafe fn record(
                 S::DEPTH_CLAMP_ENABLE_EXT => {
                     if let Some(e) = f.eds3 {
                         e.cmd_set_depth_clamp_enable(cmd, !r.depth_clip);
+                    }
+                }
+                S::DEPTH_CLIP_ENABLE_EXT => {
+                    if let Some(e) = f.eds3 {
+                        e.cmd_set_depth_clip_enable(cmd, r.depth_clip);
                     }
                 }
                 S::CONSERVATIVE_RASTERIZATION_MODE_EXT => {

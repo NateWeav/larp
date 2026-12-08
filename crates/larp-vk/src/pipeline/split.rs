@@ -34,7 +34,7 @@ use crate::caps::Caps;
 
 /// Changed whenever what a key covers changes, so that a library kept on
 /// disk under an older scheme is never taken for a newer one.
-const KEY_VERSION: u32 = 2;
+const KEY_VERSION: u32 = 3;
 
 /// A key: BLAKE3 of what a library or pipeline is made from.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -101,7 +101,20 @@ pub struct Dynamics {
     /// `VK_EXT_vertex_input_dynamic_state`: the input layout is set at the
     /// draw, and a vertex input library is one per primitive class.
     pub vertex_input: bool,
+    /// `VK_EXT_depth_clip_enable`: clipping is set apart from clamping,
+    /// so depth is always clamped to the viewport's range as D3D12 clamps
+    /// it (a pixel shader's depth and a biased depth included) and
+    /// `depthClipEnable` is D3D12's `DepthClipEnable`. Without it, clamping
+    /// is `!DepthClipEnable` (Vulkan clips exactly where it does not
+    /// clamp), and a clipped draw's depth past the range is not clamped.
+    /// Not a dynamic state, but it changes what a pre-rasterization
+    /// library is made of, so it is in that part's key.
+    pub clip_control: bool,
+    /// `depthClampEnable` set at record time (without `clip_control`:
+    /// with it, clamping is always on).
     pub depth_clamp: bool,
+    /// `depthClipEnable` set at record time (with `clip_control` only).
+    pub depth_clip: bool,
     pub conservative: bool,
     pub samples: bool,
     pub sample_mask: bool,
@@ -123,7 +136,9 @@ impl Dynamics {
         let d = caps.dynamic_state3;
         Self {
             vertex_input: caps.vertex_input_dynamic_state,
-            depth_clamp: d.depth_clamp_enable,
+            clip_control: caps.depth_clip_enable,
+            depth_clamp: !caps.depth_clip_enable && d.depth_clamp_enable,
+            depth_clip: caps.depth_clip_enable && d.depth_clip_enable,
             conservative: caps.conservative_rasterization && d.conservative_rasterization_mode,
             samples: d.rasterization_samples,
             sample_mask: d.sample_mask,
@@ -337,7 +352,13 @@ pub fn split(desc: &GraphicsDesc, dynamics: &Dynamics, flavour: Flavour) -> Part
                 h.samplers(&shader.static_samplers);
             }
         }
-        if !d.depth_clamp {
+        h.bool(d.clip_control);
+        let clip_dynamic = if d.clip_control {
+            d.depth_clip
+        } else {
+            d.depth_clamp
+        };
+        if !clip_dynamic {
             h.bool(desc.raster.depth_clip);
         }
         if !d.conservative {
@@ -469,6 +490,9 @@ pub fn dynamic_states(part: Part, desc: &GraphicsDesc, d: &Dynamics) -> Vec<vk::
             ]);
             if d.depth_clamp {
                 out.push(S::DEPTH_CLAMP_ENABLE_EXT);
+            }
+            if d.depth_clip {
+                out.push(S::DEPTH_CLIP_ENABLE_EXT);
             }
             if d.conservative {
                 out.push(S::CONSERVATIVE_RASTERIZATION_MODE_EXT);
@@ -902,6 +926,54 @@ mod tests {
         ] {
             assert!(!states.contains(&s), "{}", s.as_raw());
         }
+    }
+
+    #[test]
+    fn depth_clip_is_its_own_state_where_the_device_sets_it_apart_from_clamping() {
+        let with_clip = |dynamic: bool| {
+            Dynamics::of(&Caps {
+                depth_clip_enable: true,
+                dynamic_state3: DynamicState3 {
+                    depth_clamp_enable: dynamic,
+                    depth_clip_enable: dynamic,
+                    ..DynamicState3::default()
+                },
+                ..Caps::default()
+            })
+        };
+        let mut unclipped = desc();
+        unclipped.raster.depth_clip = false;
+        // Dynamic: clipping is set at the draw, clamping is always on, and
+        // the libraries are shared.
+        let d = with_clip(true);
+        assert!(d.clip_control && d.depth_clip && !d.depth_clamp);
+        let states = dynamic_states(Part::PreRaster, &desc(), &d);
+        assert!(states.contains(&vk::DynamicState::DEPTH_CLIP_ENABLE_EXT));
+        assert!(!states.contains(&vk::DynamicState::DEPTH_CLAMP_ENABLE_EXT));
+        assert_eq!(split(&desc(), &d, FLAVOUR), split(&unclipped, &d, FLAVOUR));
+        // Static: only the pre-rasterization part splits.
+        let d = with_clip(false);
+        assert!(d.clip_control && !d.depth_clip && !d.depth_clamp);
+        assert_eq!(
+            changed(
+                &split(&desc(), &d, FLAVOUR),
+                &split(&unclipped, &d, FLAVOUR)
+            ),
+            [Part::PreRaster]
+        );
+        // A library made with clipping set apart is not one made without,
+        // though its state is the same.
+        let without = Dynamics {
+            clip_control: false,
+            ..d
+        };
+        assert_eq!(
+            changed(
+                &split(&desc(), &d, FLAVOUR),
+                &split(&desc(), &without, FLAVOUR)
+            ),
+            [Part::PreRaster]
+        );
     }
 
     #[test]

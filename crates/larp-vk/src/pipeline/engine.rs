@@ -1059,7 +1059,9 @@ impl Drop for Engine {
 fn subset(a: &Dynamics, b: &Dynamics) -> bool {
     let pairs = [
         (a.vertex_input, b.vertex_input),
+        (a.clip_control, b.clip_control),
         (a.depth_clamp, b.depth_clamp),
+        (a.depth_clip, b.depth_clip),
         (a.conservative, b.conservative),
         (a.samples, b.samples),
         (a.sample_mask, b.sample_mask),
@@ -1493,8 +1495,14 @@ impl Shared {
             .line_rasterization_mode(
                 line.map_or(vk::LineRasterizationModeKHR::DEFAULT, LineMode::vk),
             );
+        // D3D12 clamps depth to the viewport's range whether it clips or
+        // not; with clipping set apart (`Dynamics::clip_control`) clamping
+        // is always on and clipping follows `DepthClipEnable`, else Vulkan
+        // clips exactly where it does not clamp.
+        let mut clip_state = vk::PipelineRasterizationDepthClipStateCreateInfoEXT::default()
+            .depth_clip_enable(desc.raster.depth_clip);
         let mut raster = vk::PipelineRasterizationStateCreateInfo::default()
-            .depth_clamp_enable(!d.depth_clamp && !desc.raster.depth_clip)
+            .depth_clamp_enable(d.clip_control || (!d.depth_clamp && !desc.raster.depth_clip))
             .polygon_mode(desc.raster.polygon_mode)
             .cull_mode(vk::CullModeFlags::NONE)
             .front_face(vk::FrontFace::CLOCKWISE)
@@ -1507,6 +1515,9 @@ impl Shared {
         }
         if line.is_some() {
             raster = raster.push_next(&mut line_state);
+        }
+        if d.clip_control {
+            raster = raster.push_next(&mut clip_state);
         }
 
         // Fragment: all of it dynamic, but the structure is read where the

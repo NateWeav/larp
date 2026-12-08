@@ -1210,6 +1210,125 @@ fn wireframe_and_depth_bias_rasterise_alike() {
     assert_eq!(px(&bias, 16, 0, 15), [0, 255, 0, 255], "the green");
 }
 
+/// Writes the colour's red, green and blue to target 0 and its alpha as
+/// the depth (`SV_Depth`).
+fn depth_out_ps() -> Code {
+    Code {
+        hlsl: hlsl(
+            "struct O { float4 c : SV_Target; float d : SV_Depth; };
+             O main(float4 p : SV_Position, nointerpolation float4 c : COLOR) { O o; o.c = float4(c.rgb, 1); o.d = c.a; return o; }",
+            "ps_5_1",
+        ),
+        spirv: wgsl(
+            "struct O { @location(0) c: vec4<f32>, @builtin(frag_depth) d: f32 }
+             @fragment fn main(@location(0) @interpolate(flat) c: vec4<f32>) -> O { return O(vec4<f32>(c.rgb, 1.0), c.a); }",
+            &[],
+        ),
+    }
+}
+
+/// D3D12 clamps every depth to the viewport's range, clipped or not
+/// (a pixel shader's depth too), and clips only with `DepthClipEnable`.
+/// Before clipping was set apart from clamping, a clipped draw's depth
+/// was not clamped here, and a pixel shader's depth past the range was
+/// written as it was.
+#[test]
+fn depth_is_clamped_to_the_viewport_s_range_and_clipped_only_where_the_rasterizer_clips() {
+    const SIZE: (u32, u32) = (16, 16);
+    const DS: DXGI_FORMAT = DXGI_FORMAT_D32_FLOAT;
+    let (vs, ps, depth_ps) = (colored_vs(), colored_ps(), depth_out_ps());
+    let results = run(|host, device| {
+        let rs = ia_root(device);
+        let make = |ps: &Code, clip: bool| {
+            let mut p = Pso {
+                vs: Some(&vs),
+                ps: Some(ps),
+                input: colored_input(),
+                dsv: DS,
+                depth: depth_state(Some(D3D12_COMPARISON_FUNC_ALWAYS), true, None, false),
+                ..Default::default()
+            };
+            p.raster.DepthClipEnable = clip.into();
+            p.make(device, host, &rs).expect("a pipeline")
+        };
+        let (clipped, unclipped) = (make(&ps, true), make(&ps, false));
+        let (clipped_depth, unclipped_depth) = (make(&depth_ps, true), make(&depth_ps, false));
+        let t = render_target(device, DXGI_FORMAT_R8G8B8A8_UNORM, SIZE, 1);
+        let views = rtvs(device, &[&t]);
+        let d = depth_buffer(device, DS, SIZE);
+        let (_dh, dview) = dsv(device, &d, D3D12_DSV_FLAG_NONE);
+        // Top left: a shader's depth past the far end; top right and
+        // bottom left: geometry past the far plane; bottom right: before
+        // the near plane, written as the alpha where a shader writes it.
+        let mut geometry = quad(-1.0, 1.0, 0.0, 0.0, 0.5, [1.0, 0.0, 0.0, 0.95]);
+        geometry.extend(quad(0.0, 1.0, 1.0, 0.0, 0.5, [0.0, 1.0, 0.0, 0.05]));
+        geometry.extend(quad(0.0, 1.0, 1.0, 0.0, 1.5, GREEN));
+        geometry.extend(quad(-1.0, 0.0, 0.0, -1.0, 1.5, BLUE));
+        geometry.extend(quad(0.0, 0.0, 1.0, -1.0, -0.5, WHITE));
+        let (_vb, vb) = vertices(device, &geometry);
+        let (image, depth) = drawn(device, |list| unsafe {
+            clear(list, &views, CLEAR);
+            list.ClearDepthStencilView(dview, D3D12_CLEAR_FLAG_DEPTH, 1.0, 0, None);
+            list.SetGraphicsRootSignature(&rs);
+            list.RSSetViewports(&[D3D12_VIEWPORT {
+                MinDepth: 0.25,
+                MaxDepth: 0.75,
+                ..viewport(0.0, 0.0, SIZE.0 as f32, SIZE.1 as f32)
+            }]);
+            list.RSSetScissorRects(&[rect(0, 0, SIZE.0 as i32, SIZE.1 as i32)]);
+            ia(list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, &vb);
+            list.OMSetRenderTargets(1, Some(&views.handles[0]), false, Some(&dview));
+            // A shader's depth, clipping on: clamped to 0.75.
+            list.SetPipelineState(&clipped_depth);
+            list.DrawInstanced(6, 1, 0, 0);
+            // A shader's depth, clipping off: clamped to 0.25.
+            list.SetPipelineState(&unclipped_depth);
+            list.DrawInstanced(6, 1, 6, 0);
+            // Past the far plane, clipping on: not drawn over the green.
+            list.SetPipelineState(&clipped);
+            list.DrawInstanced(6, 1, 12, 0);
+            // Past the far plane, clipping off: drawn, at 0.75.
+            list.SetPipelineState(&unclipped);
+            list.DrawInstanced(6, 1, 18, 0);
+            // Before the near plane, clipping off: drawn, at 0.25.
+            list.DrawInstanced(6, 1, 24, 0);
+            barrier(
+                list,
+                &d,
+                D3D12_RESOURCE_STATE_DEPTH_WRITE,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            );
+            (
+                read_target(device, list, &t),
+                ReadBack::record(device, list, &d),
+            )
+        });
+        let depth: Vec<u32> = depth
+            .pixels()
+            .chunks(4)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+            .collect();
+        let corner = |x: u32, y: u32| f32::from_bits(depth[(y * SIZE.0 + x) as usize]);
+        let colours =
+            [(0, 0), (15, 0), (0, 15), (15, 15)].map(|(x, y)| px(&image.pixels(), 16, x, y));
+        let depths = [(0, 0), (15, 0), (0, 15), (15, 15)].map(|(x, y)| corner(x, y));
+        (colours, depths)
+    });
+    let Some((colours, depths)) = same("depth clip and clamp", &results) else {
+        return;
+    };
+    assert_eq!(depths, [0.75, 0.25, 0.75, 0.25]);
+    assert_eq!(
+        colours,
+        [
+            [255, 0, 0, 255],
+            [0, 255, 0, 255],
+            [0, 0, 255, 255],
+            [255, 255, 255, 255]
+        ]
+    );
+}
+
 // ---------------------------------------------------------------------
 // Textures through the heap, and what interrupts a rendering scope.
 
