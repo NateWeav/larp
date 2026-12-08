@@ -211,12 +211,9 @@ macro_rules! nulled {
                         out: *mut *mut c_void,
                     ) -> windows_core::HRESULT {
                         let method = const { $vtbl::new::<Identity, OFFSET>().$method };
-                        // SAFETY: `out` is null or takes a pointer, as the
-                        // caller passed it; the rest is the caller's call.
-                        unsafe {
-                            crate::d3d12::object::clear(out);
-                            method(this, out)
-                        }
+                        crate::d3d12::object::clear(out);
+                        // SAFETY: the caller's call, passed on.
+                        unsafe { method(this, out) }
                     }
                 )+
 
@@ -234,30 +231,43 @@ nulled! {
     swapchain_out: IDXGISwapChain_Vtbl, IDXGISwapChain_Impl { GetContainingOutput }
 }
 
-/// `IDXGISwapChain1::GetRestrictToOutput`'s slot: a swap chain made here
-/// is never restricted to an output, of which DXGI's answer is `S_OK` and
-/// a null output (the `swapchain` test). The `windows` crate's method
-/// cannot hand out null with `S_OK`, so the slot is this.
+/// `IDXGISwapChain1::GetRestrictToOutput`'s slot. The `windows` crate's
+/// method cannot hand out a null output with `S_OK`, which is DXGI's
+/// answer for a swap chain restricted to none (the `swapchain` test), so
+/// the method answers `DXGI_ERROR_NOT_FOUND` for none and the slot gives
+/// that as DXGI does; any other answer is the method's, the out-pointer
+/// nulled first.
 pub(crate) mod swapchain1_out {
     use super::*;
 
-    unsafe extern "system" fn restrict_to_output(
-        _this: *mut c_void,
+    unsafe extern "system" fn restrict_to_output<
+        Identity: IDXGISwapChain1_Impl,
+        const OFFSET: isize,
+    >(
+        this: *mut c_void,
         out: *mut *mut c_void,
     ) -> windows_core::HRESULT {
         if out.is_null() {
             return windows::Win32::Foundation::E_INVALIDARG;
         }
-        // SAFETY: not null, and takes a pointer as the caller passed it.
-        unsafe { *out = core::ptr::null_mut() };
-        windows_core::HRESULT(0)
+        let method = const { IDXGISwapChain1_Vtbl::new::<Identity, OFFSET>().GetRestrictToOutput };
+        // SAFETY: not null, and takes a pointer as the caller passed it;
+        // the caller's call, passed on.
+        let hr = unsafe {
+            *out = core::ptr::null_mut();
+            method(this, out)
+        };
+        if hr == windows::Win32::Graphics::Dxgi::DXGI_ERROR_NOT_FOUND {
+            return windows_core::HRESULT(0);
+        }
+        hr
     }
 
-    /// Puts the slot in an `IDXGISwapChain1_Vtbl`.
+    /// Puts the slot in an `IDXGISwapChain1_Vtbl` of `Identity` at `OFFSET`.
     pub(crate) const fn patch<Identity: IDXGISwapChain1_Impl, const OFFSET: isize>(
         table: &mut IDXGISwapChain1_Vtbl,
     ) {
-        table.GetRestrictToOutput = restrict_to_output;
+        table.GetRestrictToOutput = restrict_to_output::<Identity, OFFSET>;
     }
 }
 

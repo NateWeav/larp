@@ -325,7 +325,7 @@ impl Open<'_> {
             None
         };
         let outside = (!self.scopes.is_open()).then_some(self.device);
-        r.mark(crumbs, marker, self.command, what, pipeline, args, outside);
+        r.mark((crumbs, marker), self.command, what, pipeline, args, outside);
     }
 
     /// Whether the draw or dispatch about to be recorded is one

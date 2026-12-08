@@ -474,8 +474,7 @@ impl Recorder {
     /// values, views heap start)`) where they are kept.
     pub(crate) fn mark(
         &mut self,
-        crumbs: &Crumbs,
-        marker: &ash::amd::buffer_marker::Device,
+        (crumbs, marker): (&Crumbs, &ash::amd::buffer_marker::Device),
         command: vk::CommandBuffer,
         what: &'static str,
         pipeline: Option<u32>,

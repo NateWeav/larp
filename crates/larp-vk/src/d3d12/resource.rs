@@ -917,8 +917,7 @@ impl ID3D12Resource1_Impl for Resource_Impl {
         _riid: *const windows_core::GUID,
         ppprotectedsession: *mut *mut core::ffi::c_void,
     ) -> windows_core::Result<()> {
-        // SAFETY: null or a place for a pointer, as the caller passed it.
-        unsafe { crate::d3d12::object::clear(ppprotectedsession) };
+        crate::d3d12::object::clear(ppprotectedsession);
         stub!("ID3D12Resource1::GetProtectedResourceSession")
     }
 }

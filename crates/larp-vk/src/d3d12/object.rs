@@ -427,13 +427,12 @@ pub fn out_nulled(riid: *const GUID, out: *mut *mut core::ffi::c_void) -> window
 }
 
 /// `out` nulled where it is not null: what a method of D3D12's or DXGI's
-/// that fails leaves in it (the `out_pointers` test).
-///
-/// # Safety
-/// `out` is null or takes a pointer.
-pub unsafe fn clear<T>(out: *mut *mut T) {
+/// that fails leaves in it (the `out_pointers` test). `out` is null or
+/// takes a pointer, as the caller of the COM method passed it (the
+/// contract of [`hand_out`]'s `out`).
+pub fn clear<T>(out: *mut *mut T) {
     if !out.is_null() {
-        // SAFETY: as the caller promises.
+        // SAFETY: not null, and takes a pointer, as said.
         unsafe { *out = std::ptr::null_mut() };
     }
 }

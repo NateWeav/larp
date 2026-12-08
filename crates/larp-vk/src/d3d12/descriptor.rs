@@ -680,8 +680,9 @@ impl Slots {
         // time, each read under its slot's lock (a write to the source
         // slot from another thread is whole before or after it, never
         // half) and stored whole ([`store`]).
-        if self.gpu.is_some() && src.bytes.is_some() {
-            let g = self.gpu.as_ref().expect("checked");
+        if let Some(g) = self.gpu.as_ref()
+            && src.bytes.is_some()
+        {
             let mut main = [0u8; MAX_DESCRIPTOR];
             let mut structure = [0u8; MAX_DESCRIPTOR];
             for i in 0..n {
