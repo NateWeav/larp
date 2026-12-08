@@ -1112,10 +1112,15 @@ impl Builds {
     }
 
     /// Whether `p`'s writes meet any waiting build's reads or writes, or
-    /// its reads any waiting build's writes.
+    /// its reads any waiting build's writes. A top level reads the bottom
+    /// levels its instances name, which only the card sees, and none of
+    /// them may be built in its call
+    /// (VUID-vkCmdBuildAccelerationStructuresKHR-dstAccelerationStructure-03706):
+    /// so a build of another level than one waiting meets it.
     fn meets(&self, p: &Pending) -> bool {
         self.pending.iter().any(|q| {
-            p.writes.iter().any(|&w| q.writes.iter().any(|&v| meet(w, v)) || q.reads.is_some_and(|r| meet(w, r)))
+            p.inputs.ty != q.inputs.ty
+                || p.writes.iter().any(|&w| q.writes.iter().any(|&v| meet(w, v)) || q.reads.is_some_and(|r| meet(w, r)))
                 || p.reads.is_some_and(|r| q.writes.iter().any(|&v| meet(r, v)))
         })
     }
@@ -1571,6 +1576,17 @@ mod tests {
         assert!(!u.meets(&pending((0x7000, 0x100), (0x70_0000, 0x100), None)));
         // Nothing of no bytes meets.
         assert!(!meet((0x1000, 0), (0x1000, 0x100)));
+        // A top level shares no call with a bottom level, either way
+        // round, whatever their bytes: its instances may name it.
+        let mut top = pending((0x8000, 0x100), (0x80_0000, 0x100), None);
+        top.inputs.ty = vk::AccelerationStructureTypeKHR::TOP_LEVEL;
+        assert!(b.meets(&top));
+        let mut t = Builds::default();
+        t.pending.push(top);
+        assert!(t.meets(&pending((0x9000, 0x100), (0x90_0000, 0x100), None)));
+        let mut other = pending((0xA000, 0x100), (0xA0_0000, 0x100), None);
+        other.inputs.ty = vk::AccelerationStructureTypeKHR::TOP_LEVEL;
+        assert!(!t.meets(&other));
     }
 
     #[test]
