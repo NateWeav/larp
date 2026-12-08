@@ -93,7 +93,10 @@ pub(crate) fn devices(what: &str) -> Option<Devices> {
     let luid: LUID = unsafe { vulkan.GetAdapterLuid() };
     let mut list = Vec::new();
     match (runtime(Host::D3d12), d3d12(Some(luid))) {
-        (Some(_), Some(device)) => list.push((Host::D3d12, device)),
+        (Some(_), Some(device)) => {
+            keep_driver(&device);
+            list.push((Host::D3d12, device))
+        }
         (None, _) => eprintln!(
             "{what}: its D3D12 half skipped: no {LOADER_DX12} in {}",
             sdk_folder().display()
@@ -105,6 +108,15 @@ pub(crate) fn devices(what: &str) -> Option<Devices> {
         list,
         _serial: guard,
     })
+}
+
+/// Keeps the first D3D12 device the `_dx12` runtime runs on for the life of the process, as the runtime is kept. The
+/// runtime keeps entry points of the card's D3D12 driver it first met (AMD's driver extensions), and D3D12 unloads the
+/// driver when the process's last device goes: a later test, on a device of the driver loaded anew, would have the
+/// runtime call into the unloaded one.
+fn keep_driver(device: &ID3D12Device) {
+    static KEPT: OnceLock<ID3D12Device> = OnceLock::new();
+    KEPT.get_or_init(|| device.clone());
 }
 
 /// The Vulkan validation errors raised while `f` ran, those inside the
@@ -325,6 +337,29 @@ pub(crate) fn depth(
         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
     );
     t
+}
+
+/// The D3D12 device a test of the `_dx12` runtime ran on is still there for the next ([`keep_driver`]): what the first
+/// put on it, the next finds, so the driver the runtime met was never unloaded between them.
+#[test]
+fn the_d3d12_device_the_dx12_runtime_ran_on_outlives_its_test() {
+    const WHAT: &str = "the device kept for the dx12 runtime";
+    const MARK: windows_core::GUID = windows_core::GUID::from_u128(0x6c61_7270_6b65_7074_8000_0000_0000_0001);
+    let d3d12_of = |devices: &Devices| devices.list.iter().find(|(h, _)| *h == Host::D3d12).map(|(_, d)| d.clone());
+    let Some(first) = devices(WHAT) else { return };
+    let Some(device) = d3d12_of(&first) else { return };
+    let mark = 0x5eed_u32;
+    // SAFETY: a live device; four bytes from a live value.
+    unsafe { device.SetPrivateData(&MARK, 4, Some((&raw const mark).cast())) }.expect("private data set");
+    drop(device);
+    drop(first);
+    let Some(second) = devices(WHAT) else { return };
+    let device = d3d12_of(&second).expect("the D3D12 half, as the first time");
+    let (mut read, mut size) = (0u32, 4u32);
+    // SAFETY: a live device; `read` takes the four bytes `size` says.
+    unsafe { device.GetPrivateData(&MARK, &mut size, Some((&raw mut read).cast())) }
+        .expect("the mark the first test put");
+    assert_eq!(read, mark);
 }
 
 #[test]
