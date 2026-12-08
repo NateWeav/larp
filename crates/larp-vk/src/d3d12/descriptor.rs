@@ -196,11 +196,58 @@ impl Shared {
     }
 
     /// The descriptor bytes of `desc` (buffer mode) into `out` (a slot's
-    /// stride) and, for a structure in a set of its own, `accel`.
+    /// stride) and, where structures lie in a set of their own, `accel`
+    /// (the slot's place there).
+    ///
+    /// **Every byte of both is written, once.** The heap is one array of
+    /// mutable descriptors read through every kind's set; a descriptor
+    /// smaller than the stride (a buffer's 16 bytes in a slot of 32), or
+    /// one in the other array, would leave what the slot held before for
+    /// a read through another kind to find: a texture's descriptor read
+    /// as a buffer reads the texture's memory as one, and one of a
+    /// texture since freed faults. So the descriptor is made in zeroed
+    /// bytes of the slot's size, the place it does not go to is zeros,
+    /// and each is stored whole ([`store`]), never through the live
+    /// (write-combined, card-mapped) memory bit by bit as the driver
+    /// writes it.
+    ///
+    /// A null of a kind is what `vkGetDescriptorEXT` gives for it,
+    /// zeros past it. Where every kind's null is all zeros (said once
+    /// otherwise), a null slot is a null of every kind, whatever kind it
+    /// was written as and is read as.
     fn descriptor(&self, desc: &Desc, out: &mut [u8], accel: Option<&mut [u8]>) {
         let Some(dbuf) = self.core.engine.descriptor_buffer() else {
             return;
         };
+        let mut main = [0u8; MAX_DESCRIPTOR];
+        let mut structure = [0u8; MAX_DESCRIPTOR];
+        let (main_len, structure_len) = (
+            out.len().min(MAX_DESCRIPTOR),
+            accel.as_ref().map_or(0, |a| a.len().min(MAX_DESCRIPTOR)),
+        );
+        self.descriptor_into(
+            dbuf,
+            desc,
+            &mut main[..main_len],
+            accel.is_some().then_some(&mut structure[..structure_len]),
+        );
+        if matches!(desc, Desc::Target(_)) {
+            return;
+        }
+        store(out, &main[..main_len]);
+        if let Some(a) = accel {
+            store(a, &structure[..structure_len]);
+        }
+    }
+
+    /// [`Shared::descriptor`]'s bytes, made in zeroed scratch.
+    fn descriptor_into(
+        &self,
+        dbuf: &ash::ext::descriptor_buffer::Device,
+        desc: &Desc,
+        out: &mut [u8],
+        accel: Option<&mut [u8]>,
+    ) {
         let heaps = self.core.engine.heaps();
         let size_of = |kind: HeapKind| heaps.kind_sizes[kind as usize] as usize;
         let mut image = vk::DescriptorImageInfo::default();
@@ -209,7 +256,7 @@ impl Shared {
         let (ty, data, size, to_accel) = match desc {
             Desc::Null(kind) => {
                 if !self.null_descriptor {
-                    out.fill(0);
+                    // Zeros, as made.
                     return;
                 }
                 let data = match kind {
@@ -296,6 +343,42 @@ impl Shared {
         // member `ty` names; `dest` holds the descriptor's size.
         unsafe { dbuf.get_descriptor(&info, &mut dest[..size]) };
         let _ = (&image, &address, &sampler);
+        if let Desc::Null(kind) = desc
+            && dest.iter().any(|&b| b != 0)
+        {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(
+                    ?kind,
+                    "d3d12 on vulkan: a null descriptor that is not all zeros on this device: a                      null slot read as another kind than it was written as is not a null there                      (said once)"
+                )
+            });
+        }
+    }
+}
+
+/// The most bytes of a descriptor slot (`Heaps::view_stride`,
+/// `Heaps::sampler_stride`, a structure's descriptor): larger than any
+/// driver's.
+const MAX_DESCRIPTOR: usize = 256;
+
+/// Stores `src` over `dest`, which a shader may be reading (a slot of a
+/// shader-visible heap, in write-combined memory): in aligned 16-byte
+/// stores where both allow, in order, each written once; never a byte at
+/// a time, never zeros first and the descriptor after. Vulkan promises
+/// nothing of a descriptor read while it is written (D3D12 asks the title
+/// not to); this keeps the window to the one line the stores fill.
+fn store(dest: &mut [u8], src: &[u8]) {
+    let n = dest.len().min(src.len());
+    let (dest, src) = (&mut dest[..n], &src[..n]);
+    if n.is_multiple_of(16) && (dest.as_ptr() as usize).is_multiple_of(16) {
+        for (d, s) in dest.chunks_exact_mut(16).zip(src.chunks_exact(16)) {
+            let v = u128::from_ne_bytes(s.try_into().expect("16 bytes"));
+            // SAFETY: 16 bytes of `dest`, aligned to 16 (checked above).
+            unsafe { std::ptr::write_volatile(d.as_mut_ptr().cast::<u128>(), v) };
+        }
+    } else {
+        dest.copy_from_slice(src);
     }
 }
 
@@ -593,27 +676,34 @@ impl Slots {
             );
             return;
         }
-        // Buffer mode, into a shader-visible heap: the bytes, at once.
-        if let (Some(g), Some(b)) = (&self.gpu, &src.bytes) {
-            let stride = self.stride as usize;
-            // SAFETY: both ranges inside their heaps; the source is CPU
-            // memory of ours, the destination mapped memory.
-            unsafe {
-                std::ptr::copy(
-                    b.ptr.add(s as usize * stride),
-                    g.ptr.add((g.base as usize) + d as usize * stride),
-                    n as usize * stride,
-                );
-            }
-            if let (Some(ga), Some(a)) = (&self.gpu_accel, &src.accel) {
-                let size = self.accel_size as usize;
-                // SAFETY: as above.
-                unsafe {
-                    std::ptr::copy(
-                        a.ptr.add(s as usize * size),
-                        ga.ptr.add(ga.base as usize + d as usize * size),
-                        n as usize * size,
-                    );
+        // Buffer mode, into a shader-visible heap: the bytes, a slot at a
+        // time, each read under its slot's lock (a write to the source
+        // slot from another thread is whole before or after it, never
+        // half) and stored whole ([`store`]).
+        if self.gpu.is_some() && src.bytes.is_some() {
+            let g = self.gpu.as_ref().expect("checked");
+            let mut main = [0u8; MAX_DESCRIPTOR];
+            let mut structure = [0u8; MAX_DESCRIPTOR];
+            for i in 0..n {
+                let (from, to) = (s + i, d + i);
+                {
+                    let _slot = src.meta[from as usize]
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if let Some(b) = src.bytes_at(from) {
+                        main[..b.len()].copy_from_slice(b);
+                    }
+                    if let Some(a) = src.accel_at(from) {
+                        structure[..a.len()].copy_from_slice(a);
+                    }
+                }
+                let dest = Self::gpu_at(g, to);
+                let len = dest.len();
+                store(dest, &main[..len]);
+                if let (Some(ga), true) = (&self.gpu_accel, src.accel.is_some()) {
+                    let dest = Self::gpu_at(ga, to);
+                    let len = dest.len();
+                    store(dest, &structure[..len]);
                 }
             }
             return;
