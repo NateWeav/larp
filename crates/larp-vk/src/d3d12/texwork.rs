@@ -669,10 +669,16 @@ impl List {
         } else {
             Use::CopySource
         };
-        self.with_textures(End::Copy, |device, command, pool, t| {
+        self.record_open(End::Copy, |o| {
+            let (device, command, pool) = (o.device, o.command, o.pool);
+            let t = &mut *o.textures;
             let (l, before, after) = t.tracker.ensure(image, &[unit], use_);
             layout::record_moves(device, command, image, &before);
             if convert {
+                // The conversion binds a compute pipeline and pushes
+                // constants of its own: a copy leaves the list's alone on
+                // D3D12, so they are bound and pushed again.
+                o.binder.disturbed();
                 crate::d3d12::convert24::copy(
                     shared,
                     device,

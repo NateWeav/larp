@@ -664,11 +664,12 @@ impl Binder {
             graphics: graphics_point,
             heaps,
             block,
+            ready,
             ..
         } = self;
-        let point = match kind {
-            Kind::Compute => compute,
-            Kind::Vertex | Kind::Mesh => graphics_point,
+        let (point, other) = match kind {
+            Kind::Compute => (compute, graphics_point),
+            Kind::Vertex | Kind::Mesh => (graphics_point, compute),
         };
         // Nothing changed since the last flush at this bind point (a draw
         // after a draw): nothing to check again, nothing to record.
@@ -717,6 +718,17 @@ impl Binder {
             point.dirty = false;
             point.pushed_for = Some(kind);
             push(block, core, cmd, pool, root, kind, layout, &point.values)?;
+            // The push constants are the command buffer's, not a bind
+            // point's: the graphics blocks lie in the bytes the compute
+            // block does, and a push through one layout leaves what was
+            // pushed through the other undefined
+            // (VUID-vkCmdDispatch-maintenance4-08602). D3D12 keeps the two
+            // sets of root arguments apart, so the other point's are
+            // pushed again at its next flush.
+            other.forget_pushed();
+            if !graphics {
+                *ready = 0;
+            }
         }
         Ok(())
     }
