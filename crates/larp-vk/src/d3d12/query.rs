@@ -747,11 +747,15 @@ pub mod addresses {
 
     /// `buffer` is at `address`, `size` bytes.
     pub fn note(vk: &crate::Device, address: u64, size: u64, buffer: vk::Buffer) {
+        note_in(key(vk), address, size, buffer);
+    }
+
+    fn note_in(device: u64, address: u64, size: u64, buffer: vk::Buffer) {
         if address == 0 {
             return;
         }
         with(|all| {
-            all.entry(key(vk))
+            all.entry(device)
                 .or_default()
                 .entry(address)
                 .or_default()
@@ -761,8 +765,12 @@ pub mod addresses {
 
     /// `buffer` is let go.
     pub fn forget(vk: &crate::Device, address: u64, buffer: vk::Buffer) {
+        forget_in(key(vk), address, buffer);
+    }
+
+    fn forget_in(device: u64, address: u64, buffer: vk::Buffer) {
         with(|all| {
-            if let Some(ranges) = all.get_mut(&key(vk))
+            if let Some(ranges) = all.get_mut(&device)
                 && let Some(list) = ranges.get_mut(&address)
             {
                 list.retain(|&(_, b)| b != buffer);
@@ -817,8 +825,12 @@ pub mod addresses {
     /// read, which D3D12 bounds by the view's size and the buffer's. Of two
     /// buffers holding it (aliases in one heap), the one reaching farthest.
     pub fn find_rest(vk: &crate::Device, address: u64) -> Option<(vk::Buffer, u64, u64)> {
+        find_rest_in(key(vk), address)
+    }
+
+    fn find_rest_in(device: u64, address: u64) -> Option<(vk::Buffer, u64, u64)> {
         with(|all| {
-            let ranges = all.get(&key(vk))?;
+            let ranges = all.get(&device)?;
             ranges.range(..=address).rev().find_map(|(&start, list)| {
                 list.iter()
                     .filter(|&&(stop, _)| stop > address)
@@ -826,6 +838,49 @@ pub mod addresses {
                     .map(|&(stop, b)| (b, address - start, stop - address))
             })
         })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use ash::vk::Handle;
+
+        /// A lookup is kept under the generation read before it
+        /// (`draw::Bound::find`). A buffer let go while a finder holds
+        /// the table must leave the generation that finder read behind:
+        /// raised before the removal, a finder reading it between the two
+        /// keeps the buffer under the new generation, and binds it after
+        /// it is destroyed.
+        #[test]
+        fn a_buffer_found_while_it_is_let_go_leaves_the_generation_the_finder_read() {
+            // A device of its own, so other tests' buffers stay apart.
+            let device = 0x5eed_0000_0000_0001;
+            let buffer = vk::Buffer::from_raw(0x4242);
+            let address = 0x10_0000;
+            note_in(device, address, 256, buffer);
+            // A finder holds the table; the buffer is let go meanwhile.
+            let table = ALL.lock().unwrap_or_else(|e| e.into_inner());
+            let forget = std::thread::spawn(move || forget_in(device, address, buffer));
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            let read = generation();
+            let found = table
+                .as_ref()
+                .and_then(|all| all.get(&device))
+                .and_then(|r| r.get(&address))
+                .is_some_and(|l| l.iter().any(|&(_, b)| b == buffer));
+            assert!(found, "the finder finds the buffer, not yet removed");
+            drop(table);
+            forget.join().expect("the forget");
+            assert!(
+                find_rest_in(device, address).is_none(),
+                "the buffer is gone"
+            );
+            assert_ne!(
+                generation(),
+                read,
+                "a lookup kept under the generation read before it holds a buffer let go"
+            );
+        }
     }
 }
 
