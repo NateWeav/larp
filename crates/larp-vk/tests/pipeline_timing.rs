@@ -308,3 +308,106 @@ fn compute_pipelines_made_cold_and_from_the_store() {
         );
     }
 }
+
+/// Makes `descs` fast-linked, asks for every optimised link and waits for
+/// them: the engine's counts after.
+fn optimise_all(engine: &Engine, descs: &[GraphicsDesc]) -> Counts {
+    let (made, _) = make(engine, descs);
+    for p in &made {
+        engine.wanted(p);
+    }
+    engine.wait_optimised();
+    engine.flush();
+    engine.counts()
+}
+
+#[test]
+#[ignore = "a measurement: run with --ignored --nocapture"]
+fn optimised_links_made_cold_from_the_store_and_from_the_driver_alone() {
+    let Some(gpu) = gpu() else { return };
+    if !gpu.device.caps().graphics_pipeline_library {
+        return eprintln!("skipped: no graphics pipeline libraries");
+    }
+    let descs = permutations(nonce());
+    let kept = Scratch::new("timing-optimised");
+    let empty = Scratch::new("timing-optimised-empty");
+    let engine = |dir: &Scratch| {
+        Engine::new(
+            gpu.device.clone(),
+            EngineOptions {
+                link_mode: Some(LinkMode::FastLink),
+                pipelines_dir: Some(dir.0.clone()),
+                heap_capacity: HEAP,
+                ..EngineOptions::default()
+            },
+        )
+        .unwrap()
+    };
+    let say = |what: &str, c: &Counts| {
+        let o = &c.optimised;
+        eprintln!(
+            "{what}: {} optimised links, {:.1} ms each summed over the workers \
+             (compiled {} in {:.0} ms, loaded {} in {:.0} ms, uncached {} in {:.0} ms); \
+             libraries {:.1} ms each",
+            o.n(),
+            o.ms() / o.n().max(1) as f64,
+            o.compiled.n,
+            o.compiled.ms,
+            o.loaded.n,
+            o.loaded.ms,
+            o.uncached.n,
+            o.uncached.ms,
+            c.libraries.iter().map(Made::ms).sum::<f64>() / c.libraries_made().max(1) as f64,
+        );
+    };
+    let cold = engine(&kept);
+    say("cold", &optimise_all(&cold, &descs));
+    drop(cold);
+    let stored = engine(&kept);
+    say("from the store", &optimise_all(&stored, &descs));
+    drop(stored);
+    let driver = engine(&empty);
+    say(
+        "no store, the driver having made them",
+        &optimise_all(&driver, &descs),
+    );
+}
+
+#[test]
+#[ignore = "a measurement: run with --ignored --nocapture"]
+fn whole_pipelines_made_cold_and_from_the_store() {
+    let Some(gpu) = gpu() else { return };
+    let descs = permutations(nonce());
+    let kept = Scratch::new("timing-whole");
+    let engine = || {
+        Engine::new(
+            gpu.device.clone(),
+            EngineOptions {
+                link_mode: Some(LinkMode::Whole),
+                pipelines_dir: Some(kept.0.clone()),
+                heap_capacity: HEAP,
+                ..EngineOptions::default()
+            },
+        )
+        .unwrap()
+    };
+    for what in ["cold", "from the store"] {
+        let e = engine();
+        let (made, took) = make(&e, &descs);
+        e.flush();
+        let w = e.counts().whole;
+        eprintln!(
+            "{what}: {} whole pipelines in {:.0} ms on {THREADS} threads, {:.1} ms each summed over them \
+             (compiled {} in {:.0} ms, loaded {} in {:.0} ms, uncached {} in {:.0} ms)",
+            made.len(),
+            took.as_secs_f64() * 1e3,
+            w.ms() / w.n().max(1) as f64,
+            w.compiled.n,
+            w.compiled.ms,
+            w.loaded.n,
+            w.loaded.ms,
+            w.uncached.n,
+            w.uncached.ms,
+        );
+    }
+}
