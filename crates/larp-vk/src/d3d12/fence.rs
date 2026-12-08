@@ -59,10 +59,19 @@ impl Fence {
         if core.lost() {
             return u64::MAX;
         }
-        self.timeline.value().unwrap_or_else(|r| {
-            let _ = core.failed(r);
-            u64::MAX
-        })
+        match self.timeline.value() {
+            // A value nothing issued: the driver's way of saying the
+            // device faulted, where no call returned an error.
+            Ok(u64::MAX) if self.timeline.issued.load(Ordering::Acquire) != u64::MAX => {
+                core.counter_lost();
+                u64::MAX
+            }
+            Ok(v) => v,
+            Err(r) => {
+                let _ = core.failed(r);
+                u64::MAX
+            }
+        }
     }
 
     /// Sets `event` once the fence reaches `value`: now where it has, else

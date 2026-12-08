@@ -519,6 +519,14 @@ impl Core {
         hresult(r)
     }
 
+    /// Notes a timeline that reads `u64::MAX` with no such value issued:
+    /// what a driver may leave of a device that faulted, with no
+    /// `VK_ERROR_DEVICE_LOST` from any call.
+    pub fn counter_lost(&self) {
+        self.watch.lose();
+        self.watch.wake();
+    }
+
     /// Submits to slot `slot`: waits, command buffers, signals, and the
     /// slot's own timeline signalled one higher, whose value it returns.
     /// Waits and signals are for every stage: a D3D12 fence wait holds all
@@ -1119,6 +1127,13 @@ impl Watch {
             }
             // SAFETY: a live semaphore.
             match unsafe { self.vk.raw().get_semaphore_counter_value(self.slots[i]) } {
+                // The host's own counters rise by one a submission: one
+                // at `u64::MAX` is a device that faulted, which a driver
+                // may say this way alone, with no error from any call.
+                Ok(u64::MAX) => {
+                    self.lose();
+                    true
+                }
                 Ok(now) => {
                     self.completed[i].fetch_max(now, Ordering::AcqRel);
                     now >= v
@@ -1297,6 +1312,49 @@ mod tests {
         core.vk.wait_idle().expect("idle");
         // SAFETY: nothing waits on the gate any more.
         unsafe { raw.destroy_semaphore(gate, None) };
+    }
+
+    /// A counter of the host's own at `u64::MAX`, which no submission
+    /// gives it, is a lost device: what a driver may leave of a fault
+    /// with no error from any call. A fence reads as D3D12's do after
+    /// removal, and its signals are refused.
+    #[test]
+    fn a_queue_counter_at_the_largest_value_is_a_lost_device() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        let device = match crate::d3d12::create_device(&crate::d3d12::Options::default()) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("skipped: {e:#}");
+                return;
+            }
+        };
+        let ours = device
+            .cast_object_ref::<crate::d3d12::device::Device>()
+            .expect("ours");
+        let core = &ours.core;
+        // SAFETY: plain creation of a fence.
+        let fence: ID3D12Fence =
+            unsafe { device.CreateFence(3, D3D12_FENCE_FLAG_NONE) }.expect("a fence");
+        // SAFETY: a live fence.
+        assert_eq!(unsafe { fence.GetCompletedValue() }, 3);
+        let mut after = vec![0u64; core.slots.len() + 1];
+        after[0] = 1;
+        assert!(!core.watch.reached(&after), "nothing was submitted");
+        assert!(!core.lost());
+        let fault = vk::SemaphoreSignalInfo::default()
+            .semaphore(core.slots[0].timeline)
+            .value(u64::MAX);
+        // SAFETY: a live semaphore with no signal pending; the value rises.
+        if let Err(e) = unsafe { core.vk.raw().signal_semaphore(&fault) } {
+            eprintln!("skipped: the counter cannot be set from here: {e:?}");
+            return;
+        }
+        assert!(core.watch.reached(&after), "everything is due on a lost device");
+        assert!(core.lost(), "the counter at u64::MAX was not taken as a loss");
+        // SAFETY: a live fence.
+        assert_eq!(unsafe { fence.GetCompletedValue() }, u64::MAX);
+        // SAFETY: a live fence.
+        assert!(unsafe { fence.Signal(9) }.is_err(), "a signal on a lost device");
     }
 
     /// A texture placed on memory another texture used is started (moved
