@@ -15,7 +15,7 @@
 //! its fences is signalled by one queue, in rising order.
 
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use ash::vk;
 use windows::Win32::Foundation::HANDLE;
@@ -34,9 +34,6 @@ pub struct Fence {
     pub device: ComObject<Device>,
     pub timeline: Arc<Timeline>,
     flags: D3D12_FENCE_FLAGS,
-    /// Held across a signal from the CPU, so two of them reach the
-    /// semaphore in the order of their values.
-    cpu: Mutex<()>,
 }
 
 impl Fence {
@@ -50,7 +47,6 @@ impl Fence {
             device: device.clone(),
             timeline: Arc::new(Timeline::new(device.core.vk.clone(), initial)?),
             flags,
-            cpu: Mutex::new(()),
         })
     }
 
@@ -100,7 +96,14 @@ impl Fence {
         if core.lost() {
             return Err(DXGI_ERROR_DEVICE_REMOVED.into());
         }
-        let _held = self.cpu.lock().unwrap_or_else(|e| e.into_inner());
+        // As a queue's signal: issued and signalled under the timeline's
+        // lock, so signals reach the semaphore in the order of their
+        // values.
+        let _held = self
+            .timeline
+            .order
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if self.timeline.issued.fetch_max(value, Ordering::AcqRel) >= value {
             return Ok(());
         }

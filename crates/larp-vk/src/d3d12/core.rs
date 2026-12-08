@@ -59,6 +59,12 @@ pub struct Slot {
     bound: AtomicU64,
     /// The zeroing value this queue's submissions already wait for.
     zero_waited: AtomicU64,
+    /// Held across a submission from what it reads and changes of shared
+    /// state in submission order (the textures' layouts a list's
+    /// preamble moves from, a fence's issued value) to the submission
+    /// itself: two threads submitting to one queue submit in the order
+    /// they made their submissions. Taken before the queue's own lock.
+    pub order: Mutex<()>,
 }
 
 /// What is to happen once the queues have run what was submitted before:
@@ -77,6 +83,10 @@ pub struct Timeline {
     /// D3D12's fence value only rises here, and a signal at or below a
     /// value already issued adds nothing ([`crate::d3d12::fence`]).
     pub issued: AtomicU64,
+    /// Held from a signal's issue (`issued`) to its submission, from a
+    /// queue or the CPU: signals reach the semaphore in the order of
+    /// their values, never a lower one after a higher.
+    pub order: Mutex<()>,
     vk: Arc<crate::Device>,
 }
 
@@ -86,6 +96,7 @@ impl Timeline {
         Ok(Self {
             raw,
             issued: AtomicU64::new(initial),
+            order: Mutex::new(()),
             vk,
         })
     }
@@ -241,6 +252,7 @@ impl Core {
                 submitted: AtomicU64::new(0),
                 bound: AtomicU64::new(0),
                 zero_waited: AtomicU64::new(0),
+                order: Mutex::new(()),
             });
         }
         let mut families: Vec<u32> = slots.iter().map(|s| s.family).collect();

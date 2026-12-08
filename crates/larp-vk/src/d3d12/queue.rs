@@ -86,7 +86,14 @@ impl Queue {
                 }
             }
         }
-        // The lists with the moves their textures need ahead of each.
+        // The lists with the moves their textures need ahead of each,
+        // submitted before another thread's submission to this queue can
+        // read the layouts these leave (and the preambles stamped with
+        // this submission's value, not another's).
+        let _order = core.slots[self.slot]
+            .order
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let commands = match self.preambles.interleave(&commands) {
             Ok(c) => c,
             Err(e) => {
@@ -117,6 +124,10 @@ impl Queue {
     fn signal(&self, fence: Ref<ID3D12Fence>, value: u64) -> windows_core::Result<()> {
         let fence = Self::fence(&fence)?;
         let timeline = &fence.timeline;
+        // Issued and submitted under the fence's lock: another signal of
+        // it (a queue's or the CPU's) cannot slip a higher value in
+        // between, for this one to lower the semaphore after.
+        let _order = timeline.order.lock().unwrap_or_else(|e| e.into_inner());
         if timeline
             .issued
             .fetch_max(value, std::sync::atomic::Ordering::AcqRel)
@@ -125,6 +136,10 @@ impl Queue {
             return Ok(());
         }
         let core = &self.device.core;
+        let _slot = core.slots[self.slot]
+            .order
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         core.submit(self.slot, &[], &[], &[(timeline.raw, value)])?;
         Ok(())
     }
