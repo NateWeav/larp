@@ -983,7 +983,11 @@ pub fn sampler(shared: &Shared, desc: &state::SamplerDesc) -> Result<vk::Sampler
     // is: past that many colours of the title's own, the nearest of
     // Vulkan's three again.
     if s.custom_border.is_some()
-        && samplers.keys().filter(|k| k.custom_border.is_some()).count() >= CUSTOM_BORDERS
+        && samplers
+            .keys()
+            .filter(|k| k.custom_border.is_some())
+            .count()
+            >= CUSTOM_BORDERS
     {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
@@ -1093,10 +1097,13 @@ impl Device {
             }
             _ => srv(&self.textures, ours(&resource), desc),
         };
-        let null = Desc::Null(match &made {
-            Ok(d) => d.kind().unwrap_or(HeapKind::SampledImage),
-            Err(_) => HeapKind::SampledImage,
-        });
+        // A refused view is written as the null of the kind its
+        // dimension names (what a null resource with the description
+        // gives), a buffer's as a buffer's.
+        let null = match &made {
+            Ok(d) => Desc::Null(d.kind().unwrap_or(HeapKind::SampledImage)),
+            Err(_) => srv(&self.textures, None, desc).unwrap_or(Desc::Null(HeapKind::SampledImage)),
+        };
         self.put_view(
             at,
             D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
@@ -1116,12 +1123,14 @@ impl Device {
         // SAFETY: the caller passes a description or null.
         let desc = unsafe { desc.as_ref() };
         let made = uav(&self.textures, ours(&resource), desc);
+        // As for a shader resource view: the null of the dimension's kind.
+        let null = uav(&self.textures, None, desc).unwrap_or(Desc::Null(HeapKind::StorageImage));
         self.put_view(
             at,
             D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
             "unordered access",
             made,
-            Desc::Null(HeapKind::StorageImage),
+            null,
         );
     }
 

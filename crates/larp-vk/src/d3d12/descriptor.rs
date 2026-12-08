@@ -992,6 +992,17 @@ impl DescriptorHeap {
         ))
     }
 
+    /// A CPU-only heap: the kind of the view slot `slot` holds, `None` for
+    /// a slot never written, a sampler or a target (for checks and tools).
+    pub fn slot_kind(&self, slot: u32) -> Option<HeapKind> {
+        self.slots.get(slot)?.kind()
+    }
+
+    /// A CPU-only heap: whether slot `slot` holds a null view.
+    pub fn slot_is_null(&self, slot: u32) -> bool {
+        matches!(self.slots.get(slot), Some(Desc::Null(_)))
+    }
+
     /// Classic mode: the heap's sets, by set number.
     pub fn sets(&self) -> Option<[vk::DescriptorSet; 8]> {
         self.slots.classic.as_ref().map(|c| c.sets)

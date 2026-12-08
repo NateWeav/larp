@@ -403,3 +403,105 @@ fn read_one(device: &ID3D12Device, written: HeapKind, code: &[u8]) -> Result<[u3
         u32::from_le_bytes(r[i * 4..i * 4 + 4].try_into().unwrap())
     }))
 }
+
+/// A buffer view the host refuses is written null as the kind its
+/// dimension names: a typed buffer's as a texel buffer, a raw or
+/// structured one's as a storage buffer, never as a texture (on a device
+/// whose nulls are not all zeros, the kind read must be the kind
+/// written).
+#[test]
+fn a_refused_buffer_view_is_written_as_the_null_of_its_kind() {
+    use larp_vk::d3d12::descriptor::DescriptorHeap;
+    on_vulkan_alone(|device| {
+        // SAFETY: plain object creation.
+        let heap: ID3D12DescriptorHeap = unsafe {
+            device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 4,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                NodeMask: 0,
+            })
+        }
+        .expect("a heap");
+        let ours = heap.cast_object_ref::<DescriptorHeap>().expect("ours");
+        // SAFETY: a live heap and device.
+        let (start, inc) = unsafe {
+            (
+                heap.GetCPUDescriptorHandleForHeapStart().ptr,
+                device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+                    as usize,
+            )
+        };
+        let at = |i: usize| D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: start + i * inc,
+        };
+        let b = output(&device, 64);
+        // Views from element 1000 of a buffer of 64 dwords: refused.
+        let srv = |format, flags| {
+            let mut d = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: format,
+                ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                ..Default::default()
+            };
+            d.Anonymous.Buffer = D3D12_BUFFER_SRV {
+                FirstElement: 1000,
+                NumElements: 4,
+                StructureByteStride: 0,
+                Flags: flags,
+            };
+            d
+        };
+        let uav = |format, flags| {
+            let mut d = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: format,
+                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                ..Default::default()
+            };
+            d.Anonymous.Buffer = D3D12_BUFFER_UAV {
+                FirstElement: 1000,
+                NumElements: 4,
+                Flags: flags,
+                ..Default::default()
+            };
+            d
+        };
+        // SAFETY: live objects, handles in the heap.
+        unsafe {
+            device.CreateShaderResourceView(
+                &b,
+                Some(&srv(DXGI_FORMAT_R32_FLOAT, D3D12_BUFFER_SRV_FLAG_NONE)),
+                at(0),
+            );
+            device.CreateShaderResourceView(
+                &b,
+                Some(&srv(DXGI_FORMAT_R32_TYPELESS, D3D12_BUFFER_SRV_FLAG_RAW)),
+                at(1),
+            );
+            device.CreateUnorderedAccessView(
+                &b,
+                None,
+                Some(&uav(DXGI_FORMAT_R32_FLOAT, D3D12_BUFFER_UAV_FLAG_NONE)),
+                at(2),
+            );
+            device.CreateUnorderedAccessView(
+                &b,
+                None,
+                Some(&uav(DXGI_FORMAT_R32_TYPELESS, D3D12_BUFFER_UAV_FLAG_RAW)),
+                at(3),
+            );
+        }
+        let got: Vec<(bool, Option<HeapKind>)> = (0..4)
+            .map(|i| (ours.slot_is_null(i), ours.slot_kind(i)))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (true, Some(HeapKind::UniformTexelBuffer)),
+                (true, Some(HeapKind::StorageBuffer)),
+                (true, Some(HeapKind::StorageTexelBuffer)),
+                (true, Some(HeapKind::StorageBuffer)),
+            ]
+        );
+    });
+}
