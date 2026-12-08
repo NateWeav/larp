@@ -20,10 +20,13 @@
 //! and ends rendering instances behind D3D12's back, must end the one it
 //! has open before these record** (each method here records through
 //! `List::record_open`, which ends it; markers and events alone are
-//! recorded inside it, labels having no render-pass rule). A timestamp ended between two
-//! draws thus splits a rendering instance; resetting a list's queries in
-//! a command buffer submitted before the list's own would avoid that, at
-//! the cost of a second command buffer per list.
+//! recorded inside it, labels having no render-pass rule). The one
+//! exception is a time stamp a list writes for the first time in its
+//! recording while a scope is open: it is written inside the scope, and
+//! its reset goes in the command buffer the submission runs just before the
+//! list ([`QueryReset`], `crate::d3d12::layout::Preambles`), so time stamps
+//! between draws (a profiler's) split nothing. Written again in the same
+//! recording, it needs a reset between the writes, and ends the scope.
 //!
 //! **Resolving.** `ResolveQueryData` writes 64-bit values: sample counts,
 //! 0 or 1 for binary occlusion, ticks for time stamps
@@ -50,7 +53,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use ash::vk;
 use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG};
@@ -219,9 +222,70 @@ pub struct ListQueryState {
     open: Option<(vk::QueryPool, u32)>,
     /// Labels begun and not ended in this recording.
     labels: u32,
+    /// The time stamp queries this recording wrote, by pool and index.
+    stamped: std::collections::HashSet<(vk::QueryPool, u32)>,
+    /// Those of them written inside a rendering scope, without a reset of
+    /// their own: reset ahead of the list where it is submitted
+    /// ([`QueryReset`]).
+    resets: Vec<QueryReset>,
+}
+
+/// A time stamp query a list writes inside a rendering scope, where no
+/// reset may be recorded (VUID-vkCmdResetQueryPool-renderpass): the
+/// submission resets it in the command buffer it runs just before the
+/// list (`crate::d3d12::layout::Preambles`). A reset orders itself after
+/// every earlier command of the queue on that query and before every later
+/// one (`vkCmdResetQueryPool`'s synchronization scopes), so a list run
+/// again resets it again, after the copies of the earlier run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct QueryReset {
+    pub pool: vk::QueryPool,
+    pub index: u32,
+}
+
+/// How a time stamp is recorded: inside the open scope with its reset
+/// ahead of the list (the first write of the query in the recording while
+/// a scope is open), or outside any scope with a reset just before it
+/// (any other: Vulkan wants the query reset between two writes).
+pub fn stamp_inside(scope_open: bool, written_before: bool) -> bool {
+    scope_open && !written_before
+}
+
+/// Records the resets `resets` (from the lists' [`ListQueryState`]), each
+/// run of consecutive indices of one pool as one command.
+///
+/// # Safety
+/// `command` is recording outside a rendering scope; the pools are live.
+pub unsafe fn record_resets(
+    device: &ash::Device,
+    command: vk::CommandBuffer,
+    resets: &[QueryReset],
+) {
+    let mut sorted = resets.to_vec();
+    sorted.sort_by_key(|r| (vk::Handle::as_raw(r.pool), r.index));
+    sorted.dedup();
+    let mut i = 0;
+    while i < sorted.len() {
+        let first = sorted[i];
+        let mut n = 1;
+        while i + n < sorted.len()
+            && sorted[i + n].pool == first.pool
+            && sorted[i + n].index == first.index + n as u32
+        {
+            n += 1;
+        }
+        // SAFETY: the caller's word.
+        unsafe { device.cmd_reset_query_pool(command, first.pool, first.index, n as u32) };
+        i += n;
+    }
 }
 
 impl ListQueryState {
+    /// The resets the closed recording needs ahead of it ([`QueryReset`]).
+    pub fn resets(&self) -> Arc<[QueryReset]> {
+        self.resets.as_slice().into()
+    }
+
     /// Before the recording ends (`Close`): the occlusion query left open
     /// ended (D3D12 calls it an error; Vulkan forbids it outright), the
     /// labels left open ended.
@@ -359,25 +423,55 @@ impl List {
                 });
             }
             D3D12_QUERY_TYPE_TIMESTAMP if !heap.occlusion() => {
-                self.record(End::Query, |device, command, pool| {
-                    let family = pool.family;
+                self.with_open(|o| {
+                    let family = o.pool.family;
                     let writes = core
                         .vk
                         .queues()
                         .iter()
                         .any(|q| q.family == family && q.timestamp_bits > 0);
-                    if !pool.graphics || !writes {
+                    if !o.pool.graphics || !writes {
                         // A copy queue: no resets there (the module's
                         // notes), and D3D12 says so (`OPTIONS3`).
                         ok = false;
                         return;
                     }
+                    let key = (heap.pool, index);
+                    let first = o.queries.stamped.insert(key);
+                    if stamp_inside(o.scopes.is_open(), !first) {
+                        // Inside the scope, its reset ahead of the list:
+                        // a time stamp between draws splits nothing.
+                        o.queries.resets.push(QueryReset {
+                            pool: heap.pool,
+                            index,
+                        });
+                        o.scopes.kept(End::Query);
+                        // SAFETY: recording; a time stamp may be written
+                        // inside a rendering instance (no multiview here);
+                        // the query is reset before the list runs.
+                        unsafe {
+                            o.device.cmd_write_timestamp2(
+                                o.command,
+                                vk::PipelineStageFlags2::ALL_COMMANDS,
+                                heap.pool,
+                                index,
+                            )
+                        };
+                        return;
+                    }
+                    o.end_scope(End::Query);
+                    if o.crumbs.is_some()
+                        && let Some(what) = crate::d3d12::list::crumb_name(End::Query)
+                    {
+                        o.mark(what, None);
+                    }
                     // SAFETY: recording outside a rendering instance; the
                     // query is this heap's.
                     unsafe {
-                        device.cmd_reset_query_pool(command, heap.pool, index, 1);
-                        device.cmd_write_timestamp2(
-                            command,
+                        o.device
+                            .cmd_reset_query_pool(o.command, heap.pool, index, 1);
+                        o.device.cmd_write_timestamp2(
+                            o.command,
                             vk::PipelineStageFlags2::ALL_COMMANDS,
                             heap.pool,
                             index,

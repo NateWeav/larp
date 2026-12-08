@@ -727,20 +727,26 @@ impl Preambles {
     }
 
     /// The command buffers to submit for `lists` (command buffer, summary
-    /// of each closed list): each list preceded by a command buffer of the
-    /// moves it needs where it needs any. Holds the state's lock across;
-    /// [`Preambles::submitted`] says the value they were submitted at.
+    /// of each closed list, the time stamps it writes inside rendering
+    /// scopes): each list preceded by a command buffer of the moves it
+    /// needs and the resets of those time stamps, where it needs any.
+    /// Holds the state's lock across; [`Preambles::submitted`] says the
+    /// value they were submitted at.
     pub fn interleave(
         &self,
-        lists: &[(vk::CommandBuffer, Option<Arc<Summary>>)],
+        lists: &[(
+            vk::CommandBuffer,
+            Option<Arc<Summary>>,
+            Arc<[crate::d3d12::query::QueryReset]>,
+        )],
     ) -> Result<Vec<vk::CommandBuffer>, windows_core::HRESULT> {
         let device = self.core.vk.raw();
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         self.reclaim(&mut s);
         let mut out = Vec::with_capacity(lists.len() * 2);
-        for (command, summary) in lists {
+        for (command, summary, resets) in lists {
             let barriers = summary.as_deref().map(join).unwrap_or_default();
-            if !barriers.is_empty() {
+            if !barriers.is_empty() || !resets.is_empty() {
                 let pre = match s.free.pop() {
                     Some(c) => c,
                     None => {
@@ -763,10 +769,13 @@ impl Preambles {
                                 .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
                         )
                         .map_err(|r| self.core.failed(r))?;
-                    device.cmd_pipeline_barrier2(
-                        pre,
-                        &vk::DependencyInfo::default().image_memory_barriers(&barriers),
-                    );
+                    crate::d3d12::query::record_resets(device, pre, resets);
+                    if !barriers.is_empty() {
+                        device.cmd_pipeline_barrier2(
+                            pre,
+                            &vk::DependencyInfo::default().image_memory_barriers(&barriers),
+                        );
+                    }
                     device
                         .end_command_buffer(pre)
                         .map_err(|r| self.core.failed(r))?;

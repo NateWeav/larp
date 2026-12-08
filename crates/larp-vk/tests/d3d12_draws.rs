@@ -2296,6 +2296,121 @@ fn markers_targets_set_again_and_barriers_vulkan_needs_none_of_keep_one_scope() 
     assert_eq!(px(&b, w, 0, 0), [0, 0, 0, 0]);
 }
 
+/// A time stamp between two draws is written inside the scope, its reset
+/// ahead of the list; the same query written again in the recording ends
+/// the scope (it needs a reset between the writes). Run twice, the list's
+/// stamps are reset each time and rise; the targets are drawn whole.
+#[test]
+fn time_stamps_between_draws_keep_the_scope_and_rise_each_run() {
+    use larp_vk::d3d12::draw::{End, list_scope_counts};
+    const SIZE: (u32, u32) = (16, 16);
+    let (vs, ps) = (colored_vs(), colored_ps());
+    let results = run(|host, device| {
+        let rs = ia_root(device);
+        let pso = Pso {
+            vs: Some(&vs),
+            ps: Some(&ps),
+            input: colored_input(),
+            ..Default::default()
+        }
+        .make(device, host, &rs)
+        .expect("a pipeline");
+        let a = render_target(device, DXGI_FORMAT_R8G8B8A8_UNORM, SIZE, 1);
+        let views = rtvs(device, &[&a]);
+        let mut geometry = quad(-1.0, 1.0, 0.0, 0.0, 0.5, RED);
+        geometry.extend(quad(0.0, 1.0, 1.0, 0.0, 0.5, GREEN));
+        geometry.extend(quad(-1.0, 0.0, 0.0, -1.0, 0.5, BLUE));
+        let (_vb, vb) = vertices(device, &geometry);
+        let mut made: Option<ID3D12QueryHeap> = None;
+        // SAFETY: a plain creation.
+        unsafe {
+            device.CreateQueryHeap(
+                &D3D12_QUERY_HEAP_DESC {
+                    Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
+                    Count: 2,
+                    NodeMask: 0,
+                },
+                &mut made,
+            )
+        }
+        .expect("a query heap");
+        let heap = made.expect("a query heap");
+        let back = committed(
+            device,
+            D3D12_HEAP_TYPE_READBACK,
+            16,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        );
+        let (_alloc, list) = list(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+        // SAFETY: live objects, alive until the work has run.
+        let ra = unsafe {
+            clear(&list, &views, CLEAR);
+            list.SetGraphicsRootSignature(&rs);
+            list.SetPipelineState(&pso);
+            whole(&list, SIZE);
+            ia(&list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, &vb);
+            list.OMSetRenderTargets(1, Some(&views.handles[0]), false, None);
+            list.DrawInstanced(6, 1, 0, 0);
+            list.EndQuery(&heap, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+            list.DrawInstanced(6, 1, 6, 0);
+            // Written again: Vulkan resets it first, outside the scope.
+            list.EndQuery(&heap, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+            list.DrawInstanced(6, 1, 12, 0);
+            list.EndQuery(&heap, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+            list.ResolveQueryData(&heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &back, 0);
+            let ra = read_target(device, &list, &a);
+            // Back to a target, for the second run.
+            barrier(
+                &list,
+                &a,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+            );
+            ra
+        };
+        let stamps = || {
+            let b = read(&back, 0, 16);
+            let w = |i: usize| u64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().unwrap());
+            (w(0), w(1))
+        };
+        execute(device, &list);
+        let first = stamps();
+        // Run again, closed as it is.
+        let q = queue(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+        let f = fence(device, 0);
+        // SAFETY: a closed list of the queue's type, on live objects.
+        unsafe {
+            q.ExecuteCommandLists(&[Some(list.cast().expect("a command list"))]);
+            q.Signal(&f, 1).expect("signalled");
+        }
+        wait(&f, 1);
+        let second = stamps();
+        if host == Host::Vulkan {
+            let n = list_scope_counts(&list).expect("a list of ours");
+            assert_eq!(n.begun, 2, "{n:?}");
+            // The second write of query 0 and the resolve.
+            assert_eq!(n.ended_by(End::Query), 2, "{n:?}");
+            // The first write of query 0 and the write of query 1.
+            assert_eq!(n.kept_by(End::Query), 2, "{n:?}");
+        }
+        let rising = |(t0, t1): (u64, u64)| t0 != 0 && t0 <= t1;
+        (
+            rising(first),
+            rising(second),
+            second.0 > first.1,
+            ra.pixels(),
+        )
+    });
+    let Some((first, second, later, pixels)) = same("time stamps between draws", &results) else {
+        return;
+    };
+    assert!(first && second && later, "{first} {second} {later}");
+    let w = SIZE.0;
+    assert_eq!(px(&pixels, w, 0, 0), [255, 0, 0, 255]);
+    assert_eq!(px(&pixels, w, 15, 0), [0, 255, 0, 255]);
+    assert_eq!(px(&pixels, w, 0, 15), [0, 0, 255, 255]);
+}
+
 #[test]
 fn clears_of_the_targets_drawn_to_between_draws_stay_in_the_scope_and_match() {
     use larp_vk::d3d12::draw::{End, list_scope_counts};

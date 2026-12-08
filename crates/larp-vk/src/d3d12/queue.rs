@@ -78,8 +78,13 @@ impl Queue {
                 .as_ref()
                 .and_then(|l| l.cast_object_ref::<List>().ok())
                 .and_then(|l| l.texture_summary());
+            let resets = list
+                .as_ref()
+                .and_then(|l| l.cast_object_ref::<List>().ok())
+                .map(|l| l.query_resets())
+                .unwrap_or_else(|| std::sync::Arc::new([]));
             match ok {
-                Some((command, f)) if f == family => commands.push((command, summary)),
+                Some((command, f)) if f == family => commands.push((command, summary, resets)),
                 _ => {
                     tracing::error!(
                         queue = ?self.desc.Type,

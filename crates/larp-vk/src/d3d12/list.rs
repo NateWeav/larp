@@ -272,6 +272,9 @@ struct Closed {
     command: vk::CommandBuffer,
     family: u32,
     summary: Arc<crate::d3d12::layout::Summary>,
+    /// The time stamps it writes inside rendering scopes, which the
+    /// submission resets ahead of it.
+    resets: Arc<[crate::d3d12::query::QueryReset]>,
     scopes: ScopeCounts,
 }
 
@@ -366,7 +369,7 @@ impl Open<'_> {
 /// The name of what `why` ends a scope for, as the breadcrumbs number
 /// it; `None` for what reads nothing a shader names (barriers, state,
 /// markers).
-fn crumb_name(why: End) -> Option<&'static str> {
+pub(crate) fn crumb_name(why: End) -> Option<&'static str> {
     Some(match why {
         End::Copy => "a copy",
         End::Clear => "a clear",
@@ -587,6 +590,16 @@ impl List {
         self.closed().as_ref().map(|c| c.summary.clone())
     }
 
+    /// The closed recording's time stamps written inside rendering scopes,
+    /// which a submission resets ahead of it
+    /// ([`crate::d3d12::query::QueryReset`]).
+    pub fn query_resets(&self) -> Arc<[crate::d3d12::query::QueryReset]> {
+        self.closed()
+            .as_ref()
+            .map(|c| c.resets.clone())
+            .unwrap_or_else(|| Arc::new([]))
+    }
+
     /// Runs `f` with the open list's state, the rendering scope left as
     /// it is (`f` ends it where it records what may not be inside one:
     /// [`Open::end_scope`]); nothing where the list is not open (D3D12
@@ -779,6 +792,7 @@ impl List {
             command: r.command,
             family: r.pool.family,
             summary,
+            resets: queries.resets(),
             scopes: counts,
         });
         match s.error.take() {
