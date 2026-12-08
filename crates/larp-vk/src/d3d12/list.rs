@@ -325,6 +325,18 @@ impl Open<'_> {
         let outside = (!self.scopes.is_open()).then_some(self.device);
         r.mark(crumbs, marker, self.command, what, pipeline, args, outside);
     }
+
+    /// A barrier was recorded: the breadcrumbs' `done` follows it
+    /// ([`crate::d3d12::crumbs::Recorder::passed`]).
+    pub fn passed(&mut self) {
+        if let (Some(r), Some(crumbs), Some(marker)) = (
+            self.crumbs.as_mut(),
+            self.core.crumbs.as_ref(),
+            self.core.vk.buffer_marker(),
+        ) {
+            r.passed(crumbs, marker, self.command);
+        }
+    }
 }
 
 /// The name of what `why` ends a scope for, as the breadcrumbs number
@@ -602,7 +614,11 @@ impl List {
             {
                 o.mark(what, (why == End::Dispatch).then_some(false));
             }
-            f(o)
+            let r = f(o);
+            if why == End::Barrier {
+                o.passed();
+            }
+            r
         })
     }
 
@@ -700,7 +716,7 @@ impl List {
             core.crumbs.as_ref(),
             core.vk.buffer_marker(),
         ) {
-            rec.close(c, marker, r.command);
+            rec.passed(c, marker, r.command);
             rec.hint = rec.marks.len();
             c.keep(
                 rec.slot,

@@ -85,7 +85,8 @@ fn named(pso: &ID3D12PipelineState, name: &str) {
 }
 
 #[test]
-fn a_read_through_a_null_root_view_is_reported_with_the_dispatch_in_flight() {
+fn a_read_through_a_null_root_view_is_reported_with_the_dispatch_in_flight_after_the_last_barrier()
+{
     let _serial = serial();
     let options = larp_vk::d3d12::Options {
         breadcrumbs: larp_vk::d3d12::crumbs::Level::Arguments,
@@ -124,6 +125,17 @@ fn a_read_through_a_null_root_view_is_reported_with_the_dispatch_in_flight() {
         list.SetComputeRootShaderResourceView(1, address(&src));
         list.SetComputeRootUnorderedAccessView(2, address(&dst));
         list.Dispatch((N / 64) as u32, 1, 1);
+        // The breadcrumbs' `done` moves at barriers: the first dispatch
+        // is reported done, the second in flight.
+        let mut uav = D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            ..Default::default()
+        };
+        uav.Anonymous.UAV = std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+            pResource: std::mem::ManuallyDrop::new(Some(dst.clone())),
+        });
+        list.ResourceBarrier(std::slice::from_ref(&uav));
+        std::mem::ManuallyDrop::drop(&mut (*uav.Anonymous.UAV).pResource);
         list.SetPipelineState(&wild);
         // The SRV at 0: every thread reads the first pages of the
         // address space, which nothing is bound at.
@@ -179,6 +191,7 @@ fn a_read_through_a_null_root_view_is_reported_with_the_dispatch_in_flight() {
         .lines()
         .find(|l| l.contains("#1 "))
         .expect("the first dispatch");
+    assert!(fine_line.contains("done:"), "{fine_line}");
     assert!(fine_line.contains("pipeline reads a buffer"), "{fine_line}");
     assert!(fine_line.contains("in a live buffer"), "{fine_line}");
 }

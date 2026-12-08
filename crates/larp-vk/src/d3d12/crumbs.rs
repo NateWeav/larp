@@ -11,14 +11,19 @@
 //! with everything before done (`done`). Every recording takes a slot at
 //! `Reset` and numbers the commands it records that can fault (draws,
 //! dispatches, copies, clears, resolves, query copies, ray-tracing work,
-//! a vendor library's commands); before command `n` it records two
-//! `vkCmdWriteBufferMarkerAMD`: `started = n` at the top of the pipe
-//! (written when the command processor reaches the command) and
-//! `done = n - 1` at the bottom (written once all work before it is
-//! finished); at `Close`, `done` = the count. A list whose `started` is
-//! past `done` had the commands between in flight when the GPU stopped;
-//! one whose `done` is its count had finished. Barriers, setters and
-//! markers are not numbered: they read no memory a shader names.
+//! a vendor library's commands); before command `n` it records
+//! `vkCmdWriteBufferMarkerAMD` of `started = n` at the top of the pipe
+//! (written when the command processor reaches the command). At each
+//! barrier and at `Close` it records `done` = the commands numbered so
+//! far, at the bottom of the pipe (written once all work before it is
+//! finished). Commands between two barriers run together anyway, so the
+//! report loses nothing a per-command `done` would say that the hardware
+//! honours, at half the markers and without one at the end of every
+//! draw. A list whose `started` is past `done` had the commands between
+//! in flight when the GPU stopped (those started since the last barrier
+//! it passed); one whose `done` is its count had finished. Barriers,
+//! setters and markers are not numbered: they read no memory a shader
+//! names.
 //!
 //! **On the CPU.** Each numbered command is noted as the list records it
 //! ([`Mark`]): what it is, the pipeline state bound (named by the layer:
@@ -31,10 +36,11 @@
 //! is lost, [`Crumbs::report`] reads the slots and names, for every list
 //! that started and did not finish, the commands in flight.
 //!
-//! **Cost.** Two marker commands per numbered command (a few dwords each
-//! in the command buffer; the GPU does not wait for them) and a 32-byte
-//! note; a root-argument snapshot only where they changed since the last
-//! numbered command, and only at [`Level::Arguments`].
+//! **Cost.** One marker command per numbered command and one per barrier
+//! (a few dwords each in the command buffer; the GPU does not wait for
+//! them) and a 32-byte note; a root-argument snapshot only where they
+//! changed since the last numbered command, and only at
+//! [`Level::Arguments`].
 //!
 //! The slots are a ring ([`SLOTS`]): a slot comes round again only after
 //! that many recordings since, by which time the list that had it is long
@@ -124,6 +130,8 @@ pub(crate) struct Recorder {
     /// The commands numbered in the recording before: room for as many
     /// is made at the next.
     pub hint: usize,
+    /// The count `done` was last recorded at ([`Recorder::passed`]).
+    pub passed: u32,
 }
 
 /// A closed recording's notes, kept with its slot.
@@ -257,6 +265,7 @@ impl Crumbs {
             args: Vec::new(),
             last: [(u32::MAX, u32::MAX); 2],
             hint,
+            passed: 0,
         }
     }
 
@@ -364,6 +373,7 @@ impl Recorder {
                     &vk::DependencyInfo::default().memory_barriers(&barrier),
                 )
             };
+            self.passed(crumbs, marker, command);
         }
         let args = match args {
             Some((point, version, values, heap)) if self.level.arguments() => {
@@ -386,8 +396,8 @@ impl Recorder {
             text: (self.texts.len() as u32).wrapping_sub(1),
         });
         let at = u64::from(self.slot) * 8;
-        // SAFETY: recording; the buffer is the device's, the offsets are
-        // the slot's two 4-aligned words. Allowed inside and outside a
+        // SAFETY: recording; the buffer is the device's, the offset is
+        // the slot's first 4-aligned word. Allowed inside and outside a
         // rendering instance.
         unsafe {
             marker.cmd_write_buffer_marker(
@@ -396,33 +406,33 @@ impl Recorder {
                 crumbs.buffer,
                 at,
                 n,
-            );
-            marker.cmd_write_buffer_marker(
-                command,
-                vk::PipelineStageFlags::BOTTOM_OF_PIPE,
-                crumbs.buffer,
-                at + 4,
-                n - 1,
-            );
-        }
+            )
+        };
     }
 
-    /// The recording ends: `done` is the count once all is finished.
-    pub(crate) fn close(
-        &self,
+    /// A barrier, or the end of the recording: `done` is the commands
+    /// numbered so far once all work before is finished. Nothing where
+    /// no command was numbered since the last.
+    pub(crate) fn passed(
+        &mut self,
         crumbs: &Crumbs,
         marker: &ash::amd::buffer_marker::Device,
         command: vk::CommandBuffer,
     ) {
-        let at = u64::from(self.slot) * 8;
-        // SAFETY: as in `mark`, outside any rendering instance.
+        let n = self.marks.len() as u32;
+        if n == self.passed {
+            return;
+        }
+        self.passed = n;
+        let at = u64::from(self.slot) * 8 + 4;
+        // SAFETY: as in `mark`.
         unsafe {
             marker.cmd_write_buffer_marker(
                 command,
                 vk::PipelineStageFlags::BOTTOM_OF_PIPE,
                 crumbs.buffer,
-                at + 4,
-                self.marks.len() as u32,
+                at,
+                n,
             )
         };
     }
