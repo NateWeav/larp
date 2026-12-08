@@ -279,17 +279,38 @@ pub mod live {
     static BYTES: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
     static COUNT: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 
+    /// Where the memory lies ([`super::Kind`]): the card's own memory
+    /// counts against the card, the other three against the PC's memory
+    /// (upload and readback) or its window into the card's.
+    const PLACES: [(super::Kind, &str); 4] = [
+        (super::Kind::Card, "card"),
+        (super::Kind::CardMapped, "card mapped"),
+        (super::Kind::Upload, "upload"),
+        (super::Kind::Readback, "readback"),
+    ];
+    static PLACE_BYTES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    static PLACE_COUNT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+    fn place(kind: super::Kind) -> usize {
+        PLACES.iter().position(|&(k, _)| k == kind).unwrap_or(0)
+    }
+
     /// One allocation's place in the counts; given back when dropped.
     pub(super) struct Held {
         what: What,
+        place: usize,
         bytes: u64,
     }
 
     impl Held {
-        pub(super) fn new(bytes: u64) -> Self {
+        pub(super) fn new(bytes: u64, kind: super::Kind) -> Self {
             add(What::Other, bytes);
+            let place = place(kind);
+            PLACE_BYTES[place].fetch_add(bytes, Relaxed);
+            PLACE_COUNT[place].fetch_add(1, Relaxed);
             Self {
                 what: What::Other,
+                place,
                 bytes,
             }
         }
@@ -304,6 +325,8 @@ pub mod live {
     impl Drop for Held {
         fn drop(&mut self) {
             sub(self.what, self.bytes);
+            PLACE_BYTES[self.place].fetch_sub(self.bytes, Relaxed);
+            PLACE_COUNT[self.place].fetch_sub(1, Relaxed);
         }
     }
 
@@ -325,19 +348,34 @@ pub mod live {
         )
     }
 
-    /// Every kind's held bytes in MiB and allocations, as a log field
-    /// (`heaps 1234 MiB in 56, buffers ...`).
+    /// The bytes and allocations held in memory of `kind`.
+    pub fn of_place(kind: super::Kind) -> (u64, u64) {
+        let i = place(kind);
+        (PLACE_BYTES[i].load(Relaxed), PLACE_COUNT[i].load(Relaxed))
+    }
+
+    /// Every kind's held bytes in MiB and allocations, then the same by
+    /// where the memory lies, as a log field (`heaps 1234 MiB in 56,
+    /// buffers ...; by place: card ..., upload ...`).
     pub fn summary() -> String {
-        NAMES
-            .iter()
-            .enumerate()
-            .map(|(i, name)| {
-                let bytes = BYTES[i].load(Relaxed);
-                let n = COUNT[i].load(Relaxed);
-                format!("{name} {} MiB in {n}", bytes >> 20)
-            })
-            .collect::<Vec<_>>()
-            .join(", ")
+        let line = |names: &[&str], bytes: &[AtomicU64], count: &[AtomicU64]| {
+            names
+                .iter()
+                .enumerate()
+                .map(|(i, name)| {
+                    let b = bytes[i].load(Relaxed);
+                    let n = count[i].load(Relaxed);
+                    format!("{name} {} MiB in {n}", b >> 20)
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let places = PLACES.map(|(_, name)| name);
+        format!(
+            "{}; by place: {}",
+            line(&NAMES, &BYTES, &COUNT),
+            line(&places, &PLACE_BYTES, &PLACE_COUNT)
+        )
     }
 }
 
@@ -393,7 +431,7 @@ impl Core {
             size,
             type_index,
             ptr,
-            live: live::Held::new(size),
+            live: live::Held::new(size, kind),
         })
     }
 

@@ -1093,3 +1093,43 @@ fn memory_held_is_counted_by_what_holds_it() {
         assert_eq!(of(What::Descriptors), descriptors);
     });
 }
+
+/// The memory held is also counted by where it lies: an upload buffer's
+/// bytes under upload (the PC's memory), a default one's under the card,
+/// each given back with the buffer.
+#[test]
+fn memory_held_is_counted_by_where_it_lies() {
+    use larp_vk::d3d12::memory::Kind;
+    use larp_vk::d3d12::memory::live::{of_place, summary};
+    on_vulkan_alone(|device| {
+        let (card, upload) = (of_place(Kind::Card), of_place(Kind::Upload));
+        let u = committed(
+            &device,
+            D3D12_HEAP_TYPE_UPLOAD,
+            8 << 20,
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+        );
+        let (card1, upload1) = (of_place(Kind::Card), of_place(Kind::Upload));
+        assert!(
+            upload1.0 >= upload.0 + (8 << 20) && upload1.1 == upload.1 + 1,
+            "{upload:?} then {upload1:?}"
+        );
+        assert_eq!(card1, card, "an upload buffer is not the card's memory");
+        let d = committed(
+            &device,
+            D3D12_HEAP_TYPE_DEFAULT,
+            4 << 20,
+            D3D12_RESOURCE_STATE_COMMON,
+        );
+        let card2 = of_place(Kind::Card);
+        assert!(
+            card2.0 >= card.0 + (4 << 20) && card2.1 == card.1 + 1,
+            "{card:?} then {card2:?}"
+        );
+        assert!(summary().contains("; by place: card "), "{}", summary());
+        drop(u);
+        drop(d);
+        assert_eq!(of_place(Kind::Upload), upload);
+        assert_eq!(of_place(Kind::Card), card);
+    });
+}
