@@ -3472,3 +3472,188 @@ fn destination_alpha_of_a_target_without_alpha_is_one_when_blending() {
     assert_eq!(image[0], [0, 0, 255], "the source, at destination alpha 1");
     assert_eq!(image[3], [255, 0, 0], "the clear where nothing was drawn");
 }
+
+// ---------------------------------------------------------------------
+// A view's least mip.
+
+/// A texture view's `ResourceMinLODClamp`: sampled at LOD 0, a view
+/// clamped at 1 reads mip 1, at 1.5 mip 2 (the point mip filter rounds),
+/// at 2 the last, and one clamped past its last mip reads zeros.
+#[test]
+fn a_view_clamped_to_a_least_mip_samples_no_mip_before_it() {
+    const SIZE: (u32, u32) = (4, 4);
+    let vs = colored_vs();
+    let ps = sampling_ps(true);
+    // Mip 0 red, mip 1 green, mip 2 blue (RGBA8, opaque).
+    let colours = [0xff00_00ffu32, 0xff00_ff00, 0xffff_0000];
+    let results = run(|host, device| {
+        let srv = [one(D3D12_DESCRIPTOR_RANGE_TYPE_SRV)];
+        let smp = [one(D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER)];
+        let flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+        let rs = root_signature(device, &[pixel_table(&srv), pixel_table(&smp)], &[], flags);
+        let pso = Pso {
+            vs: Some(&vs),
+            ps: Some(&ps),
+            input: colored_input(),
+            ..Default::default()
+        }
+        .make(device, host, &rs)
+        .expect("a pipeline");
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 4,
+            Height: 4,
+            DepthOrArraySize: 1,
+            MipLevels: 3,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+            ..Default::default()
+        };
+        let mut made: Option<ID3D12Resource> = None;
+        // SAFETY: plain object creation.
+        unsafe {
+            device.CreateCommittedResource(
+                &heap(D3D12_HEAP_TYPE_DEFAULT),
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                None,
+                &mut made,
+            )
+        }
+        .expect("a texture");
+        let tex = made.expect("a texture");
+        let clamps = [0.0f32, 1.0, 1.5, 2.0, 2.25, 2.5, 3.0, 7.0];
+        let targets: Vec<ID3D12Resource> = clamps
+            .iter()
+            .map(|_| render_target(device, DXGI_FORMAT_R8G8B8A8_UNORM, SIZE, 1))
+            .collect();
+        let views = rtvs(device, &targets.iter().collect::<Vec<_>>());
+        let (_vb, vb) = vertices(device, &quad(-1.0, 1.0, 1.0, -1.0, 0.5, WHITE));
+        let views_heap = view_heap(device, host, 8).expect("a view heap");
+        // SAFETY: plain object creation.
+        let samplers: ID3D12DescriptorHeap = unsafe {
+            device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+                NumDescriptors: 1,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            })
+        }
+        .expect("a sampler heap");
+        // Each mip's texels, in rows of 256 bytes.
+        let mut staged = vec![0u8; 256 * 4 * 3];
+        for (mip, colour) in colours.iter().enumerate() {
+            let side = 4usize >> mip;
+            for row in 0..side {
+                for x in 0..side {
+                    let at = mip * 1024 + row * 256 + x * 4;
+                    staged[at..at + 4].copy_from_slice(&colour.to_le_bytes());
+                }
+            }
+        }
+        let up = upload_bytes(device, &staged);
+        let (_alloc, list) = list(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+        // SAFETY: live objects; the footprints lie in the buffer, the
+        // handles in their heaps.
+        let backs = unsafe {
+            for mip in 0..3u32 {
+                let side = 4 >> mip;
+                let dst = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::ManuallyDrop::new(Some(tex.clone())),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        SubresourceIndex: mip,
+                    },
+                };
+                let src = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::ManuallyDrop::new(Some(up.clone())),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: u64::from(mip) * 1024,
+                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                                Width: side,
+                                Height: side,
+                                Depth: 1,
+                                RowPitch: 256,
+                            },
+                        },
+                    },
+                };
+                list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+                drop(std::mem::ManuallyDrop::into_inner(dst.pResource));
+                drop(std::mem::ManuallyDrop::into_inner(src.pResource));
+            }
+            barrier(
+                &list,
+                &tex,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            );
+            for (i, &clamp) in clamps.iter().enumerate() {
+                let mut d = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                    ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    ..Default::default()
+                };
+                d.Anonymous.Texture2D = D3D12_TEX2D_SRV {
+                    MostDetailedMip: 0,
+                    MipLevels: 3,
+                    PlaneSlice: 0,
+                    ResourceMinLODClamp: clamp,
+                };
+                device.CreateShaderResourceView(
+                    &tex,
+                    Some(&d),
+                    cpu_at(
+                        device,
+                        &views_heap,
+                        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                        i as u32,
+                    ),
+                );
+            }
+            device.CreateSampler(
+                &point_sampler(),
+                cpu_at(device, &samplers, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, 0),
+            );
+            clear(&list, &views, CLEAR);
+            list.SetDescriptorHeaps(&[Some(views_heap.clone()), Some(samplers.clone())]);
+            whole(&list, SIZE);
+            ia(&list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, &vb);
+            list.SetGraphicsRootSignature(&rs);
+            list.SetPipelineState(&pso);
+            list.SetGraphicsRootDescriptorTable(1, samplers.GetGPUDescriptorHandleForHeapStart());
+            for i in 0..clamps.len() {
+                list.OMSetRenderTargets(1, Some(&views.handles[i]), false, None);
+                list.SetGraphicsRootDescriptorTable(0, gpu_handle(device, &views_heap, i as u32));
+                list.DrawInstanced(6, 1, 0, 0);
+            }
+            targets
+                .iter()
+                .map(|t| read_target(device, &list, t))
+                .collect::<Vec<_>>()
+        };
+        execute(device, &list);
+        backs
+            .iter()
+            .map(|b| px(&b.pixels(), 4, 1, 1))
+            .collect::<Vec<_>>()
+    });
+    let Some(got) = same("sampled through clamped views", &results) else {
+        return;
+    };
+    let c = |i: usize| colours[i].to_le_bytes();
+    assert_eq!(
+        got,
+        vec![c(0), c(1), c(2), c(2), [0; 4], [0; 4], [0; 4], [0; 4]]
+    );
+}

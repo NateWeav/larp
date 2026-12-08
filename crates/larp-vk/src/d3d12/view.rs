@@ -29,8 +29,12 @@
 //! * **Null views** are null descriptors (`nullDescriptor`) of the kind
 //!   the view would be.
 //!
-//! What is not carried: `ResourceMinLODClamp` (Vulkan needs
-//! `VK_EXT_image_view_min_lod`), a 3D texture's unordered access view of
+//! * **`ResourceMinLODClamp`** of a texture view is the view's least LOD
+//!   (`VK_EXT_image_view_min_lod`, both of the resource's mips), held to
+//!   the view's last mip as Vulkan asks; dropped (said once) on a device
+//!   without the extension.
+//!
+//! What is not carried: a 3D texture's unordered access view of
 //! some of its depth slices (`FirstWSlice`: the whole depth is viewed),
 //! the counter of an append buffer view. Views of acceleration structures
 //! are their address, which is the structure's
@@ -60,6 +64,9 @@ pub struct ImageViewKey {
     pub layers: u32,
     pub swizzle: [i32; 4],
     pub usage: u32,
+    /// The least LOD sampled (`ResourceMinLODClamp`), as `f32` bits; 0
+    /// for none.
+    pub min_lod: u32,
 }
 
 impl ImageViewKey {
@@ -83,6 +90,7 @@ impl ImageViewKey {
             layers: layers.1,
             swizzle: swizzle.map(|s| s.as_raw()),
             usage: usage.as_raw(),
+            min_lod: 0,
         }
     }
 }
@@ -119,8 +127,17 @@ pub fn image_view(
             layer_count: key.layers,
         })
         .push_next(&mut usage);
+    let mut min_lod =
+        vk::ImageViewMinLodCreateInfoEXT::default().min_lod(f32::from_bits(key.min_lod));
+    let info = if key.min_lod != 0 {
+        info.push_next(&mut min_lod)
+    } else {
+        info
+    };
     // SAFETY: a live device and image; the range is inside the image
-    // (checked by the caller), the format of its list.
+    // (checked by the caller), the format of its list; a least LOD only
+    // on a device made with `minLod`, at most the view's last level
+    // (VUID-VkImageViewMinLodCreateInfoEXT-minLod-06456).
     let view = unsafe { shared.core.vk.raw().create_image_view(&info, None) }
         .map_err(|e| format!("vkCreateImageView: {e:?}"))?;
     let name = image.name.lock().unwrap_or_else(|e| e.into_inner());
@@ -350,6 +367,22 @@ pub fn srv(
         d.Shader4ComponentMapping
     });
     let swizzle = compose(own_swizzle(&v), mapping);
+    // `ResourceMinLODClamp` of the dimensions that have one.
+    // SAFETY (each): the member the dimension names.
+    let clamp = desc.map_or(0.0, |d| unsafe {
+        match d.ViewDimension {
+            D3D12_SRV_DIMENSION_TEXTURE1D => d.Anonymous.Texture1D.ResourceMinLODClamp,
+            D3D12_SRV_DIMENSION_TEXTURE1DARRAY => d.Anonymous.Texture1DArray.ResourceMinLODClamp,
+            D3D12_SRV_DIMENSION_TEXTURE2D => d.Anonymous.Texture2D.ResourceMinLODClamp,
+            D3D12_SRV_DIMENSION_TEXTURE2DARRAY => d.Anonymous.Texture2DArray.ResourceMinLODClamp,
+            D3D12_SRV_DIMENSION_TEXTURE3D => d.Anonymous.Texture3D.ResourceMinLODClamp,
+            D3D12_SRV_DIMENSION_TEXTURECUBE => d.Anonymous.TextureCube.ResourceMinLODClamp,
+            D3D12_SRV_DIMENSION_TEXTURECUBEARRAY => {
+                d.Anonymous.TextureCubeArray.ResourceMinLODClamp
+            }
+            _ => 0.0,
+        }
+    });
     let (ty, mips, layers) = match desc {
         None => {
             let ty = match (image.ty, image.layers > 1) {
@@ -432,7 +465,7 @@ pub fn srv(
         return Err("a shader resource view of a texture denied them".into());
     }
     let (mips, layers) = block_texel(image, &v, mips, layers);
-    let key = ImageViewKey::new(
+    let mut key = ImageViewKey::new(
         ty,
         v.format,
         v.aspects,
@@ -441,6 +474,12 @@ pub fn srv(
         swizzle,
         vk::ImageUsageFlags::SAMPLED,
     );
+    // A clamp past the view's last mip leaves nothing to sample: D3D12
+    // reads zeros, which a null view gives.
+    if clamp > (mips.0 + mips.1.max(1) - 1) as f32 {
+        return Ok(Desc::Null(HeapKind::SampledImage));
+    }
+    key.min_lod = min_lod_bits(shared, clamp, mips);
     let view = image_view(shared, image, key)?;
     Ok(Desc::Image {
         kind: HeapKind::SampledImage,
@@ -448,6 +487,38 @@ pub fn srv(
         view,
         layout: image.read(plane_of(v.aspects)),
     })
+}
+
+/// The least LOD a view of `mips` (first, count) samples for D3D12's
+/// `ResourceMinLODClamp` of `clamp`, as `f32` bits ([`ImageViewKey::min_lod`]):
+/// 0 where it clamps nothing (at most the view's first level, or not a
+/// number), held to the view's last level (Vulkan's bound; a clamp past
+/// it is a null view, [`srv`]); 0, said once, on a device without
+/// `VK_EXT_image_view_min_lod`.
+fn min_lod_bits(shared: &Shared, clamp: f32, mips: (u32, u32)) -> u32 {
+    min_lod_of(clamp, mips, shared.core.vk.caps().image_view_min_lod).unwrap_or_else(|| {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::warn!(
+                "d3d12 on vulkan: a texture view's ResourceMinLODClamp is dropped: the device has no VK_EXT_image_view_min_lod (said once)"
+            )
+        });
+        0
+    })
+}
+
+/// [`min_lod_bits`] where the device has the extension (`supported`);
+/// `None` where it has not and the clamp would clamp something.
+fn min_lod_of(clamp: f32, mips: (u32, u32), supported: bool) -> Option<u32> {
+    let first = mips.0 as f32;
+    if clamp.is_nan() || clamp <= first {
+        return Some(0);
+    }
+    if !supported {
+        return None;
+    }
+    let last = (mips.0 + mips.1.max(1) - 1) as f32;
+    Some(clamp.min(last).to_bits())
 }
 
 /// A view of a compressed image in an uncompressed format of its block's
@@ -1289,5 +1360,25 @@ impl Device {
                 soff = 0;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::min_lod_of;
+
+    /// `ResourceMinLODClamp` is of the resource's mips: none at or below
+    /// the view's first, as it is between, the view's last above it.
+    #[test]
+    fn a_view_s_least_lod_is_its_clamp_held_to_its_mips() {
+        // A view of mips 2..6 (first 2, four of them).
+        assert_eq!(min_lod_of(0.0, (2, 4), true), Some(0));
+        assert_eq!(min_lod_of(2.0, (2, 4), true), Some(0));
+        assert_eq!(min_lod_of(f32::NAN, (2, 4), true), Some(0));
+        assert_eq!(min_lod_of(3.5, (2, 4), true), Some(3.5f32.to_bits()));
+        assert_eq!(min_lod_of(9.0, (2, 4), true), Some(5.0f32.to_bits()));
+        // Without the extension: nothing to clamp is fine, a clamp is not.
+        assert_eq!(min_lod_of(1.0, (2, 4), false), Some(0));
+        assert_eq!(min_lod_of(3.0, (2, 4), false), None);
     }
 }

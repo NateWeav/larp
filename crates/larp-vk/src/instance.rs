@@ -438,6 +438,7 @@ impl Instance {
         let mut div = vk::PhysicalDeviceVertexAttributeDivisorFeaturesKHR::default();
         let mut bias = vk::PhysicalDeviceDepthBiasControlFeaturesEXT::default();
         let mut robust = vk::PhysicalDeviceRobustness2FeaturesEXT::default();
+        let mut min_lod = vk::PhysicalDeviceImageViewMinLodFeaturesEXT::default();
         let mut m5 = vk::PhysicalDeviceMaintenance5FeaturesKHR::default();
         let mut m6 = vk::PhysicalDeviceMaintenance6FeaturesKHR::default();
         let mut unused = vk::PhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT::default();
@@ -474,6 +475,7 @@ impl Instance {
             divisor.is_some() => &mut div,
             has(ash::ext::depth_bias_control::NAME) => &mut bias,
             has(ash::ext::robustness2::NAME) => &mut robust,
+            has(ash::ext::image_view_min_lod::NAME) => &mut min_lod,
             has(ash::khr::maintenance5::NAME) => &mut m5,
             has(ash::khr::maintenance6::NAME) => &mut m6,
             has(ash::ext::dynamic_rendering_unused_attachments::NAME) => &mut unused,
@@ -519,6 +521,7 @@ impl Instance {
             independent_blend: t(f.independent_blend),
             multi_draw_indirect: t(f.multi_draw_indirect),
             draw_indirect_first_instance: t(f.draw_indirect_first_instance),
+            image_view_min_lod: on(ash::ext::image_view_min_lod::NAME, min_lod.min_lod),
             draw_indirect_count: t(v12.draw_indirect_count),
             depth_clamp: t(f.depth_clamp),
             depth_bias_clamp: t(f.depth_bias_clamp),

@@ -264,6 +264,10 @@ pub struct Caps {
     /// at an instance other than 0, as D3D12's `StartInstanceLocation`
     /// does (VUID-VkDrawIndirectCommand-firstInstance-00501 without it).
     pub draw_indirect_first_instance: bool,
+    /// `VK_EXT_image_view_min_lod`: a texture view's `ResourceMinLODClamp`
+    /// (the least mip level it samples, of the resource's), where the
+    /// streamed textures' views say which mips are there.
+    pub image_view_min_lod: bool,
     /// `separateDepthStencilLayouts` (1.2 core, optional): the depth and
     /// stencil planes of a texture in layouts of their own, as D3D12's
     /// barriers on one plane of a depth-stencil texture move them.
