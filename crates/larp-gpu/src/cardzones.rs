@@ -1027,8 +1027,18 @@ pub(crate) fn report() {
         }
     }
     all.sort_by(|a, b| b.0.total_cmp(&a.0));
-    let heaviest: Vec<String> =
-        all.iter().take(40).map(|(ms, n, longest, name)| format!("{name} {ms:.3} ({n:.1}, {longest:.3})")).collect();
+    let heaviest: Vec<String> = all
+        .iter()
+        .take(HEAVIEST)
+        .map(|(ms, n, longest, name)| format!("{name} {ms:.3} ({n:.1}, {longest:.3})"))
+        .collect();
+    let rest = lighter(&all);
+    if !rest.is_empty() {
+        tracing::info!(
+            "the lighter kinds of the card's time (LARP_CARD_TIMES), after the heaviest {HEAVIEST}, as ms a frame: {}",
+            rest.join("; ")
+        );
+    }
     let mut last_stage: Vec<(String, f64)> = last_stage.into_iter().collect();
     last_stage.sort_by(|a, b| b.1.total_cmp(&a.1));
     let draws: Vec<String> = last_stage.iter().take(30).map(|(name, ms)| format!("{name} {ms:.3}")).collect();
@@ -1056,6 +1066,32 @@ pub(crate) fn report() {
             stood.join("; ")
         );
     }
+}
+
+/// The kinds [`report`] gives on its first line, the heaviest.
+const HEAVIEST: usize = 40;
+
+/// Of `all` (ms a frame, stretches a frame, longest stretch, name; the
+/// heaviest first), the kinds after the [`HEAVIEST`] of 1 us a frame or
+/// more, as "name ms": every kind the forty leave out, lighter but many
+/// (on one host and not the other they add up to milliseconds), for a
+/// line of their own so the first stays readable.
+fn lighter(all: &[(f64, f64, f64, String)]) -> Vec<String> {
+    all.iter()
+        .skip(HEAVIEST)
+        .filter(|(ms, ..)| *ms >= 0.001)
+        .map(|(ms, _, _, name)| format!("{name} {ms:.3}"))
+        .collect()
+}
+
+#[cfg(test)]
+#[test]
+fn the_lighter_kinds_are_those_after_the_heaviest_of_a_microsecond_or_more() {
+    let all: Vec<(f64, f64, f64, String)> =
+        (0..HEAVIEST + 3).map(|k| (1.0 / (k as f64 + 1.0) - if k == HEAVIEST + 2 { 0.03 } else { 0.0 }, 1.0, 1.0, format!("kind {k}"))).collect();
+    // Kind 40 (0.024 ms) and 41 (0.024 ms) after the forty; kind 42 below 1 us.
+    assert_eq!(lighter(&all), ["kind 40 0.024", "kind 41 0.024"]);
+    assert!(lighter(&all[..HEAVIEST]).is_empty());
 }
 
 /// What the name of a graphics pipeline's work starts with ([`pipeline`];
