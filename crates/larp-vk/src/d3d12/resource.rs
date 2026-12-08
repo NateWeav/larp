@@ -155,7 +155,7 @@ impl<H: Clone> Mapped<H> {
 }
 
 /// `ID3D12Resource`.
-#[implement(ID3D12Resource2)]
+#[implement(ID3D12Resource2, Agile = false)]
 pub struct Resource {
     pub base: Base,
     pub device: ComObject<Device>,
@@ -474,11 +474,13 @@ impl Resource {
         let fresh = heap.first_use(offset, needs.size);
         let zeroed = (heap.desc.Flags & D3D12_HEAP_FLAG_CREATE_NOT_ZEROED).0 == 0;
         let made = Self::texture(device, &plan, image, Place::Placed { heap });
-        // Memory another resource used may be in use still: left to the
-        // first list that touches the texture, as D3D12 leaves an aliased
-        // texture's contents to the title.
+        // Memory another resource used may be in use still: started after
+        // all the work submitted before, its contents left as they are, as
+        // D3D12 leaves an aliased texture's contents to the title.
         if fresh {
             made.start(zeroed && !targets);
+        } else if let Some(image) = &made.image {
+            device.core.init_aliased_image(image.clone());
         }
         Ok(made)
     }
@@ -913,8 +915,9 @@ impl ID3D12Resource1_Impl for Resource_Impl {
     fn GetProtectedResourceSession(
         &self,
         _riid: *const windows_core::GUID,
-        _ppprotectedsession: *mut *mut core::ffi::c_void,
+        ppprotectedsession: *mut *mut core::ffi::c_void,
     ) -> windows_core::Result<()> {
+        crate::d3d12::object::clear(ppprotectedsession);
         stub!("ID3D12Resource1::GetProtectedResourceSession")
     }
 }

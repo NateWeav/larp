@@ -59,6 +59,10 @@ pub struct Slot {
     bound: AtomicU64,
     /// The zeroing value this queue's submissions already wait for.
     zero_waited: AtomicU64,
+    /// The fence values submissions to the queue wait for, with the value
+    /// of the submission that waits: what [`Core::quiet`] reads, kept
+    /// until the submission has run.
+    waits: Mutex<Vec<(vk::Semaphore, u64, u64)>>,
     /// Held across a submission from what it reads and changes of shared
     /// state in submission order (the textures' layouts a list's
     /// preamble moves from, a fence's issued value) to the submission
@@ -237,6 +241,10 @@ struct Zeroing {
     /// New textures to bring out of `UNDEFINED` ([`Core::init_image`]),
     /// and whether to clear each to zeros.
     images: Vec<(Arc<crate::d3d12::texture::Image>, bool)>,
+    /// New textures on memory another resource used, to bring out of
+    /// `UNDEFINED` after all the work submitted before
+    /// ([`Core::init_aliased_image`]).
+    aliased: Vec<Arc<crate::d3d12::texture::Image>>,
     /// Fills submitted: their value, command buffer and buffers, reused
     /// and destroyed once the timeline has passed the value.
     in_flight: Vec<(u64, vk::CommandBuffer, Vec<vk::Buffer>)>,
@@ -372,6 +380,7 @@ impl Core {
                 submitted: AtomicU64::new(0),
                 bound: AtomicU64::new(0),
                 zero_waited: AtomicU64::new(0),
+                waits: Mutex::new(Vec::new()),
                 order: Mutex::new(()),
             });
         }
@@ -409,6 +418,7 @@ impl Core {
             flushed: 0,
             pending: Vec::new(),
             images: Vec::new(),
+            aliased: Vec::new(),
             in_flight: Vec::new(),
             free: Vec::new(),
         };
@@ -541,6 +551,14 @@ impl Core {
         hresult(r)
     }
 
+    /// Notes a timeline that reads `u64::MAX` with no such value issued:
+    /// what a driver may leave of a device that faulted, with no
+    /// `VK_ERROR_DEVICE_LOST` from any call.
+    pub fn counter_lost(&self) {
+        self.watch.lose();
+        self.watch.wake();
+    }
+
     /// Submits to slot `slot`: waits, command buffers, signals, and the
     /// slot's own timeline signalled one higher, whose value it returns.
     /// Waits and signals are for every stage: a D3D12 fence wait holds all
@@ -592,6 +610,10 @@ impl Core {
                 tracing::error!(result = ?r, slot, buffers = commands.len(), "d3d12 on vulkan: vkQueueSubmit2 failed");
                 self.failed(r)
             })?;
+            if !waits.is_empty() {
+                let mut kept = s.waits.lock().unwrap_or_else(|e| e.into_inner());
+                kept.extend(waits.iter().map(|&(semaphore, v)| (semaphore, v, value)));
+            }
             s.submitted.store(value, Ordering::Release);
             s.bound.store(0, Ordering::Relaxed);
             s.zero_waited
@@ -759,11 +781,52 @@ impl Core {
     /// Forgets the start of `image` that is not submitted yet: the
     /// texture is being destroyed.
     pub fn forget_image(&self, image: vk::Image) {
+        let mut z = self.zeroing.lock().unwrap_or_else(|e| e.into_inner());
+        z.images.retain(|(i, _)| i.raw != image);
+        z.aliased.retain(|i| i.raw != image);
+    }
+
+    /// [`Core::init_image`] for a new texture placed on heap memory another
+    /// resource used, which work already submitted may still be using:
+    /// moved to its home layout (not cleared: D3D12 leaves its contents
+    /// undefined) by the next flush that can order it after all the work
+    /// submitted before ([`Core::quiet`]), where no list has moved it by
+    /// then. Until then it is in `UNDEFINED`, and the first list that
+    /// touches it moves it, as before.
+    pub fn init_aliased_image(&self, image: Arc<crate::d3d12::texture::Image>) {
         self.zeroing
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .images
-            .retain(|(i, _)| i.raw != image);
+            .aliased
+            .push(image);
+    }
+
+    /// The value each slot has been submitted up to (0 where all of it has
+    /// run), where all of that work runs without anything more being
+    /// submitted or signalled: no submission still to run waits for a
+    /// fence value not reached yet. `None` where one does: work ordered
+    /// after it could wait for a signal only later work gives.
+    fn quiet(&self) -> Option<Vec<u64>> {
+        let device = self.vk.raw();
+        let mut out = Vec::with_capacity(self.slots.len());
+        for s in &self.slots {
+            let submitted = s.submitted.load(Ordering::Acquire);
+            // SAFETY: the slot's live timeline.
+            let done = unsafe { device.get_semaphore_counter_value(s.timeline) }.ok()?;
+            let mut waits = s.waits.lock().unwrap_or_else(|e| e.into_inner());
+            waits.retain(|&(_, _, at)| at > done);
+            for &(semaphore, value, _) in waits.iter() {
+                // SAFETY: the fence's timeline, alive while a submission
+                // that waits for it has not run (a fence let go is
+                // destroyed once all work submitted before has run).
+                match unsafe { device.get_semaphore_counter_value(semaphore) } {
+                    Ok(reached) if reached >= value => {}
+                    _ => return None,
+                }
+            }
+            out.push(if done >= submitted { 0 } else { submitted });
+        }
+        Some(out)
     }
 
     fn zeroing_timeline(&self) -> vk::Semaphore {
@@ -774,7 +837,11 @@ impl Core {
     /// zeroing timeline's value every submission is to wait for.
     fn flush_zeroing(&self) -> std::result::Result<u64, HRESULT> {
         let mut z = self.zeroing.lock().unwrap_or_else(|e| e.into_inner());
-        if z.pending.is_empty() && z.images.is_empty() && z.in_flight.is_empty() {
+        if z.pending.is_empty()
+            && z.images.is_empty()
+            && z.in_flight.is_empty()
+            && z.aliased.is_empty()
+        {
             return Ok(z.flushed);
         }
         let device = self.vk.raw();
@@ -792,6 +859,32 @@ impl Core {
                 unsafe { device.destroy_buffer(b, None) };
             }
             z.free.push(command);
+        }
+        // Textures on memory used before: started after all the work
+        // submitted so far, where that can be waited for, those no list
+        // has moved out of `UNDEFINED` yet.
+        let mut after: Vec<(vk::Semaphore, u64)> = Vec::new();
+        if !z.aliased.is_empty()
+            && let Some(values) = self.quiet()
+        {
+            for image in std::mem::take(&mut z.aliased) {
+                let mut global = image.global.lock().unwrap_or_else(|e| e.into_inner());
+                if global.iter().all(|&g| g == vk::ImageLayout::UNDEFINED) {
+                    for (unit, g) in global.iter_mut().enumerate() {
+                        let (_, _, plane) = image.unit_split(unit as u32);
+                        *g = image.home(plane);
+                    }
+                    drop(global);
+                    z.images.push((image, false));
+                }
+            }
+            after = self
+                .slots
+                .iter()
+                .zip(values)
+                .filter(|&(_, v)| v != 0)
+                .map(|(s, v)| (s.timeline, v))
+                .collect();
         }
         if z.pending.is_empty() && z.images.is_empty() {
             return Ok(z.flushed);
@@ -845,7 +938,17 @@ impl Core {
                 .value(value)
                 .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
             let commands = [vk::CommandBufferSubmitInfo::default().command_buffer(command)];
+            let wait: Vec<_> = after
+                .iter()
+                .map(|&(semaphore, value)| {
+                    vk::SemaphoreSubmitInfo::default()
+                        .semaphore(semaphore)
+                        .value(value)
+                        .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                })
+                .collect();
             let submit = vk::SubmitInfo2::default()
+                .wait_semaphore_infos(&wait)
                 .command_buffer_infos(&commands)
                 .signal_semaphore_infos(&signal);
             // SAFETY: the queue is held; the command buffer is executable.
@@ -1060,6 +1163,13 @@ impl Watch {
             }
             // SAFETY: a live semaphore.
             match unsafe { self.vk.raw().get_semaphore_counter_value(self.slots[i]) } {
+                // The host's own counters rise by one a submission: one
+                // at `u64::MAX` is a device that faulted, which a driver
+                // may say this way alone, with no error from any call.
+                Ok(u64::MAX) => {
+                    self.lose();
+                    true
+                }
                 Ok(now) => {
                     self.completed[i].fetch_max(now, Ordering::AcqRel);
                     now >= v
@@ -1238,5 +1348,199 @@ mod tests {
         core.vk.wait_idle().expect("idle");
         // SAFETY: nothing waits on the gate any more.
         unsafe { raw.destroy_semaphore(gate, None) };
+    }
+
+    /// A counter of the host's own at `u64::MAX`, which no submission
+    /// gives it, is a lost device: what a driver may leave of a fault
+    /// with no error from any call. A fence reads as D3D12's do after
+    /// removal, and its signals are refused.
+    #[test]
+    fn a_queue_counter_at_the_largest_value_is_a_lost_device() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        let device = match crate::d3d12::create_device(&crate::d3d12::Options::default()) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("skipped: {e:#}");
+                return;
+            }
+        };
+        let ours = device
+            .cast_object_ref::<crate::d3d12::device::Device>()
+            .expect("ours");
+        let core = &ours.core;
+        // SAFETY: plain creation of a fence.
+        let fence: ID3D12Fence =
+            unsafe { device.CreateFence(3, D3D12_FENCE_FLAG_NONE) }.expect("a fence");
+        // SAFETY: a live fence.
+        assert_eq!(unsafe { fence.GetCompletedValue() }, 3);
+        let mut after = vec![0u64; core.slots.len() + 1];
+        after[0] = 1;
+        assert!(!core.watch.reached(&after), "nothing was submitted");
+        assert!(!core.lost());
+        let fault = vk::SemaphoreSignalInfo::default()
+            .semaphore(core.slots[0].timeline)
+            .value(u64::MAX);
+        // SAFETY: a live semaphore with no signal pending; the value rises.
+        if let Err(e) = unsafe { core.vk.raw().signal_semaphore(&fault) } {
+            eprintln!("skipped: the counter cannot be set from here: {e:?}");
+            return;
+        }
+        assert!(core.watch.reached(&after), "everything is due on a lost device");
+        assert!(core.lost(), "the counter at u64::MAX was not taken as a loss");
+        // SAFETY: a live fence.
+        assert_eq!(unsafe { fence.GetCompletedValue() }, u64::MAX);
+        // SAFETY: a live fence.
+        assert!(unsafe { fence.Signal(9) }.is_err(), "a signal on a lost device");
+    }
+
+    /// A texture placed on memory another texture used is started (moved
+    /// to its home layout) by the next flush that can order it after all
+    /// the work submitted before: not while a submission waits for a fence
+    /// value no one has signalled (work after it could wait for ever), and,
+    /// once none does, after the work still in flight on another queue.
+    #[test]
+    fn a_texture_on_memory_used_before_is_started_after_the_work_before_it() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        let device = match crate::d3d12::create_device(&crate::d3d12::Options::default()) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("skipped: {e:#}");
+                return;
+            }
+        };
+        let ours = device
+            .cast_object_ref::<crate::d3d12::device::Device>()
+            .expect("ours");
+        let core = &ours.core;
+        let raw = core.vk.raw();
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 64,
+            Height: 64,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            ..Default::default()
+        };
+        let place = |heap: &ID3D12Heap| {
+            let mut made: Option<ID3D12Resource> = None;
+            // SAFETY: plain object creation.
+            unsafe {
+                device.CreatePlacedResource(
+                    heap,
+                    0,
+                    &desc,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut made,
+                )
+            }
+            .expect("a placed texture");
+            made.expect("a placed texture")
+        };
+        let layouts = |r: &ID3D12Resource| {
+            let r = r
+                .cast_object_ref::<crate::d3d12::resource::Resource>()
+                .expect("ours");
+            let image = r.image.as_ref().expect("a texture");
+            let home = image.home(0);
+            let global: Vec<i32> = image
+                .global
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|l| l.as_raw())
+                .collect();
+            (global, home.as_raw())
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: plain object creation.
+        unsafe {
+            device.CreateHeap(
+                &D3D12_HEAP_DESC {
+                    SizeInBytes: 1 << 20,
+                    Properties: D3D12_HEAP_PROPERTIES {
+                        Type: D3D12_HEAP_TYPE_DEFAULT,
+                        ..Default::default()
+                    },
+                    Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES,
+                    ..Default::default()
+                },
+                &mut heap,
+            )
+        }
+        .expect("a heap");
+        let heap = heap.expect("a heap");
+        let first = place(&heap);
+        core.flush_zeroing().expect("the first started");
+        // A submission waiting for a fence value no one has signalled.
+        let fence = timeline(&core.vk, 0).expect("a fence's timeline");
+        core.submit(0, &[(fence, 1)], &[], &[]).expect("submitted");
+        let second = place(&heap);
+        core.flush_zeroing().expect("flushed");
+        let (global, home) = layouts(&second);
+        assert!(
+            global
+                .iter()
+                .all(|&g| g == vk::ImageLayout::UNDEFINED.as_raw()),
+            "started while a submission before it waits for a fence: {global:?}"
+        );
+        let signal = vk::SemaphoreSignalInfo::default().semaphore(fence).value(1);
+        // SAFETY: a live semaphore; the value rises.
+        unsafe { raw.signal_semaphore(&signal) }.expect("the fence signalled");
+        // Work in flight on a queue other than the first slot's (where the
+        // starts run), held there by a gate outside the slot's count.
+        let other = core
+            .slots
+            .iter()
+            .position(|s| s.queue != core.slots[0].queue);
+        let gate = timeline(&core.vk, 0).expect("a gate");
+        let mut held = None;
+        if let Some(k) = other {
+            let slot = &core.slots[k];
+            core.vk.queues()[slot.queue].with(|queue| {
+                let wait = [vk::SemaphoreSubmitInfo::default()
+                    .semaphore(gate)
+                    .value(1)
+                    .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
+                let submit = vk::SubmitInfo2::default().wait_semaphore_infos(&wait);
+                // SAFETY: the queue is held; the gate is live.
+                unsafe { raw.queue_submit2(queue, &[submit], vk::Fence::null()) }
+                    .expect("submitted")
+            });
+            held = Some(core.submit(k, &[], &[], &[]).expect("submitted"));
+        }
+        let value = core.flush_zeroing().expect("flushed");
+        let (global, home2) = layouts(&second);
+        assert_eq!(home, home2);
+        assert!(
+            global.iter().all(|&g| g == home),
+            "not started once nothing before waits for a fence: {global:?}"
+        );
+        if held.is_some() {
+            // SAFETY: a live semaphore.
+            let ran = unsafe { raw.get_semaphore_counter_value(core.zero_timeline) }.expect("read");
+            assert!(
+                ran < value,
+                "the start ran before the work in flight before it"
+            );
+        } else {
+            eprintln!("one queue only: the start's order after other queues not seen");
+        }
+        let open = vk::SemaphoreSignalInfo::default().semaphore(gate).value(1);
+        // SAFETY: a live semaphore; the value rises.
+        unsafe { raw.signal_semaphore(&open) }.expect("the gate opens");
+        core.vk.wait_idle().expect("idle");
+        drop((first, second, heap));
+        // SAFETY: nothing waits on them any more.
+        unsafe {
+            raw.destroy_semaphore(gate, None);
+            raw.destroy_semaphore(fence, None);
+        }
     }
 }

@@ -465,7 +465,7 @@ impl Core {
 }
 
 /// `ID3D12Heap`: one allocation, in which placed resources lie.
-#[implement(ID3D12Heap1)]
+#[implement(ID3D12Heap1, Agile = false)]
 pub struct Heap {
     pub base: Base,
     pub device: ComObject<Device>,
@@ -606,8 +606,9 @@ impl ID3D12Heap1_Impl for Heap_Impl {
     fn GetProtectedResourceSession(
         &self,
         _riid: *const windows_core::GUID,
-        _ppprotectedsession: *mut *mut core::ffi::c_void,
+        ppprotectedsession: *mut *mut core::ffi::c_void,
     ) -> windows_core::Result<()> {
+        crate::d3d12::object::clear(ppprotectedsession);
         stub!("ID3D12Heap1::GetProtectedResourceSession")
     }
 }

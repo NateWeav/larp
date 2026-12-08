@@ -26,13 +26,13 @@ use crate::d3d12::features::{self, Facts};
 use crate::d3d12::fence::Fence;
 use crate::d3d12::list::{Allocator, List};
 use crate::d3d12::memory::{self, Heap};
-use crate::d3d12::object::{Base, arg, check_out, hand_out, stub};
+use crate::d3d12::object::{Base, arg, check_out, hand_out, out_nulled, stub};
 use crate::d3d12::queue::Queue;
 use crate::d3d12::resource::{self, Resource};
 use crate::d3d12::texture;
 
 /// `ID3D12Device`.
-#[implement(ID3D12Device14)]
+#[implement(ID3D12Device14, Agile = false)]
 pub struct Device {
     pub base: Base,
     pub core: Arc<Core>,
@@ -534,7 +534,9 @@ impl Device_Impl {
         out: *mut *mut core::ffi::c_void,
     ) -> windows_core::Result<()> {
         check_out(riid, out)?;
-        let allocator: ID3D12CommandAllocator = Allocator::new(&self.to_object(), kind)?.into();
+        let allocator: ID3D12CommandAllocator = Allocator::new(&self.to_object(), kind)?
+            .into_com()
+            .into_interface();
         hand_out(&allocator, riid, out)
     }
 
@@ -547,8 +549,10 @@ impl Device_Impl {
         riid: *const GUID,
         out: *mut *mut core::ffi::c_void,
     ) -> windows_core::Result<()> {
-        check_out(riid, out)?;
-        let list: ID3D12GraphicsCommandList10 = List::new(&self.to_object(), kind)?.into();
+        out_nulled(riid, out)?;
+        let list: ID3D12GraphicsCommandList10 = List::new(&self.to_object(), kind)?
+            .into_com()
+            .into_interface();
         // SAFETY: a list of ours, closed, and the caller's allocator.
         unsafe { list.Reset(allocator.ok()?, state.as_ref()) }?;
         hand_out(&list, riid, out)
@@ -563,7 +567,9 @@ impl Device_Impl {
         out: *mut *mut core::ffi::c_void,
     ) -> windows_core::Result<()> {
         check_out(riid, out)?;
-        let list: ID3D12GraphicsCommandList10 = List::new(&self.to_object(), kind)?.into();
+        let list: ID3D12GraphicsCommandList10 = List::new(&self.to_object(), kind)?
+            .into_com()
+            .into_interface();
         hand_out(&list, riid, out)
     }
 
@@ -575,7 +581,16 @@ impl Device_Impl {
         out: *mut *mut core::ffi::c_void,
     ) -> windows_core::Result<()> {
         check_out(riid, out)?;
-        let fence: ID3D12Fence1 = Fence::new(&self.to_object(), initial, flags)?.into();
+        // Flags D3D12 does not know it refuses.
+        let known = D3D12_FENCE_FLAG_SHARED
+            | D3D12_FENCE_FLAG_SHARED_CROSS_ADAPTER
+            | D3D12_FENCE_FLAG_NON_MONITORED;
+        if flags.0 & !known.0 != 0 {
+            return Err(E_INVALIDARG.into());
+        }
+        let fence: ID3D12Fence1 = Fence::new(&self.to_object(), initial, flags)?
+            .into_com()
+            .into_interface();
         hand_out(&fence, riid, out)
     }
 
@@ -587,7 +602,7 @@ impl Device_Impl {
     ) -> windows_core::Result<()> {
         // SAFETY: the caller passes a description or null.
         let desc = unsafe { arg(desc) }?;
-        check_out(riid, out)?;
+        out_nulled(riid, out)?;
         let heap: ID3D12Heap1 = Heap::new(&self.to_object(), desc)?
             .into_com()
             .into_interface();
@@ -616,7 +631,7 @@ impl Device_Impl {
     ) -> windows_core::Result<()> {
         // SAFETY: the caller passes heap properties or null.
         let props = unsafe { arg(props) }?;
-        check_out(riid, out)?;
+        out_nulled(riid, out)?;
         let made: ID3D12Resource2 = Resource::committed(&self.to_object(), props, flags, desc)?
             .into_com()
             .into_interface();
@@ -696,7 +711,7 @@ impl Device_Impl {
         // SAFETY: the caller passes heap properties or null, and as many
         // castable formats as it says.
         let (props, castable) = unsafe { (arg(props)?, slice(castable, castable_count)) };
-        check_out(riid, out)?;
+        out_nulled(riid, out)?;
         let made: ID3D12Resource2 =
             Resource::committed_texture(&self.to_object(), props, flags, desc, castable)?
                 .into_com()
@@ -716,7 +731,7 @@ impl Device_Impl {
         let heap = heap
             .ok()
             .map_err(|_| windows_core::Error::from(E_INVALIDARG))?;
-        check_out(riid, out)?;
+        out_nulled(riid, out)?;
         let made: ID3D12Resource2 = Resource::placed(&self.to_object(), heap, offset, desc)?
             .into_com()
             .into_interface();
@@ -778,7 +793,7 @@ impl Device_Impl {
             .map_err(|_| windows_core::Error::from(E_INVALIDARG))?;
         // SAFETY: as many castable formats as the caller says.
         let castable = unsafe { slice(castable, castable_count) };
-        check_out(riid, out)?;
+        out_nulled(riid, out)?;
         let made: ID3D12Resource2 =
             Resource::placed_texture(&self.to_object(), heap, offset, desc, castable)?
                 .into_com()
@@ -794,7 +809,7 @@ impl Device_Impl {
     ) -> windows_core::Result<()> {
         // SAFETY: the caller passes a description or null.
         let desc = unsafe { arg(desc) }?;
-        check_out(riid, out)?;
+        out_nulled(riid, out)?;
         let heap: ID3D12DescriptorHeap = DescriptorHeap::new(&self.to_object(), desc)?
             .into_com()
             .into_interface();
@@ -811,7 +826,7 @@ impl Device_Impl {
         riid: *const GUID,
         out: *mut *mut core::ffi::c_void,
     ) -> windows_core::Result<()> {
-        check_out(riid, out)?;
+        out_nulled(riid, out)?;
         let structures = structures
             || (desc.Flags & D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE).0 != 0;
         let made: ID3D12Resource2 = Resource::reserved(&self.to_object(), desc, structures)?

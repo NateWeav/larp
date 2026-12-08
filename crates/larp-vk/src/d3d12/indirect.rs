@@ -113,13 +113,15 @@ pub fn signature_of(desc: &D3D12_COMMAND_SIGNATURE_DESC, mesh: bool) -> Result<(
 }
 
 /// `ID3D12CommandSignature`.
-#[implement(ID3D12CommandSignature)]
+#[implement(ID3D12CommandSignature, Agile = false)]
 pub struct CommandSignature {
     pub base: Base,
     pub device: ComObject<Device>,
     pub argument: Argument,
     pub stride: u32,
 }
+
+crate::d3d12::abi::object!(CommandSignature, CommandSignature_Impl, interface1_id3d12commandsignatu: ID3D12CommandSignature_Vtbl {});
 
 impl Drop for CommandSignature {
     fn drop(&mut self) {
@@ -159,7 +161,8 @@ impl Device_Impl {
             argument,
             stride,
         }
-        .into();
+        .into_com()
+        .into_interface();
         hand_out(&signature, riid, out)
     }
 }

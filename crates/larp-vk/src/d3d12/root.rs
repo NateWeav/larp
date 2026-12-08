@@ -28,7 +28,7 @@ use crate::convert::layout::{Layout, StageLayout};
 use crate::convert::root::{Kind as ParamKind, RangeKind, RootSignature as Desc};
 use crate::convert::state::Sampler;
 use crate::d3d12::device::{Device, Device_Impl};
-use crate::d3d12::object::{Base, check_out, device_child, hand_out};
+use crate::d3d12::object::{Base, device_child, hand_out, out_nulled};
 use crate::pipeline::StaticSampler;
 
 /// The pipelines a root signature can be bound with, by the stages that
@@ -198,12 +198,14 @@ fn static_sampler(s: &Sampler, (max_anisotropy, max_bias): (f32, f32)) -> Result
 }
 
 /// `ID3D12RootSignature`.
-#[implement(ID3D12RootSignature)]
+#[implement(ID3D12RootSignature, Agile = false)]
 pub struct RootSignature {
     pub base: Base,
     pub device: ComObject<Device>,
     pub info: Arc<RootInfo>,
 }
+
+crate::d3d12::abi::object!(RootSignature, RootSignature_Impl, interface1_id3d12rootsignature: ID3D12RootSignature_Vtbl {});
 
 impl Drop for RootSignature {
     fn drop(&mut self) {
@@ -234,7 +236,7 @@ impl Device_Impl {
         if blob.is_null() {
             return Err(E_INVALIDARG.into());
         }
-        check_out(riid, out)?;
+        out_nulled(riid, out)?;
         // SAFETY: the caller passes `len` bytes.
         let bytes = unsafe { std::slice::from_raw_parts(blob.cast::<u8>(), len) };
         let info = RootInfo::parse(bytes).map_err(|e| {
@@ -246,7 +248,8 @@ impl Device_Impl {
             device: self.to_object(),
             info: Arc::new(info),
         }
-        .into();
+        .into_com()
+        .into_interface();
         hand_out(&rs, riid, out)
     }
 }

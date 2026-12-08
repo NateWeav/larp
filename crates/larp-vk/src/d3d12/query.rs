@@ -75,7 +75,7 @@ struct Binary {
 }
 
 /// `ID3D12QueryHeap`.
-#[implement(ID3D12QueryHeap)]
+#[implement(ID3D12QueryHeap, Agile = false)]
 pub struct QueryHeap {
     pub base: Base,
     pub device: ComObject<Device>,
@@ -86,6 +86,8 @@ pub struct QueryHeap {
     ended: Box<[AtomicBool]>,
     binary: OnceLock<Result<Binary, vk::Result>>,
 }
+
+crate::d3d12::abi::object!(QueryHeap, QueryHeap_Impl, interface1_id3d12queryheap: ID3D12QueryHeap_Vtbl {});
 
 impl QueryHeap {
     pub fn new(
@@ -181,7 +183,9 @@ impl Device_Impl {
         // SAFETY: the caller passes a description or null.
         let desc = unsafe { arg(desc) }?;
         check_out(riid, out)?;
-        let heap: ID3D12QueryHeap = QueryHeap::new(&self.to_object(), desc)?.into();
+        let heap: ID3D12QueryHeap = QueryHeap::new(&self.to_object(), desc)?
+            .into_com()
+            .into_interface();
         hand_out(&heap, riid, out)
     }
 }

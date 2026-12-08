@@ -53,12 +53,16 @@
 //!   when it crosses queues; a title that waits before it signals and
 //!   moves a texture across the two is not followed.
 //! * A new texture starts in its home layout, cleared to zeros where
-//!   D3D12 would give zeros ([`crate::d3d12::core::Core::init_image`]),
-//!   except one placed on heap memory another resource used: that memory
-//!   may still be in use, so the texture stays in `UNDEFINED` until the
-//!   first list that touches it, and a shader read before any list does
-//!   reads it in `UNDEFINED` (D3D12 leaves an aliased texture's contents
-//!   undefined too).
+//!   D3D12 would give zeros ([`crate::d3d12::core::Core::init_image`]).
+//!   One placed on heap memory another resource used, which work already
+//!   submitted may still be using, is moved home (not cleared: D3D12
+//!   leaves an aliased texture's contents undefined) by the next
+//!   submission's start that can wait for all the work before it
+//!   ([`crate::d3d12::core::Core::init_aliased_image`]). While a
+//!   submission waits for a fence value no one has signalled, that wait
+//!   could last for ever, so the texture stays in `UNDEFINED` until a
+//!   later start or the first list that touches it, and a shader read
+//!   before either reads it in `UNDEFINED`.
 //! * Lists executed concurrently on two queues that touch one texture
 //!   (D3D12 allows that only for textures of simultaneous access, whose
 //!   layout is always `GENERAL` and never moves).

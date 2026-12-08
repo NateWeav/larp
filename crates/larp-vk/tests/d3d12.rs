@@ -1086,7 +1086,7 @@ fn memory_held_is_counted_by_what_holds_it() {
             b1.0 >= buffers.0 + (4 << 20) && b1.1 == buffers.1 + 1,
             "{buffers:?} then {b1:?}"
         );
-        assert!(d1.1 >= descriptors.1 + 1, "{descriptors:?} then {d1:?}");
+        assert!(d1.1 > descriptors.1, "{descriptors:?} then {d1:?}");
         drop(b);
         drop(heap);
         assert_eq!(of(What::Buffers), buffers);

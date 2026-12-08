@@ -439,7 +439,12 @@ fn implemented() -> BTreeSet<String> {
                     let line = line.trim();
                     if let Some(rest) = line.strip_prefix("#[implement(") {
                         let list = rest.trim_end_matches(")]");
-                        out.extend(list.split(',').map(|s| s.trim().to_string()));
+                        // The interfaces, not the options (`Agile = false`).
+                        out.extend(
+                            list.split(',')
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.contains('=')),
+                        );
                     }
                 }
             }

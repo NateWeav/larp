@@ -558,6 +558,11 @@ fn the_packed_index_decode_writes_the_same_indices_on_both_hosts() {
         .map(|i| (1000 + i * 7) | (2000 + i * 11) << 16)
         .collect();
     ib.extend(&indices);
+    // Block 1's indices, 65,538 in (dword 18 + 65,538 / 2), inside the buffer: a read past the end of a root view's
+    // buffer is undefined on D3D12, and on the Vulkan host, where a root view is an address, it can fault the card,
+    // which then reports every timeline at its greatest value.
+    ib.resize(18 + 65_538 / 2, 0);
+    ib.extend((0..64u32).map(|i| (3000 + i * 13) | (4000 + i * 17) << 16));
     let results = run(|host, device| {
         let pass = rt_pass(
             device,
@@ -590,6 +595,8 @@ fn the_packed_index_decode_writes_the_same_indices_on_both_hosts() {
     });
     if let Some(out) = same(WHAT, &results) {
         assert_ne!(out[0], out[1]);
+        // Triangle 1 (corners 3 4 5 of block 1) reads the indices at block 1's base.
+        assert_eq!(out[0][2], 3026 | 4034 << 16);
         // Triangles 5 and 6 are past the triangle dwords.
         assert_eq!(&out[0][9..12], [0, 0, 0]);
     }

@@ -829,7 +829,11 @@ pub fn texel_alignment(l: &crate::d3d12::texture::Limits, unordered: bool, texel
     if !l.single_texel_alignment {
         return l.texel_buffer_alignment;
     }
-    let texel = if texel % 3 == 0 { texel / 3 } else { texel };
+    let texel = if texel.is_multiple_of(3) {
+        texel / 3
+    } else {
+        texel
+    };
     texel
         .min(l.texel_alignment_bytes[usize::from(unordered)])
         .max(1)

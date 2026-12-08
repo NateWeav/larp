@@ -50,12 +50,24 @@
 //! interface of a chain (`ID3D12Device` .. `ID3D12Device14`) answers with
 //! the one pointer to the table of its newest, so one table covers all of
 //! them.
+//!
+//! **`QueryInterface`.** Every object here is made by [`object!`], which
+//! also gives the object's identity a table of its own. D3D12's and
+//! DXGI's objects answer none of `IInspectable`, `IAgileObject` and
+//! `IMarshal`; an `#[implement]` object answers all three unless told
+//! otherwise. `Agile = false` on each `#[implement]` takes the last two
+//! away, and [`query_interface`], in the slot of every table of the
+//! object, refuses `IInspectable`, which the `windows` crate answers with
+//! the identity whatever it is told.
 
 use core::ffi::c_void;
 
-use windows::Win32::Foundation::LUID;
+use windows::Win32::Foundation::{E_NOINTERFACE, LUID};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+use windows::Win32::Graphics::Dxgi::{
+    IDXGISwapChain_Impl, IDXGISwapChain_Vtbl, IDXGISwapChain1_Impl, IDXGISwapChain1_Vtbl,
+};
 
 /// The trampolines of the methods named, a `patch` per interface that
 /// puts them in its table, and [`METHODS`].
@@ -177,31 +189,160 @@ methods! {
     }
 }
 
-/// Makes `$ty` (an `#[implement]` struct of the module invoking this,
-/// whose one chain is the field `$field` of `$vtbl`) into a COM object
-/// by `into_com`, as `ComObject::new` does but with a `static` table:
-/// the `windows` crate's, with the trampolines of each interface named
-/// (a module of [`self`]) put in its table, the `base__` path given from
-/// the newest's. Invoked in the module of `$ty`, to which the items
+/// The slots of the methods whose one argument after `this` is an
+/// out-pointer to an interface, which the `windows` crate's method writes
+/// only where it succeeds: each nulls the out-pointer first, then is the
+/// `windows` crate's, so a failure leaves it null as D3D12's and DXGI's
+/// do (the `out_pointers` and `swapchain` tests). A `patch` per interface
+/// puts them in its table, as [`methods!`]'s do.
+macro_rules! nulled {
+    ($(
+        $module:ident: $vtbl:ident, $impl:ident { $($method:ident),+ $(,)? }
+    )+) => {
+        $(
+            #[doc = concat!("`", stringify!($vtbl), "`'s methods that null their out-pointer first.")]
+            pub(crate) mod $module {
+                use super::*;
+
+                $(
+                    #[allow(non_snake_case)]
+                    unsafe extern "system" fn $method<Identity: $impl, const OFFSET: isize>(
+                        this: *mut c_void,
+                        out: *mut *mut c_void,
+                    ) -> windows_core::HRESULT {
+                        let method = const { $vtbl::new::<Identity, OFFSET>().$method };
+                        crate::d3d12::object::clear(out);
+                        // SAFETY: the caller's call, passed on.
+                        unsafe { method(this, out) }
+                    }
+                )+
+
+                #[doc = concat!("Puts the methods in a `", stringify!($vtbl), "` of `Identity` at `OFFSET`.")]
+                pub(crate) const fn patch<Identity: $impl, const OFFSET: isize>(table: &mut $vtbl) {
+                    $(table.$method = $method::<Identity, OFFSET>;)+
+                }
+            }
+        )+
+    };
+}
+
+nulled! {
+    pso_out: ID3D12PipelineState_Vtbl, ID3D12PipelineState_Impl { GetCachedBlob }
+    swapchain_out: IDXGISwapChain_Vtbl, IDXGISwapChain_Impl { GetContainingOutput }
+}
+
+/// `IDXGISwapChain1::GetRestrictToOutput`'s slot. The `windows` crate's
+/// method cannot hand out a null output with `S_OK`, which is DXGI's
+/// answer for a swap chain restricted to none (the `swapchain` test), so
+/// the method answers `DXGI_ERROR_NOT_FOUND` for none and the slot gives
+/// that as DXGI does; any other answer is the method's, the out-pointer
+/// nulled first.
+pub(crate) mod swapchain1_out {
+    use super::*;
+
+    unsafe extern "system" fn restrict_to_output<
+        Identity: IDXGISwapChain1_Impl,
+        const OFFSET: isize,
+    >(
+        this: *mut c_void,
+        out: *mut *mut c_void,
+    ) -> windows_core::HRESULT {
+        if out.is_null() {
+            return windows::Win32::Foundation::E_INVALIDARG;
+        }
+        let method = const { IDXGISwapChain1_Vtbl::new::<Identity, OFFSET>().GetRestrictToOutput };
+        // SAFETY: not null, and takes a pointer as the caller passed it;
+        // the caller's call, passed on.
+        let hr = unsafe {
+            *out = core::ptr::null_mut();
+            method(this, out)
+        };
+        if hr == windows::Win32::Graphics::Dxgi::DXGI_ERROR_NOT_FOUND {
+            return windows_core::HRESULT(0);
+        }
+        hr
+    }
+
+    /// Puts the slot in an `IDXGISwapChain1_Vtbl` of `Identity` at `OFFSET`.
+    pub(crate) const fn patch<Identity: IDXGISwapChain1_Impl, const OFFSET: isize>(
+        table: &mut IDXGISwapChain1_Vtbl,
+    ) {
+        table.GetRestrictToOutput = restrict_to_output::<Identity, OFFSET>;
+    }
+}
+
+/// `QueryInterface` as D3D12 answers it, in the slot of each table of an
+/// object [`object!`] makes (`OFFSET`, the table's place in the object, as
+/// the `windows` crate's own): `IInspectable` refused, the rest asked of
+/// the object as the `windows` crate's slot asks it.
+pub(crate) unsafe extern "system" fn query_interface<
+    Identity: windows_core::IUnknownImpl,
+    const OFFSET: isize,
+>(
+    this: *mut c_void,
+    iid: *const windows_core::GUID,
+    out: *mut *mut c_void,
+) -> windows_core::HRESULT {
+    use windows_core::Interface;
+    // SAFETY: `this` is the table pointer at `OFFSET` of a live object of
+    // `Identity`'s, as the `windows` crate's slot takes it; `iid` and
+    // `out` are read and written only where not null.
+    unsafe {
+        if !iid.is_null() && *iid == windows_core::IInspectable::IID {
+            if !out.is_null() {
+                *out = core::ptr::null_mut();
+            }
+            return E_NOINTERFACE;
+        }
+        let this = (this as *mut *mut c_void).offset(OFFSET) as *mut Identity;
+        (*this).QueryInterface(iid, out)
+    }
+}
+
+/// The `IUnknown` table at the start of an interface's table, which every
+/// `windows` crate table is (`repr(C)`, its base first, down to
+/// `IUnknown_Vtbl`).
+pub(crate) const fn unknown<Vtbl>(table: &mut Vtbl) -> &mut windows_core::IUnknown_Vtbl {
+    // SAFETY: as said: an interface table begins with its base's table,
+    // and the first of all is `IUnknown`'s.
+    unsafe { &mut *(table as *mut Vtbl).cast::<windows_core::IUnknown_Vtbl>() }
+}
+
+/// Makes `$ty` (an `#[implement(.., Agile = false)]` struct of the module
+/// invoking this, whose one chain is the field `$field` of `$vtbl`) into
+/// a COM object by `into_com`, as `ComObject::new` does but with `static`
+/// tables: the `windows` crate's, with [`query_interface`] in the slot of
+/// each and the trampolines of each interface named (a module of
+/// [`self`]) put in the chain's, the `base__` path given from the
+/// newest's. Invoked in the module of `$ty`, to which the items
 /// `#[implement]` makes are private.
 macro_rules! object {
     (
         $ty:ident, $impl:ident, $field:ident: $vtbl:ident {
-            $($module:ident $(. $base:ident)*),+ $(,)?
+            $($module:ident $(. $base:ident)*),* $(,)?
         }
     ) => {
         impl $ty {
-            /// This object as a COM object whose methods that return a
-            /// structure return its address ([`crate::d3d12::abi`]).
+            /// This object as a COM object that answers `QueryInterface`
+            /// as D3D12 does and whose methods that return a structure
+            /// return its address ([`crate::d3d12::abi`]).
             pub(crate) fn into_com(self) -> windows_core::ComObject<Self> {
+                static IDENTITY: windows_core::IInspectable_Vtbl = {
+                    let mut table = $impl::VTABLE_IDENTITY;
+                    table.base.QueryInterface = $crate::d3d12::abi::query_interface::<$impl, 0>;
+                    table
+                };
                 // The offset `#[implement]` gives its first chain, which
                 // its `QueryInterface` answers with.
                 static TABLE: $vtbl = {
                     let mut table = $vtbl::new::<$impl, -1>();
-                    $($crate::d3d12::abi::$module::patch::<$impl, -1>(&mut table $(.$base)*);)+
+                    $($crate::d3d12::abi::$module::patch::<$impl, -1>(&mut table $(.$base)*);)*
+                    $crate::d3d12::abi::unknown(&mut table).QueryInterface =
+                        $crate::d3d12::abi::query_interface::<$impl, -1>;
                     table
                 };
                 let mut outer = self.into_outer();
+                outer.identity = &IDENTITY;
                 outer.$field = &TABLE;
                 let raw = Box::into_raw(Box::new(outer));
                 // SAFETY: what `ComObjectInner::into_object` makes: the

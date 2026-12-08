@@ -1219,6 +1219,18 @@ pub mod bindings {
     }
 }
 
+/// `LARP_VK_ROBUST=0`: the device is made without `robustBufferAccess2`
+/// and `robustImageAccess2` (to measure what they cost); on otherwise
+/// where the driver offers them.
+fn robust_off() -> bool {
+    std::env::var("LARP_VK_ROBUST").is_ok_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no"
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1414,16 +1426,4 @@ mod tests {
         assert!(text.contains("a vendor binary of 512 bytes"), "{text}");
         assert!(fault.report(false).contains("no address binding reports"));
     }
-}
-
-/// `LARP_VK_ROBUST=0`: the device is made without `robustBufferAccess2`
-/// and `robustImageAccess2` (to measure what they cost); on otherwise
-/// where the driver offers them.
-fn robust_off() -> bool {
-    std::env::var("LARP_VK_ROBUST").is_ok_and(|v| {
-        matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "0" | "off" | "false" | "no"
-        )
-    })
 }

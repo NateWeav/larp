@@ -652,6 +652,106 @@ fn frames_cleared_and_copied_into_the_back_buffers_are_presented_in_every_format
 }
 
 /// A back buffer is a resource made otherwise than by the device: its
+/// A swap chain and its back buffers answer `QueryInterface` as DXGI's
+/// and D3D12's do: none of `IInspectable`, `IAgileObject` and `IMarshal`
+/// (`query_interface.rs` for the other kinds of object).
+#[test]
+fn a_swap_chain_and_its_buffers_answer_query_interface_as_dxgis_do() {
+    let results = both(|host, device| {
+        let Some(window) = Window::new(64, 48) else {
+            return Vec::new();
+        };
+        let q = queue(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+        let sc = swap_chain(
+            host,
+            &q,
+            &window,
+            &desc(64, 48, DXGI_FORMAT_R8G8B8A8_UNORM, 2),
+        );
+        // SAFETY: a live swap chain of two buffers.
+        let buffer: ID3D12Resource = unsafe { sc.GetBuffer(0) }.expect("a back buffer");
+        vec![
+            ("swap chain", answers(&sc.cast().unwrap())),
+            ("back buffer", answers(&buffer.cast().unwrap())),
+        ]
+    });
+    for (host, kinds) in &results {
+        for (kind, answered) in kinds {
+            assert_answers_as_d3d12(&format!("{host:?}: the {kind}"), answered);
+        }
+    }
+    same("what a swap chain and its buffer answer", &results);
+}
+
+/// What the swap chain's methods with an out-pointer answer, and whether
+/// they leave it null (it set first to a value that is no object), as
+/// DXGI's (`out_pointers.rs` for the device's).
+#[test]
+fn a_swap_chains_methods_leave_their_out_pointers_as_dxgis_do() {
+    const SET: *mut core::ffi::c_void = 0x10 as *mut _;
+    let results = both(|host, device| {
+        let Some(window) = Window::new(64, 48) else {
+            return Vec::new();
+        };
+        let q = queue(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+        let sc = swap_chain(
+            host,
+            &q,
+            &window,
+            &desc(64, 48, DXGI_FORMAT_R8G8B8A8_UNORM, 2),
+        );
+        let sc1: IDXGISwapChain1 = sc.cast().expect("IDXGISwapChain1");
+        let mut out = Vec::new();
+        let mut call =
+            |name: &'static str,
+             f: &mut dyn FnMut(*mut *mut core::ffi::c_void) -> windows_core::HRESULT| {
+                let mut p = SET;
+                let hr = f(&mut p);
+                if hr.is_ok() && !p.is_null() && p != SET {
+                    // SAFETY: the reference the call handed out.
+                    drop(unsafe { windows_core::IUnknown::from_raw(p) });
+                }
+                out.push((name, hr.0, p.is_null()));
+            };
+        let v = sc1.vtable();
+        let raw = sc1.as_raw();
+        let resource = ID3D12Resource::IID;
+        let nothing = windows_core::GUID::from_u128(0x6c61_7270_6e6f_7468_696e_6700_0000_0003);
+        // SAFETY: each call through the swap chain's table with the
+        // arguments its slot takes.
+        unsafe {
+            call("GetContainingOutput", &mut |p| {
+                (v.base__.GetContainingOutput)(raw, p)
+            });
+            call("GetRestrictToOutput", &mut |p| {
+                (v.GetRestrictToOutput)(raw, p)
+            });
+            call("GetBuffer past the last", &mut |p| {
+                (v.base__.GetBuffer)(raw, 7, &resource, p)
+            });
+            call("GetBuffer of no interface", &mut |p| {
+                (v.base__.GetBuffer)(raw, 0, &nothing, p)
+            });
+            call("GetCoreWindow", &mut |p| {
+                (v.GetCoreWindow)(raw, &nothing, p)
+            });
+            call("GetParent of no interface", &mut |p| {
+                (v.base__.base__.base__.GetParent)(raw, &nothing, p)
+            });
+            call("GetDevice of no interface", &mut |p| {
+                (v.base__.base__.GetDevice)(raw, &nothing, p)
+            });
+        }
+        out
+    });
+    for (host, calls) in &results {
+        for (name, hr, nulled) in calls {
+            eprintln!("{host:?}: {name}: {hr:#x}, out-pointer null {nulled}");
+        }
+    }
+    same("what each of the swap chain's calls leaves", &results);
+}
+
 /// `GetDesc` and `GetDesc1` return their result's address as C++ calls
 /// them, as every resource's do (`struct_return.rs`).
 #[test]
