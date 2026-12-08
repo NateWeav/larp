@@ -445,6 +445,10 @@ pub struct Heap {
     used: std::sync::Mutex<Vec<(u64, u64)>>,
 }
 
+crate::d3d12::abi::object!(Heap, Heap_Impl, interface1_id3d12heap1: ID3D12Heap1_Vtbl {
+    heap.base__,
+});
+
 // SAFETY: see `Memory`.
 unsafe impl Send for Heap {}
 // SAFETY: as above.

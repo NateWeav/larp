@@ -1035,7 +1035,7 @@ fn make_buffers(
                     &format!("swap chain buffer {i}"),
                 );
             }
-            Ok(ComObject::new(r))
+            Ok(r.into_com())
         })
         .collect()
 }

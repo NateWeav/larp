@@ -898,6 +898,12 @@ pub struct DescriptorHeap {
     pub slots: Arc<Slots>,
 }
 
+crate::d3d12::abi::object!(
+    DescriptorHeap,
+    DescriptorHeap_Impl,
+    interface1_id3d12descriptorheap: ID3D12DescriptorHeap_Vtbl { descriptor_heap }
+);
+
 impl DescriptorHeap {
     pub fn new(
         device: &ComObject<Device>,

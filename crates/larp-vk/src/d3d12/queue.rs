@@ -33,6 +33,10 @@ pub struct Queue {
     preambles: crate::d3d12::layout::Preambles,
 }
 
+crate::d3d12::abi::object!(Queue, Queue_Impl, interface1_id3d12commandqueue: ID3D12CommandQueue_Vtbl {
+    queue,
+});
+
 impl Queue {
     pub fn new(
         device: &ComObject<Device>,

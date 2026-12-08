@@ -51,7 +51,14 @@
 //! `device_child!` for the two base interfaces, the rest of its methods
 //! as stubs, and a `Drop` that hands what it owns of Vulkan to
 //! `Core::retire` with its private data (`Base::take`) behind it.
+//!
+//! **Methods that return a structure** (`GetDesc`,
+//! `GetResourceAllocationInfo`) return its address as C++ expects only
+//! from an object made by `into_com` ([`abi::object!`]), never
+//! `ComObject::new` or `.into()`; an interface implemented with such a
+//! method has it in [`abi::METHODS`], or the `struct_return` test fails.
 
+pub mod abi;
 pub mod bind;
 mod convert24;
 pub mod core;
@@ -145,6 +152,6 @@ pub fn create_device_with(
     };
     let vk = crate::Device::with_requirements(instance, adapter, &options.requirements)?;
     let core = core::Core::new(vk, options, engine)?;
-    let device: ID3D12Device14 = device::Device::new(core).into();
+    let device: ID3D12Device14 = device::Device::new(core).into_com().into_interface();
     Ok(device.cast()?)
 }

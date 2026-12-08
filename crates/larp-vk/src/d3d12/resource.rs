@@ -175,6 +175,11 @@ pub struct Resource {
     texel_views: Mutex<Vec<((i32, u64, u64), vk::BufferView)>>,
 }
 
+crate::d3d12::abi::object!(Resource, Resource_Impl, interface1_id3d12resource2: ID3D12Resource2_Vtbl {
+    resource.base__.base__,
+    resource2,
+});
+
 // SAFETY: `ptr` points into memory mapped for the buffer's life; writes
 // through it are the title's to order, as on D3D12.
 unsafe impl Send for Resource {}

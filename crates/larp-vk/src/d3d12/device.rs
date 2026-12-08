@@ -48,6 +48,13 @@ pub struct Device {
     pub raytracing: Option<crate::d3d12::raytracing::Raytracing>,
 }
 
+crate::d3d12::abi::object!(Device, Device_Impl, interface1_id3d12device14: ID3D12Device14_Vtbl {
+    device.base__.base__.base__.base__.base__.base__.base__.base__.base__.base__.base__.base__.base__.base__,
+    device4.base__.base__.base__.base__.base__.base__.base__.base__.base__.base__,
+    device8.base__.base__.base__.base__.base__.base__,
+    device12.base__.base__,
+});
+
 impl Device {
     pub fn new(core: Arc<Core>) -> Self {
         let types = &core.memory;
@@ -504,7 +511,9 @@ impl Device_Impl {
         // SAFETY: the caller passes a description or null.
         let desc = unsafe { arg(desc) }?;
         check_out(riid, out)?;
-        let queue: ID3D12CommandQueue = Queue::new(&self.to_object(), desc)?.into();
+        let queue: ID3D12CommandQueue = Queue::new(&self.to_object(), desc)?
+            .into_com()
+            .into_interface();
         hand_out(&queue, riid, out)
     }
 
@@ -579,7 +588,9 @@ impl Device_Impl {
         // SAFETY: the caller passes a description or null.
         let desc = unsafe { arg(desc) }?;
         check_out(riid, out)?;
-        let heap: ID3D12Heap1 = Heap::new(&self.to_object(), desc)?.into();
+        let heap: ID3D12Heap1 = Heap::new(&self.to_object(), desc)?
+            .into_com()
+            .into_interface();
         hand_out(&heap, riid, out)
     }
 
@@ -606,8 +617,9 @@ impl Device_Impl {
         // SAFETY: the caller passes heap properties or null.
         let props = unsafe { arg(props) }?;
         check_out(riid, out)?;
-        let made: ID3D12Resource2 =
-            Resource::committed(&self.to_object(), props, flags, desc)?.into();
+        let made: ID3D12Resource2 = Resource::committed(&self.to_object(), props, flags, desc)?
+            .into_com()
+            .into_interface();
         hand_out(&made, riid, out)
     }
 
@@ -686,7 +698,9 @@ impl Device_Impl {
         let (props, castable) = unsafe { (arg(props)?, slice(castable, castable_count)) };
         check_out(riid, out)?;
         let made: ID3D12Resource2 =
-            Resource::committed_texture(&self.to_object(), props, flags, desc, castable)?.into();
+            Resource::committed_texture(&self.to_object(), props, flags, desc, castable)?
+                .into_com()
+                .into_interface();
         hand_out(&made, riid, out)
     }
 
@@ -703,7 +717,9 @@ impl Device_Impl {
             .ok()
             .map_err(|_| windows_core::Error::from(E_INVALIDARG))?;
         check_out(riid, out)?;
-        let made: ID3D12Resource2 = Resource::placed(&self.to_object(), heap, offset, desc)?.into();
+        let made: ID3D12Resource2 = Resource::placed(&self.to_object(), heap, offset, desc)?
+            .into_com()
+            .into_interface();
         hand_out(&made, riid, out)
     }
 
@@ -764,7 +780,9 @@ impl Device_Impl {
         let castable = unsafe { slice(castable, castable_count) };
         check_out(riid, out)?;
         let made: ID3D12Resource2 =
-            Resource::placed_texture(&self.to_object(), heap, offset, desc, castable)?.into();
+            Resource::placed_texture(&self.to_object(), heap, offset, desc, castable)?
+                .into_com()
+                .into_interface();
         hand_out(&made, riid, out)
     }
 
@@ -777,7 +795,9 @@ impl Device_Impl {
         // SAFETY: the caller passes a description or null.
         let desc = unsafe { arg(desc) }?;
         check_out(riid, out)?;
-        let heap: ID3D12DescriptorHeap = DescriptorHeap::new(&self.to_object(), desc)?.into();
+        let heap: ID3D12DescriptorHeap = DescriptorHeap::new(&self.to_object(), desc)?
+            .into_com()
+            .into_interface();
         hand_out(&heap, riid, out)
     }
 
@@ -794,7 +814,9 @@ impl Device_Impl {
         check_out(riid, out)?;
         let structures = structures
             || (desc.Flags & D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE).0 != 0;
-        let made: ID3D12Resource2 = Resource::reserved(&self.to_object(), desc, structures)?.into();
+        let made: ID3D12Resource2 = Resource::reserved(&self.to_object(), desc, structures)?
+            .into_com()
+            .into_interface();
         hand_out(&made, riid, out)
     }
 
