@@ -156,6 +156,17 @@ impl Generator {
         }
     }
 
+    /// What the card's time in its generation goes under
+    /// (`crate::cardzones`).
+    fn card_name(self) -> &'static str {
+        match self {
+            Generator::Dlss => "layer: DLSS frame generation",
+            Generator::Fsr => "layer: FSR frame generation",
+            Generator::Mvfg => "layer: MVFG frame generation",
+            Generator::Ditto => "layer: DittoSR frame generation",
+        }
+    }
+
     /// The FidelityFX runtime of a generator on the FSR path.
     fn library(self) -> crate::ffx::Library {
         match self {
@@ -824,7 +835,10 @@ pub(crate) fn texture(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) 
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: plain creation of a texture.
     match unsafe { host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, desc, state, None, &mut made) } {
-        Ok(()) => made.inspect(|t| crate::hostmem::committed(crate::hostmem::Pool::FrameGen, &heap, t)),
+        Ok(()) => made.inspect(|t| {
+            crate::hostmem::committed(crate::hostmem::Pool::FrameGen, &heap, t);
+            crate::residency::set_resource(&host.device, t, crate::residency::Priority::Critical);
+        }),
         Err(e) => {
             static SAID: AtomicBool = AtomicBool::new(false);
             if !SAID.swap(true, Relaxed) {
@@ -1085,12 +1099,31 @@ impl View {
     }
 }
 
-/// A list of ours and its allocator, and our fence's value behind its
-/// last run.
+/// A list of ours and its allocator, our fence's value behind its last
+/// run, and that run's marks for the card's time.
 struct OwnList {
     allocator: ID3D12CommandAllocator,
     list: ID3D12GraphicsCommandList,
     sent: u64,
+    zones: crate::cardzones::OwnerLanded,
+}
+
+/// What the card's time goes under (`crate::cardzones`) in the list that
+/// generates, before the generation; and in a list that shows a picture.
+const CARD_KEPT: &str = "layer: frame generation's copies of the title's picture";
+const CARD_SHOWN: &str = "layer: frame generation's pictures into the window";
+
+/// Of lists whose last runs our fence was signalled `sent` behind (0: never
+/// run), the places of those that have run by the fence's value `finished`,
+/// in the order they ran.
+fn ran_in_order(sent: impl Iterator<Item = u64>, finished: u64) -> Vec<usize> {
+    let mut ran: Vec<(u64, usize)> = sent
+        .enumerate()
+        .filter(|&(_, sent)| sent != 0 && sent <= finished)
+        .map(|(place, sent)| (sent, place))
+        .collect();
+    ran.sort_unstable();
+    ran.into_iter().map(|(_, place)| place).collect()
 }
 
 /// The pictures of ours a frame goes through: the title's own, kept until
@@ -1230,6 +1263,9 @@ struct Presenting {
     /// ready long before its time, would otherwise follow it by that much
     /// less than a step (short and long steps in turn).
     anchor: Option<(u64, Instant)>,
+    /// Every picture [`Self::show`] presents, from the title's present (the first generated
+    /// one, and the title's own when generation fails) and from [`pacer`] (the rest).
+    meter: ShownMeter,
 }
 
 // SAFETY: host objects that are free-threaded (a swap chain, a fence, lists
@@ -1267,17 +1303,40 @@ impl Presenting {
             step: Duration::from_micros(33_333),
             failures: 0,
             anchor: None,
+            meter: ShownMeter::new(),
         })
+    }
+
+    /// With the card's time summed (`crate::cardzones::times`): every list
+    /// of ours that has run lands its marks, in the order the lists ran.
+    /// (A list landed already lands nothing.)
+    fn land(&mut self) {
+        if !crate::cardzones::times() {
+            return;
+        }
+        // SAFETY: our fence.
+        let finished = unsafe { self.fence.GetCompletedValue() };
+        for place in ran_in_order(self.lists.iter().map(|l| l.sent), finished) {
+            self.lists[place].zones.landed();
+        }
     }
 
     /// Records with `record` into a list of ours whose last run has
     /// finished (a new one if none has), runs it on the graphics queue and
     /// signals our fence behind it. False if there was no list or it did
-    /// not run.
-    fn run(&mut self, host: &Host, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> bool {
+    /// not run. The card's time in the list goes under `name` up to where
+    /// `record` marks another (`crate::cardzones::OwnerLanded::mark`).
+    fn run(
+        &mut self,
+        host: &Host,
+        name: &'static str,
+        record: impl FnOnce(&ID3D12GraphicsCommandList, &crate::cardzones::OwnerLanded),
+    ) -> bool {
         // SAFETY: our fence.
         let finished = unsafe { self.fence.GetCompletedValue() };
         self.retiring.retain(|(value, _)| *value > finished);
+        // (Behind the fence's reading: the list taken below has landed.)
+        self.land();
         let index = match self.lists.iter().position(|l| l.sent <= finished) {
             Some(i) => i,
             None => {
@@ -1288,7 +1347,12 @@ impl Presenting {
                         let list: ID3D12GraphicsCommandList =
                             host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
                         list.Close()?;
-                        Ok(OwnList { allocator, list, sent: 0 })
+                        Ok(OwnList {
+                            allocator,
+                            list,
+                            sent: 0,
+                            zones: Default::default(),
+                        })
                     })()
                 };
                 match made {
@@ -1310,7 +1374,9 @@ impl Presenting {
             (|| -> windows::core::Result<()> {
                 own.allocator.Reset()?;
                 own.list.Reset(&own.allocator, None)?;
-                record(&own.list);
+                own.zones.begin(&own.list, name);
+                record(&own.list, &own.zones);
+                own.zones.close(host, &own.list);
                 own.list.Close()?;
                 host.run_own(&own.list, &self.fence, self.sent + 1)
             })()
@@ -1322,6 +1388,7 @@ impl Presenting {
                 true
             }
             Err(e) => {
+                own.zones.not_sent();
                 tracing::warn!(error = %e, "frame generation: a list of ours did not run");
                 false
             }
@@ -1354,7 +1421,7 @@ impl Presenting {
             && crate::planes::aspect_viewport(size).is_none();
         // The layer's panel over the picture, if one shows: its buffer.
         let mut panel = None;
-        let ran = self.run(host, |list| {
+        let ran = self.run(host, CARD_SHOWN, |list, _| {
             let mut state = D3D12_RESOURCE_STATE_PRESENT;
             let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
                 if *state != next {
@@ -1393,6 +1460,11 @@ impl Presenting {
         }
         if ran {
             self.present();
+            // The first generated picture is counted when the card has made it
+            // (`ShownMeter::anchored`), where the pacer waits for that.
+            if !(shown == Shown::Generated(0) && pace_from_made()) {
+                self.meter.shown(shown, 0, Instant::now());
+            }
         }
     }
 
@@ -1908,6 +1980,7 @@ fn switch(
             // one; then nothing of ours runs when all of it is released.
             p.catch_up(host);
             p.wait();
+            p.land();
         }
         forget_inputs();
         GENERATED_EACH.store(0, Relaxed);
@@ -1984,6 +2057,8 @@ pub(crate) fn present(
     if p.swap_chain != *swap_chain {
         p.swap_chain = swap_chain.clone();
     }
+    // (A frame that steps aside below records no list of ours.)
+    p.land();
     // What still waits is shown in the window as it was when it was made.
     p.catch_up(host);
     p.window = (window, format);
@@ -2073,7 +2148,7 @@ pub(crate) fn present(
     // The colour without the interface is only wanted where the interface is no
     // plane of the present ([`crate::hudless`]).
     let hudless = if over.is_empty() { hudless } else { None };
-    let ran = p.run(host, |list| {
+    let ran = p.run(host, CARD_KEPT, |list, zones| {
         if feature.is_none() {
             made = Some(make_feature(list, wanted).map(Arc::new));
             feature = made.clone().flatten();
@@ -2119,6 +2194,7 @@ pub(crate) fn present(
                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                     )]);
                 }
+                zones.mark(list, feature.made_for.generator.card_name());
                 match &feature.of {
                     Of::Ngx(ngx) => {
                         let evaluation = Evaluation {
@@ -2327,12 +2403,183 @@ fn anchor_wait_cap(interval: Duration, each: u32) -> Duration {
     slot.saturating_sub(margin)
 }
 
+/// What frame generation showed ([`Presenting::show`]), for a line every 5 s (release builds
+/// too): how even the pictures reach the screen with frame generation on, which the title's
+/// present times (the host's line) do not say. Kept in [`Presenting`], under the lock both
+/// showing paths already hold: no lock of its own.
+struct ShownMeter {
+    since: Instant,
+    last: Option<Instant>,
+    /// Microseconds from the picture shown before, ending on a generated picture / on the
+    /// title's own. Kept apart: short steps into one kind and long into the other are the
+    /// uneven pacing players see (#1479, #607), which one list of all steps hides.
+    into_generated: Vec<u32>,
+    into_kept: Vec<u32>,
+    skipped: u64,
+    /// Microseconds from the title's present until the card had made the first generated
+    /// picture ([`pacer`]'s anchor), and how many waits for it ended at the cap instead.
+    made_after: Vec<u32>,
+    capped: u32,
+}
+
+impl ShownMeter {
+    const EVERY: Duration = Duration::from_secs(5);
+
+    fn new() -> Self {
+        ShownMeter {
+            since: Instant::now(),
+            last: None,
+            into_generated: Vec::new(),
+            into_kept: Vec::new(),
+            skipped: 0,
+            made_after: Vec::new(),
+            capped: 0,
+        }
+    }
+
+    /// [`pacer`]'s wait for the first generated picture, from the title's present at `since`,
+    /// ended after `took`: made, or at the cap. That picture's Present call was made at the
+    /// title's present, but it can reach the screen only once made: it is counted as shown
+    /// then (at the cap, when the wait gave up), not at its call. Taken at its call instead,
+    /// it looks shown right after the title's picture before it, and the title's picture
+    /// long after it, however evenly the screen shows them.
+    fn anchored(&mut self, made: bool, since: Instant, took: Duration) {
+        if made {
+            self.made_after.push(took.as_micros().min(u128::from(u32::MAX)) as u32);
+        } else {
+            self.capped += 1;
+        }
+        self.shown(Shown::Generated(0), 0, since + took);
+    }
+
+    /// One picture shown at `now`, after `skipped` that were late and left out.
+    fn shown(&mut self, shown: Shown, skipped: u64, now: Instant) {
+        self.skipped += skipped;
+        if let Some(before) = self.last.replace(now) {
+            // A made time can fall before a late picture counted at its call: no panic, 0.
+            let us = now.saturating_duration_since(before).as_micros().min(u128::from(u32::MAX)) as u32;
+            match shown {
+                Shown::Generated(_) => self.into_generated.push(us),
+                Shown::Kept => self.into_kept.push(us),
+            }
+        }
+        if now.duration_since(self.since) >= Self::EVERY {
+            if let Some(line) = self.summary(now.duration_since(self.since)) {
+                tracing::info!("{line}");
+            }
+            self.since = now;
+            self.into_generated.clear();
+            self.into_kept.clear();
+            self.skipped = 0;
+            self.made_after.clear();
+            self.capped = 0;
+        }
+    }
+
+    /// The line for what was counted over `over`; none when nothing generated was shown.
+    fn summary(&mut self, over: Duration) -> Option<String> {
+        if self.into_generated.is_empty() {
+            return None;
+        }
+        let (g, k) = (self.into_generated.len(), self.into_kept.len());
+        let shown = (g + k) as f64 / over.as_secs_f64().max(1e-3);
+        let gen_median = percentile(&mut self.into_generated, 0.5);
+        let kept_median = percentile(&mut self.into_kept, 0.5);
+        let mut all: Vec<u32> = self.into_generated.iter().chain(&self.into_kept).copied().collect();
+        let (median, p95, p99, longest) =
+            (percentile(&mut all, 0.5), percentile(&mut all, 0.95), percentile(&mut all, 0.99), percentile(&mut all, 1.0));
+        let waits = self.made_after.len() as u32 + self.capped;
+        let made = if waits == 0 {
+            String::new()
+        } else {
+            format!(
+                "; the first generated picture made {:.1} ms after the title's present (median), {} of {waits} waits for it \
+                 ended at the cap",
+                percentile(&mut self.made_after, 0.5),
+                self.capped
+            )
+        };
+        Some(format!(
+            "frame generation shown: {shown:.1} pictures/s ({g} generated, {k} the title's, {} late and left out); \
+             between shown pictures median {median:.1} ms, 95th percentile {p95:.1}, 99th {p99:.1}, longest {longest:.1}; \
+             median into a generated one {gen_median:.1} ms, into the title's {kept_median:.1} ms{made}",
+            self.skipped
+        ))
+    }
+}
+
+/// The `share` (0..=1) percentile of `v` in ms, in O(n) (`select_nth_unstable`, no sort);
+/// reorders `v`. 0 for none.
+fn percentile(v: &mut [u32], share: f64) -> f64 {
+    if v.is_empty() {
+        return 0.0;
+    }
+    let at = ((v.len() - 1) as f64 * share.clamp(0.0, 1.0)).round() as usize;
+    f64::from(*v.select_nth_unstable(at).1) / 1e3
+}
+
+#[cfg(test)]
+#[test]
+fn shown_meter_tells_uneven_pacing_from_even() {
+    let t = Instant::now();
+    let ms = |n: u64| Duration::from_millis(n);
+    // Even 2x at 40 fps shown: 12.5 ms each way.
+    let mut even = ShownMeter::new();
+    even.since = t;
+    let mut at = t;
+    for i in 0..40 {
+        at += Duration::from_micros(12_500);
+        even.shown(if i % 2 == 0 { Shown::Generated(0) } else { Shown::Kept }, 0, at);
+    }
+    let line = even.summary(ms(500)).unwrap();
+    assert!(line.contains("median into a generated one 12.5 ms, into the title's 12.5 ms"), "{line}");
+    // The #1479 pattern: the generated picture 2 ms after the title's, then 23 ms to the next.
+    let mut uneven = ShownMeter::new();
+    uneven.since = t;
+    let mut at = t;
+    for _ in 0..20 {
+        at += ms(23);
+        uneven.shown(Shown::Kept, 0, at);
+        at += ms(2);
+        uneven.shown(Shown::Generated(0), 0, at);
+    }
+    let line = uneven.summary(ms(500)).unwrap();
+    assert!(line.contains("median into a generated one 2.0 ms, into the title's 23.0 ms"), "{line}");
+    // What this machine showed (FSR 2x, title frames 30 ms apart): the generated picture's
+    // Present call right at the title's present, 1 ms after the title's picture before it, but
+    // made 14 ms later. Counted when made, the steps are 15 and 15 ms, not 1 and 29.
+    let mut made = ShownMeter::new();
+    made.since = t;
+    let mut present = t;
+    for _ in 0..20 {
+        made.anchored(true, present, ms(14));
+        made.shown(Shown::Kept, 0, present + ms(29));
+        present += ms(30);
+    }
+    let line = made.summary(ms(600)).unwrap();
+    assert!(line.contains("median into a generated one 15.0 ms, into the title's 15.0 ms"), "{line}");
+    assert!(line.contains("made 14.0 ms after the title's present (median), 0 of 20 waits"), "{line}");
+    // Nothing generated: no line.
+    let mut off = ShownMeter::new();
+    off.shown(Shown::Kept, 0, t + ms(16));
+    off.shown(Shown::Kept, 0, t + ms(33));
+    assert!(off.summary(ms(33)).is_none());
+    // Percentiles without sorting.
+    let mut v = vec![5000, 1000, 3000, 2000, 4000];
+    assert_eq!(percentile(&mut v, 0.0), 1.0);
+    assert_eq!(percentile(&mut v, 0.5), 3.0);
+    assert_eq!(percentile(&mut v, 1.0), 5.0);
+}
+
 /// The thread that shows the pictures that wait, each at its time.
 fn pacer() {
     crate::host::frame_thread();
     let Some(host) = crate::host::host() else { return };
     let mut presenting = held(&PRESENTING);
     loop {
+        if let Some(p) = presenting.as_mut() {
+            p.land();
+        }
         // The first generated picture not yet made: once the card has made
         // it, the pictures that wait move by the time that took, so that
         // each follows the one before by a whole step. Looked at every half
@@ -2350,6 +2597,7 @@ fn pacer() {
             let most = anchor_wait_cap(p.interval, each);
             if made || took >= most {
                 p.anchor = None;
+                p.meter.anchored(made, since, took);
                 let shift = took.min(most);
                 for (at, _) in p.waiting.iter_mut() {
                     *at += shift;
@@ -2375,6 +2623,7 @@ fn pacer() {
                     {
                         if skipped != 0 { DROPPED.fetch_add(skipped, Relaxed); }
                         let _zone = larp_tracy::zone!("frame generation: show a waiting picture");
+                        p.meter.skipped += skipped;
                         p.show(host, shown);
                     }
                     presenting
@@ -2619,5 +2868,38 @@ mod pacing_tests {
         assert_eq!(anchor_wait_cap(Duration::from_millis(34), 1), Duration::from_millis(16));
         // At 4x (each=3), cap stays below 1/4 interval so 4x never overflows the next present.
         assert_eq!(anchor_wait_cap(Duration::from_millis(64), 3), Duration::from_millis(15));
+    }
+}
+
+#[cfg(test)]
+mod card_time_tests {
+    use super::{CARD_KEPT, CARD_SHOWN, Generator, ran_in_order};
+
+    /// The card's time is summed by a mark's name: two kinds of work under
+    /// one name are one row, and a name changed changes the rows a report
+    /// is read by.
+    #[test]
+    fn each_generator_and_each_list_of_ours_has_a_card_name_of_its_own() {
+        let mut names: Vec<&str> = Generator::ALL.iter().map(|g| g.card_name()).collect();
+        names.extend([CARD_KEPT, CARD_SHOWN]);
+        let wanted = [
+            "layer: DLSS frame generation",
+            "layer: FSR frame generation",
+            "layer: MVFG frame generation",
+            "layer: DittoSR frame generation",
+            "layer: frame generation's copies of the title's picture",
+            "layer: frame generation's pictures into the window",
+        ];
+        assert_eq!(names, wanted);
+    }
+
+    /// The profiler's row takes zones in the order the card ran them.
+    #[test]
+    fn lists_that_have_run_land_in_the_order_they_ran() {
+        // By place: run fifth, never run, run third, still to run, run fourth.
+        let sent = [5, 0, 3, 7, 4];
+        assert_eq!(ran_in_order(sent.into_iter(), 6), [2, 4, 0]);
+        assert_eq!(ran_in_order(sent.into_iter(), 7), [2, 4, 0, 3]);
+        assert_eq!(ran_in_order(sent.into_iter(), 2), [0usize; 0]);
     }
 }
