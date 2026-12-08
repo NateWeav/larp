@@ -2770,3 +2770,418 @@ fn a_view_of_three_floats_a_texel_reads_from_its_first_element() {
         assert_eq!(got, floats[at..at + 12], "the view from element {first}");
     }
 }
+
+// ---------------------------------------------------------------------
+// Root arguments at one bind point across work at the other.
+
+/// The dwords of root constants the accumulating dispatch takes.
+const ADDED: usize = 40;
+
+/// `dst[i] += c[i]` for the 40 root constants after a root UAV: a block
+/// of 168 bytes, the constants reaching into the bytes of the push
+/// constants the pixel stage's block lies in (128 on).
+fn accumulate_cs() -> Code {
+    Code {
+        hlsl: hlsl(
+            "RWStructuredBuffer<uint> dst : register(u0); cbuffer C : register(b0) { uint4 c[10]; };
+             [numthreads(40, 1, 1)] void main(uint3 id : SV_DispatchThreadID) {
+                 dst[id.x] += c[id.x / 4][id.x % 4];
+             }",
+            "cs_5_1",
+        ),
+        spirv: spirv(
+            "OpCapability Shader
+OpCapability PhysicalStorageBufferAddresses
+OpMemoryModel PhysicalStorageBuffer64 GLSL450
+OpEntryPoint GLCompute %main \"main\" %gid %pc
+OpExecutionMode %main LocalSize 40 1 1
+OpModuleProcessed \"larp.block 168 0\"
+OpDecorate %gid BuiltIn GlobalInvocationId
+OpDecorate %arr ArrayStride 4
+OpDecorate %Buf Block
+OpMemberDecorate %Buf 0 Offset 0
+OpDecorate %consts ArrayStride 4
+OpDecorate %Push Block
+OpMemberDecorate %Push 0 Offset 0
+OpMemberDecorate %Push 1 Offset 8
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%uint = OpTypeInt 32 0
+%v3uint = OpTypeVector %uint 3
+%arr = OpTypeRuntimeArray %uint
+%Buf = OpTypeStruct %arr
+%c40 = OpConstant %uint 40
+%consts = OpTypeArray %uint %c40
+%pIn = OpTypePointer Input %v3uint
+%gid = OpVariable %pIn Input
+%c0 = OpConstant %uint 0
+%c1 = OpConstant %uint 1
+%pBuf = OpTypePointer PhysicalStorageBuffer %Buf
+%pElem = OpTypePointer PhysicalStorageBuffer %uint
+%Push = OpTypeStruct %pBuf %consts
+%pPush = OpTypePointer PushConstant %Push
+%pPushB = OpTypePointer PushConstant %pBuf
+%pPushU = OpTypePointer PushConstant %uint
+%pc = OpVariable %pPush PushConstant
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%id3 = OpLoad %v3uint %gid
+%i = OpCompositeExtract %uint %id3 0
+%pdst = OpAccessChain %pPushB %pc %c0
+%dst = OpLoad %pBuf %pdst
+%pci = OpAccessChain %pPushU %pc %c1 %i
+%ci = OpLoad %uint %pci
+%pout = OpAccessChain %pElem %dst %c0 %i
+%old = OpLoad %uint %pout Aligned 4
+%new = OpIAdd %uint %old %ci
+OpStore %pout %new Aligned 4
+OpReturn
+OpFunctionEnd
+",
+        ),
+    }
+}
+
+/// Writes the four root constants the pixel stage sees as the colour:
+/// ours reads them at the pixel block's offset, 128.
+fn constant_colour_ps() -> Code {
+    Code {
+        hlsl: hlsl(
+            "cbuffer C : register(b0) { float4 colour; };
+             float4 main(float4 p : SV_Position) : SV_Target { return colour; }",
+            "ps_5_1",
+        ),
+        spirv: spirv(
+            "OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint Fragment %main \"main\" %out %pc
+OpExecutionMode %main OriginUpperLeft
+OpModuleProcessed \"larp.block 16 0\"
+OpDecorate %out Location 0
+OpDecorate %Push Block
+OpMemberDecorate %Push 0 Offset 128
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%float = OpTypeFloat 32
+%uint = OpTypeInt 32 0
+%v4f = OpTypeVector %float 4
+%Push = OpTypeStruct %v4f
+%pPush = OpTypePointer PushConstant %Push
+%pPush4 = OpTypePointer PushConstant %v4f
+%pOut4 = OpTypePointer Output %v4f
+%out = OpVariable %pOut4 Output
+%pc = OpVariable %pPush PushConstant
+%c0 = OpConstant %uint 0
+%main = OpFunction %void None %fn
+%e = OpLabel
+%p = OpAccessChain %pPush4 %pc %c0
+%col = OpLoad %v4f %p
+OpStore %out %col
+OpReturn
+OpFunctionEnd
+",
+        ),
+    }
+}
+
+/// What the tests of root arguments across bind points draw and
+/// dispatch with.
+struct TwoPoints {
+    gfx_rs: ID3D12RootSignature,
+    gfx: ID3D12PipelineState,
+    cs_rs: ID3D12RootSignature,
+    cs: ID3D12PipelineState,
+    added: Vec<u32>,
+}
+
+/// The colour the draws set as root constants.
+const SET_COLOUR: [f32; 4] = [0.0, 1.0, 0.0, 1.0];
+
+impl TwoPoints {
+    fn new(device: &ID3D12Device, host: Host, (vs, ps, cs): (&Code, &Code, &Code)) -> Self {
+        let gfx_rs = root_signature(
+            device,
+            &[D3D12_ROOT_PARAMETER1 {
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+                ..constants(0, 0, 4)
+            }],
+            &[],
+            D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT,
+        );
+        let gfx = Pso {
+            vs: Some(vs),
+            ps: Some(ps),
+            input: colored_input(),
+            ..Default::default()
+        }
+        .make(device, host, &gfx_rs)
+        .expect("a pipeline");
+        let cs_rs = root_signature(
+            device,
+            &[
+                root_view(D3D12_ROOT_PARAMETER_TYPE_UAV, 0, 0),
+                constants(0, 0, ADDED as u32),
+            ],
+            &[],
+            D3D12_ROOT_SIGNATURE_FLAG_NONE,
+        );
+        let cs = compute_pso(device, &cs_rs, cs.on(host), &[]).expect("a compute pipeline");
+        Self {
+            gfx_rs,
+            gfx,
+            cs_rs,
+            cs,
+            added: (0..ADDED as u32).map(|i| 1000 + i * 7).collect(),
+        }
+    }
+
+    /// Sets the compute root signature, pipeline and arguments.
+    fn set_compute(&self, list: &ID3D12GraphicsCommandList, dst: &ID3D12Resource) {
+        // SAFETY: live objects; the constants are the parameter's size.
+        unsafe {
+            list.SetComputeRootSignature(&self.cs_rs);
+            list.SetPipelineState(&self.cs);
+            list.SetComputeRootUnorderedAccessView(0, address(dst));
+            list.SetComputeRoot32BitConstants(1, ADDED as u32, self.added.as_ptr().cast(), 0);
+        }
+    }
+
+    /// Sets the graphics root signature, pipeline, arguments, the
+    /// viewport and `views`' target.
+    fn set_graphics(&self, list: &ID3D12GraphicsCommandList, views: &Rtvs, size: (u32, u32)) {
+        // SAFETY: live objects; the constants are the parameter's size.
+        unsafe {
+            list.SetGraphicsRootSignature(&self.gfx_rs);
+            list.SetPipelineState(&self.gfx);
+            list.SetGraphicsRoot32BitConstants(0, 4, SET_COLOUR.as_ptr().cast(), 0);
+            whole(list, size);
+            list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            list.OMSetRenderTargets(1, Some(&views.handles[0]), false, None);
+        }
+    }
+
+    /// The dispatch's output after it ran twice.
+    fn twice(&self) -> Vec<u32> {
+        self.added.iter().map(|a| a * 2).collect()
+    }
+}
+
+/// A UAV barrier on `b` (one dispatch's writes before the next's reads).
+fn uav_barrier(list: &ID3D12GraphicsCommandList, b: &ID3D12Resource) {
+    let mut barrier = D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        ..Default::default()
+    };
+    barrier.Anonymous.UAV = std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+        pResource: std::mem::ManuallyDrop::new(Some(b.clone())),
+    });
+    // SAFETY: a live list and buffer.
+    unsafe {
+        list.ResourceBarrier(std::slice::from_ref(&barrier));
+        std::mem::ManuallyDrop::drop(&mut (*barrier.Anonymous.UAV).pResource);
+    }
+}
+
+/// D3D12 keeps the root arguments of the graphics and the compute bind
+/// points apart: a dispatch after a draw, with nothing set again, runs
+/// with the arguments set before the draw, and a draw after a dispatch
+/// with those set before the dispatch. Push constants are the command
+/// buffer's, and the graphics blocks lie in the bytes the compute block
+/// does: each point's must be pushed again after a push at the other.
+#[test]
+fn root_arguments_of_one_bind_point_survive_draws_and_dispatches_at_the_other() {
+    const SIZE: (u32, u32) = (16, 16);
+    let (vs, ps, cs) = (colored_vs(), constant_colour_ps(), accumulate_cs());
+    let results = run(|host, device| {
+        let p = TwoPoints::new(device, host, (&vs, &ps, &cs));
+        let t = render_target(device, DXGI_FORMAT_R8G8B8A8_UNORM, SIZE, 1);
+        let views = rtvs(device, &[&t]);
+        let dst = output(device, ADDED);
+        let (_l, left) = vertices(
+            device,
+            &tri((-1.0, 1.0), (1.0, 1.0), (-1.0, -1.0), 0.5, RED),
+        );
+        let (_r, right) = vertices(
+            device,
+            &tri((1.0, 1.0), (1.0, -1.0), (-1.0, -1.0), 0.5, RED),
+        );
+        // SAFETY: live objects.
+        let (image, back) = drawn(device, |list| unsafe {
+            clear(list, &views, CLEAR);
+            // Dispatch, draw, dispatch with nothing set again.
+            p.set_compute(list, &dst);
+            list.Dispatch(1, 1, 1);
+            uav_barrier(list, &dst);
+            p.set_graphics(list, &views, SIZE);
+            list.IASetVertexBuffers(0, Some(&[left]));
+            list.DrawInstanced(3, 1, 0, 0);
+            list.SetPipelineState(&p.cs);
+            list.Dispatch(1, 1, 1);
+            // And a draw with nothing set again but the pipeline state
+            // and its vertices.
+            list.SetPipelineState(&p.gfx);
+            list.IASetVertexBuffers(0, Some(&[right]));
+            list.DrawInstanced(3, 1, 0, 0);
+            (
+                read_target(device, list, &t),
+                read_buffer(device, list, &dst, ADDED),
+            )
+        });
+        (image.pixels(), dwords(&back, ADDED), p.twice())
+    });
+    let Some((image, back, twice)) = same("dispatch, draw, dispatch, draw", &results) else {
+        return;
+    };
+    assert_eq!(back, twice, "the second dispatch's root constants");
+    assert_eq!(px(&image, 16, 0, 0), [0, 255, 0, 255], "the first draw");
+    assert_eq!(px(&image, 16, 15, 15), [0, 255, 0, 255], "the second draw");
+}
+
+/// The location of a whole buffer at a footprint, or of subresource 0 of
+/// a texture.
+fn location(
+    r: &ID3D12Resource,
+    footprint: Option<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>,
+) -> D3D12_TEXTURE_COPY_LOCATION {
+    match footprint {
+        Some(f) => D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::ManuallyDrop::new(Some(r.clone())),
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: f },
+        },
+        None => D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::ManuallyDrop::new(Some(r.clone())),
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                SubresourceIndex: 0,
+            },
+        },
+    }
+}
+
+/// `CopyTextureRegion` of whole subresources, the locations let go after.
+fn copy_region(
+    list: &ID3D12GraphicsCommandList,
+    to: D3D12_TEXTURE_COPY_LOCATION,
+    from: D3D12_TEXTURE_COPY_LOCATION,
+) {
+    // SAFETY: live resources in the copy states; one subresource.
+    unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+    drop(std::mem::ManuallyDrop::into_inner(to.pResource));
+    drop(std::mem::ManuallyDrop::into_inner(from.pResource));
+}
+
+/// The depth plane of a 24-bit depth texture copied in from a buffer and
+/// out to one, between dispatches and between draws with nothing set
+/// again: on a device without `D24_UNORM_S8_UINT` each copy is a compute
+/// pass of the host's own, which binds its pipeline and pushes its
+/// constants; the list's pipeline and root arguments must be what they
+/// were.
+#[test]
+fn root_arguments_and_the_compute_pipeline_survive_copies_of_a_24_bit_depth_plane() {
+    const SIZE: (u32, u32) = (16, 16);
+    let (vs, ps, cs) = (colored_vs(), constant_colour_ps(), accumulate_cs());
+    // 24-bit depths, the top byte 0, in rows of 16 texels.
+    let depths: Vec<u32> = (0..256u32)
+        .map(|i| i.wrapping_mul(2_654_435_761) >> 8)
+        .collect();
+    let results = run(|host, device| {
+        let p = TwoPoints::new(device, host, (&vs, &ps, &cs));
+        let t = render_target(device, DXGI_FORMAT_R8G8B8A8_UNORM, SIZE, 1);
+        let views = rtvs(device, &[&t]);
+        let dst = output(device, ADDED);
+        let (_l, left) = vertices(
+            device,
+            &tri((-1.0, 1.0), (1.0, 1.0), (-1.0, -1.0), 0.5, RED),
+        );
+        let (_r, right) = vertices(
+            device,
+            &tri((1.0, 1.0), (1.0, -1.0), (-1.0, -1.0), 0.5, RED),
+        );
+        let depth = texture(
+            device,
+            DXGI_FORMAT_D24_UNORM_S8_UINT,
+            SIZE,
+            1,
+            D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        );
+        // SAFETY: a live texture; its depth plane, subresource 0.
+        let (fp, total) = unsafe {
+            let desc = depth.GetDesc();
+            let mut fp = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+            let mut total = 0u64;
+            device.GetCopyableFootprints(
+                &desc,
+                0,
+                1,
+                0,
+                Some(&mut fp),
+                None,
+                None,
+                Some(&mut total),
+            );
+            (fp, total)
+        };
+        let pitch = fp.Footprint.RowPitch as usize;
+        let mut staged = vec![0u8; total as usize];
+        for (row, texels) in depths.chunks_exact(SIZE.0 as usize).enumerate() {
+            staged[row * pitch..row * pitch + texels.len() * 4].copy_from_slice(&bytes_of(texels));
+        }
+        let src = upload_bytes(device, &staged);
+        let back = committed(
+            device,
+            D3D12_HEAP_TYPE_READBACK,
+            total,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        );
+        // SAFETY: live objects.
+        let (image, out) = drawn(device, |list| unsafe {
+            clear(list, &views, CLEAR);
+            // Dispatch, copy in, dispatch.
+            p.set_compute(list, &dst);
+            list.Dispatch(1, 1, 1);
+            uav_barrier(list, &dst);
+            copy_region(list, location(&depth, None), location(&src, Some(fp)));
+            list.Dispatch(1, 1, 1);
+            barrier(
+                list,
+                &depth,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            );
+            // Draw, copy out, draw.
+            p.set_graphics(list, &views, SIZE);
+            list.IASetVertexBuffers(0, Some(&[left]));
+            list.DrawInstanced(3, 1, 0, 0);
+            copy_region(list, location(&back, Some(fp)), location(&depth, None));
+            list.IASetVertexBuffers(0, Some(&[right]));
+            list.DrawInstanced(3, 1, 0, 0);
+            (
+                read_target(device, list, &t),
+                read_buffer(device, list, &dst, ADDED),
+            )
+        });
+        let copied = read(&back, 0, total as usize);
+        let depths_back: Vec<u32> = (0..SIZE.1 as usize)
+            .flat_map(|row| {
+                copied[row * pitch..row * pitch + SIZE.0 as usize * 4]
+                    .chunks_exact(4)
+                    .map(|c| u32::from_le_bytes(c.try_into().unwrap()) & 0x00ff_ffff)
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        (image.pixels(), dwords(&out, ADDED), depths_back, p.twice())
+    });
+    let Some((image, back, depths_back, twice)) = same("around depth-plane copies", &results)
+    else {
+        return;
+    };
+    assert_eq!(
+        back, twice,
+        "the second dispatch's pipeline and root constants"
+    );
+    assert_eq!(depths_back, depths, "the depth plane, in and out");
+    assert_eq!(px(&image, 16, 0, 0), [0, 255, 0, 255], "the first draw");
+    assert_eq!(px(&image, 16, 15, 15), [0, 255, 0, 255], "the second draw");
+}
