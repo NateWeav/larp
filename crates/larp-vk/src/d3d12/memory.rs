@@ -222,6 +222,123 @@ pub struct Memory {
     pub type_index: u32,
     /// Where the CPU sees it, null where it does not.
     pub ptr: *mut u8,
+    /// Its bytes in [`live`]'s counts while it is held.
+    live: live::Held,
+}
+
+impl Memory {
+    /// The memory, counted as holding `what` ([`live`]).
+    pub fn tagged(mut self, what: live::What) -> Self {
+        self.live.retag(what);
+        self
+    }
+}
+
+/// The bytes of device memory held, by what holds them: what the
+/// engine's periodic log line says ([`crate::pipeline::Engine::log_counts`]),
+/// so a run can tell where its memory goes. Counted from allocation to
+/// the moment the memory is given back (its free may wait for the GPU
+/// after); for every device of the process. Swapchain images are the
+/// driver's and not counted.
+pub mod live {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    /// What a piece of memory is for.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum What {
+        /// `ID3D12Heap`s: placed resources and reserved tiles lie there.
+        Heaps,
+        /// Committed buffers.
+        Buffers,
+        /// Committed textures (with the swap chain's own copies).
+        Images,
+        /// Shader-visible descriptor heaps' buffers.
+        Descriptors,
+        /// The lists' transient chunks (root argument blocks, uploads).
+        Transient,
+        /// Ray-tracing structures' filler and probes.
+        Structures,
+        /// The 24-bit depth conversion's scratch.
+        Scratch,
+        /// Anything else (breadcrumbs).
+        Other,
+    }
+
+    const N: usize = 8;
+    const NAMES: [&str; N] = [
+        "heaps",
+        "buffers",
+        "images",
+        "descriptors",
+        "transient",
+        "structures",
+        "scratch",
+        "other",
+    ];
+
+    static BYTES: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
+    static COUNT: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
+
+    /// One allocation's place in the counts; given back when dropped.
+    pub(super) struct Held {
+        what: What,
+        bytes: u64,
+    }
+
+    impl Held {
+        pub(super) fn new(bytes: u64) -> Self {
+            add(What::Other, bytes);
+            Self {
+                what: What::Other,
+                bytes,
+            }
+        }
+
+        pub(super) fn retag(&mut self, what: What) {
+            sub(self.what, self.bytes);
+            add(what, self.bytes);
+            self.what = what;
+        }
+    }
+
+    impl Drop for Held {
+        fn drop(&mut self) {
+            sub(self.what, self.bytes);
+        }
+    }
+
+    fn add(what: What, bytes: u64) {
+        BYTES[what as usize].fetch_add(bytes, Relaxed);
+        COUNT[what as usize].fetch_add(1, Relaxed);
+    }
+
+    fn sub(what: What, bytes: u64) {
+        BYTES[what as usize].fetch_sub(bytes, Relaxed);
+        COUNT[what as usize].fetch_sub(1, Relaxed);
+    }
+
+    /// The bytes and allocations held for `what`.
+    pub fn of(what: What) -> (u64, u64) {
+        (
+            BYTES[what as usize].load(Relaxed),
+            COUNT[what as usize].load(Relaxed),
+        )
+    }
+
+    /// Every kind's held bytes in MiB and allocations, as a log field
+    /// (`heaps 1234 MiB in 56, buffers ...`).
+    pub fn summary() -> String {
+        NAMES
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                let bytes = BYTES[i].load(Relaxed);
+                let n = COUNT[i].load(Relaxed);
+                format!("{name} {} MiB in {n}", bytes >> 20)
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
 }
 
 // SAFETY: the pointer is into memory mapped for the allocation's life;
@@ -276,6 +393,7 @@ impl Core {
             size,
             type_index,
             ptr,
+            live: live::Held::new(size),
         })
     }
 
@@ -361,7 +479,9 @@ impl Heap {
             textures
         };
         let zeroed = (desc.Flags & D3D12_HEAP_FLAG_CREATE_NOT_ZEROED).0 == 0;
-        let memory = core.allocate(desc.SizeInBytes, kind, bits, zeroed)?;
+        let memory = core
+            .allocate(desc.SizeInBytes, kind, bits, zeroed)?
+            .tagged(live::What::Heaps);
         Ok(Self {
             base: Base::default(),
             device: device.clone(),

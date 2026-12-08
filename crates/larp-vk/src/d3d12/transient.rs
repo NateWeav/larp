@@ -112,7 +112,7 @@ impl Transient {
             Kind::Upload
         };
         let memory = match core.allocate(needs.size, kind, needs.memory_type_bits, false) {
-            Ok(m) => m,
+            Ok(m) => m.tagged(crate::d3d12::memory::live::What::Transient),
             Err(e) => {
                 // SAFETY: made above, bound to nothing, used by nothing.
                 unsafe { device.destroy_buffer(buffer, None) };
@@ -138,7 +138,11 @@ impl Transient {
         };
         Ok(Chunk {
             buffer,
-            memory: Memory { size, ..memory },
+            memory: {
+                let mut memory = memory;
+                memory.size = size;
+                memory
+            },
             address,
         })
     }

@@ -980,8 +980,35 @@ impl Engine {
             .count()
     }
 
-    /// Says the counts in the log.
+    /// Linked (or whole) graphics pipelines and compute pipelines held.
+    pub fn held_counts(&self) -> (usize, usize) {
+        fn alive<V>(map: &Sharing<V>) -> usize {
+            map.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .values()
+                .filter(|slot| {
+                    slot.get()
+                        .and_then(|r| r.as_ref().ok())
+                        .is_some_and(|w| w.strong_count() > 0)
+                })
+                .count()
+        }
+        (alive(&self.shared.links), alive(&self.shared.computes))
+    }
+
+    /// Says the counts in the log, and what memory is held by what.
     pub fn log_counts(&self) {
+        let (links_held, computes_held) = self.held_counts();
+        let (spirv_bytes, shaders) = super::desc::spirv_held();
+        tracing::info!(
+            memory = %crate::d3d12::memory::live::summary(),
+            libraries_held = self.library_count(),
+            links_held,
+            computes_held,
+            shaders,
+            spirv_mib = spirv_bytes >> 20,
+            "vulkan memory held"
+        );
         let c = self.counts();
         tracing::info!(
             pipelines = c.pipelines,

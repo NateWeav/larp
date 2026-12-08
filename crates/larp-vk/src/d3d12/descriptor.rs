@@ -798,6 +798,7 @@ fn gpu_buffer(
     };
     let made = core
         .allocate(needs.size, kind, needs.memory_type_bits, true)
+        .map(|m| m.tagged(crate::d3d12::memory::live::What::Descriptors))
         .and_then(|m| {
             // SAFETY: memory of a type the buffer takes, at 0.
             unsafe { device.bind_buffer_memory(buffer, m.raw, 0) }

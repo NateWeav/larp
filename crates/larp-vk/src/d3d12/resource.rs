@@ -363,6 +363,7 @@ impl Resource {
         let zeroed = (flags & D3D12_HEAP_FLAG_CREATE_NOT_ZEROED).0 == 0;
         let made = core
             .allocate(needs.size, kind, needs.memory_type_bits, zeroed)
+            .map(|m| m.tagged(crate::d3d12::memory::live::What::Images))
             .and_then(|memory| {
                 // SAFETY: memory of a type the image takes, at 0.
                 unsafe { core.vk.raw().bind_image_memory(image, memory.raw, 0) }
@@ -490,6 +491,7 @@ impl Resource {
         let zeroed = (flags & D3D12_HEAP_FLAG_CREATE_NOT_ZEROED).0 == 0;
         let made = core
             .allocate(needs.size, kind, needs.memory_type_bits, zeroed)
+            .map(|m| m.tagged(crate::d3d12::memory::live::What::Buffers))
             .and_then(|memory| {
                 // SAFETY: memory of a type the buffer takes, at 0.
                 unsafe { core.vk.raw().bind_buffer_memory(buffer, memory.raw, 0) }

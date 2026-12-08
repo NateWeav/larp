@@ -1055,3 +1055,41 @@ fn a_device_let_go_with_work_in_flight_ends_when_the_work_does() {
         std::thread::sleep(Duration::from_millis(100));
     });
 }
+
+/// The memory held is counted by what holds it, from allocation to the
+/// moment it is given back: a committed buffer's bytes under buffers, a
+/// shader-visible heap's under descriptors (what the engine's periodic
+/// log line says).
+#[test]
+fn memory_held_is_counted_by_what_holds_it() {
+    use larp_vk::d3d12::memory::live::{What, of};
+    on_vulkan_alone(|device| {
+        let (buffers, descriptors) = (of(What::Buffers), of(What::Descriptors));
+        let b = committed(
+            &device,
+            D3D12_HEAP_TYPE_DEFAULT,
+            4 << 20,
+            D3D12_RESOURCE_STATE_COMMON,
+        );
+        // SAFETY: plain object creation.
+        let heap: ID3D12DescriptorHeap = unsafe {
+            device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 1024,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            })
+        }
+        .expect("a heap");
+        let (b1, d1) = (of(What::Buffers), of(What::Descriptors));
+        assert!(
+            b1.0 >= buffers.0 + (4 << 20) && b1.1 == buffers.1 + 1,
+            "{buffers:?} then {b1:?}"
+        );
+        assert!(d1.1 >= descriptors.1 + 1, "{descriptors:?} then {d1:?}");
+        drop(b);
+        drop(heap);
+        assert_eq!(of(What::Buffers), buffers);
+        assert_eq!(of(What::Descriptors), descriptors);
+    });
+}

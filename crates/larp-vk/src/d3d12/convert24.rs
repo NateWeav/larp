@@ -109,7 +109,7 @@ impl Scratch {
         let (buffer, needs) = core.make_buffer(size, false).ok()?;
         let device = core.vk.raw();
         let memory = match core.allocate(needs.size, Kind::Card, needs.memory_type_bits, false) {
-            Ok(m) => m,
+            Ok(m) => m.tagged(crate::d3d12::memory::live::What::Scratch),
             Err(_) => {
                 // SAFETY: just made, never used.
                 unsafe { device.destroy_buffer(buffer, None) };

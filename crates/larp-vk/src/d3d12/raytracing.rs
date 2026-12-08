@@ -813,7 +813,8 @@ impl Raytracing {
             if filler.is_none() {
                 *filler = Some(
                     core.allocate(TILE, Kind::Card, needs.memory_type_bits, false)
-                        .map_err(fail)?,
+                        .map_err(fail)?
+                        .tagged(crate::d3d12::memory::live::What::Structures),
                 );
             }
             filler.as_ref().expect("made above").raw

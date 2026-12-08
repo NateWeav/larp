@@ -30,6 +30,43 @@ pub struct Shader {
     /// The subgroup size the code needs (`requiredSubgroupSize`), `None`
     /// where any size the driver picks will do.
     pub subgroup_size: Option<u32>,
+    /// The module's bytes in [`spirv_held`] while a clone of the shader
+    /// holds them (read by nothing: dropped with the last clone).
+    #[allow(dead_code)]
+    held: Arc<Held>,
+}
+
+/// The bytes of SPIR-V the shaders made with [`Shader::new`] hold, and
+/// how many: what the engine's periodic log line says.
+static SPIRV: [std::sync::atomic::AtomicU64; 2] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+];
+
+/// The bytes of SPIR-V held by shaders, and the shaders holding them.
+pub fn spirv_held() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (SPIRV[0].load(Relaxed), SPIRV[1].load(Relaxed))
+}
+
+/// One shader's module in [`SPIRV`]'s counts.
+struct Held(u64);
+
+impl Held {
+    fn new(bytes: u64) -> Self {
+        use std::sync::atomic::Ordering::Relaxed;
+        SPIRV[0].fetch_add(bytes, Relaxed);
+        SPIRV[1].fetch_add(1, Relaxed);
+        Self(bytes)
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        SPIRV[0].fetch_sub(self.0, Relaxed);
+        SPIRV[1].fetch_sub(1, Relaxed);
+    }
 }
 
 impl Shader {
@@ -39,6 +76,7 @@ impl Shader {
         let code: Arc<[u32]> = code.into();
         let hash = hash_words(&code);
         let subgroup_size = larp_bind::Notes::read(&code).and_then(|n| n.wave);
+        let held = Arc::new(Held::new(code.len() as u64 * 4));
         Self {
             stage,
             code,
@@ -46,6 +84,7 @@ impl Shader {
             block,
             static_samplers: Vec::new(),
             subgroup_size,
+            held,
         }
     }
 
