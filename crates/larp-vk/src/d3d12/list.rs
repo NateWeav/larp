@@ -131,10 +131,13 @@ impl Pool {
                     .map_err(|r| self.core.failed(r))?[0]
             }
         };
-        // D3D12 lets a closed list be executed again, also while an
-        // earlier execution runs: the buffer may be pending more than once.
-        let info = vk::CommandBufferBeginInfo::default()
-            .flags(vk::CommandBufferUsageFlags::SIMULTANEOUS_USE);
+        // Not `SIMULTANEOUS_USE`: AMD's driver then waits in each
+        // submission of such buffers for the card to work through what was
+        // submitted before, milliseconds a submission. D3D12 lets a closed
+        // list be executed again while an earlier execution runs; that
+        // execution waits for the earlier one to finish
+        // ([`List::runs_pending`]).
+        let info = vk::CommandBufferBeginInfo::default();
         // SAFETY: the pool is held; the buffer is in the initial state
         // (new, or reset with the pool).
         unsafe { device.begin_command_buffer(command, &info) }.map_err(|r| self.core.failed(r))?;
@@ -281,6 +284,9 @@ struct Closed {
     /// submission resets ahead of it.
     resets: Arc<[crate::d3d12::query::QueryReset]>,
     scopes: ScopeCounts,
+    /// Its submissions not known to have run: the slot and the value of
+    /// the slot's timeline each signals.
+    runs: Vec<(usize, u64)>,
 }
 
 /// The open list's state as a command records with it.
@@ -592,6 +598,29 @@ impl List {
         self.closed().as_ref().map(|c| (c.command, c.family))
     }
 
+    /// The submissions of the closed recording that may still be pending,
+    /// as the slots' timelines and values they signal: its command buffer
+    /// may not be submitted again before they have run (it is not begun
+    /// for simultaneous use, [`Pool::begin`]).
+    pub fn runs_pending(&self, core: &Core) -> Vec<(vk::Semaphore, u64)> {
+        let mut closed = self.closed();
+        let Some(c) = closed.as_mut() else {
+            return Vec::new();
+        };
+        c.runs.retain(|&(slot, value)| !core.ran(slot, value));
+        c.runs
+            .iter()
+            .map(|&(slot, value)| (core.slots[slot].timeline, value))
+            .collect()
+    }
+
+    /// The closed recording was submitted to slot `slot` at `value`.
+    pub fn ran_at(&self, slot: usize, value: u64) {
+        if let Some(c) = self.closed().as_mut() {
+            c.runs.push((slot, value));
+        }
+    }
+
     /// The closed recording's texture layouts ([`crate::d3d12::layout`]),
     /// which a submission joins.
     pub fn texture_summary(&self) -> Option<Arc<crate::d3d12::layout::Summary>> {
@@ -858,6 +887,7 @@ impl List {
             summary,
             resets: queries.resets(),
             scopes: counts,
+            runs: Vec::new(),
         });
         match s.error.take() {
             Some(e) => Err(e.into()),

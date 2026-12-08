@@ -303,6 +303,10 @@ pub struct Core {
     /// The scratch buffers of copies through one, kept for reuse
     /// ([`crate::d3d12::convert24::ScratchPool`]).
     pub(crate) scratch: Arc<crate::d3d12::convert24::ScratchPool>,
+    /// Lists executed again while an earlier run of theirs was still
+    /// pending, and the microseconds their submissions waited for it
+    /// ([`Core::wait_runs`]), counted for the log.
+    pub reruns: [AtomicU64; 2],
 }
 
 /// A new timeline semaphore at `initial`.
@@ -314,6 +318,9 @@ fn timeline(vk: &crate::Device, initial: u64) -> std::result::Result<vk::Semapho
     // SAFETY: a live device and a plain creation.
     unsafe { vk.raw().create_semaphore(&info, None) }
 }
+
+/// How long [`Core::wait_runs`] waits for a list's earlier run.
+pub const RERUN_PATIENCE: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// [`Core::aliased`]: zeroing flushes submitted waiting for the work in
 /// flight on some queue (every later submission waits for the flush).
@@ -427,6 +434,7 @@ impl Core {
             crumbs: None,
             isolate: Isolate::from_env(),
             scratch: Arc::default(),
+            reruns: Default::default(),
         };
         let mut families = Vec::new();
         let info = core.buffer_info(1 << 16, false, &mut families);
@@ -653,6 +661,53 @@ impl Core {
     /// The value of the last submission to slot `slot`.
     pub fn submitted(&self, slot: usize) -> u64 {
         self.slots[slot].submitted.load(Ordering::Acquire)
+    }
+
+    /// Whether slot `slot` has run its submission of `value` (or the
+    /// device is lost).
+    pub fn ran(&self, slot: usize, value: u64) -> bool {
+        let mut after = vec![0; self.slots.len() + 1];
+        after[slot] = value;
+        self.watch.reached(&after)
+    }
+
+    /// Waits until every `(timeline, value)` of `runs` is reached: a list's
+    /// earlier submissions, before its command buffer is submitted again
+    /// ([`crate::d3d12::list::List::runs_pending`]). Gives up after
+    /// [`RERUN_PATIENCE`], said at error level (that run may wait for a
+    /// signal only the caller would give later), and on a lost device.
+    pub fn wait_runs(&self, runs: &[(vk::Semaphore, u64)]) {
+        if runs.is_empty() {
+            return;
+        }
+        let began = std::time::Instant::now();
+        let (semaphores, values): (Vec<_>, Vec<_>) = runs.iter().copied().unzip();
+        let info = vk::SemaphoreWaitInfo::default()
+            .semaphores(&semaphores)
+            .values(&values);
+        loop {
+            // SAFETY: the slots' timelines live as long as the core.
+            match unsafe { self.vk.raw().wait_semaphores(&info, 100_000_000) } {
+                Ok(()) => break,
+                Err(vk::Result::TIMEOUT) if !self.lost() && began.elapsed() < RERUN_PATIENCE => {}
+                Err(vk::Result::TIMEOUT) => {
+                    if !self.lost() {
+                        tracing::error!(
+                            waited_ms = began.elapsed().as_millis() as u64,
+                            "d3d12 on vulkan: a list executed again while an earlier run of it still \
+                             waits; submitted again regardless"
+                        );
+                    }
+                    break;
+                }
+                Err(r) => {
+                    let _ = self.failed(r);
+                    break;
+                }
+            }
+        }
+        self.reruns[0].fetch_add(1, Ordering::Relaxed);
+        self.reruns[1].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
     }
 
     /// Runs `run` once every queue has run all that was submitted to it so

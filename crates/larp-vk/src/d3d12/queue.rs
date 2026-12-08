@@ -68,6 +68,8 @@ impl Queue {
         let core = &self.device.core;
         let family = core.slots[self.slot].family;
         let mut commands = Vec::with_capacity(lists.len());
+        let mut ours = Vec::with_capacity(lists.len());
+        let mut pending = Vec::new();
         for list in lists {
             let ok = list
                 .as_ref()
@@ -83,6 +85,10 @@ impl Queue {
                 .and_then(|l| l.cast_object_ref::<List>().ok())
                 .map(|l| l.query_resets())
                 .unwrap_or_else(|| std::sync::Arc::new([]));
+            if let Some(l) = list.as_ref().and_then(|l| l.cast_object::<List>().ok()) {
+                pending.extend(l.runs_pending(core));
+                ours.push(l);
+            }
             match ok {
                 Some((command, f)) if f == family => commands.push((command, summary, resets)),
                 _ => {
@@ -95,6 +101,9 @@ impl Queue {
                 }
             }
         }
+        // A list executed again while an earlier run of it may be pending:
+        // its command buffer is not for simultaneous use.
+        core.wait_runs(&pending);
         // The lists with the moves their textures need ahead of each,
         // submitted before another thread's submission to this queue can
         // read the layouts these leave (and the preambles stamped with
@@ -111,7 +120,12 @@ impl Queue {
             }
         };
         match core.submit(self.slot, &[], &commands, &[]) {
-            Ok(value) => self.preambles.submitted(Some(value)),
+            Ok(value) => {
+                self.preambles.submitted(Some(value));
+                for l in &ours {
+                    l.ran_at(self.slot, value);
+                }
+            }
             Err(e) => {
                 self.preambles.submitted(None);
                 tracing::error!(error = ?e, "d3d12 on vulkan: a submission failed");

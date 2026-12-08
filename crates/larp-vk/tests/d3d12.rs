@@ -531,6 +531,82 @@ fn private_data_of_a_resource_in_use_is_released_after_the_work_using_it() {
     });
 }
 
+/// A thread's share of COM objects the test hands it.
+struct Sent<T>(T);
+// SAFETY: the objects are free-threaded on both hosts.
+unsafe impl<T> Send for Sent<T> {}
+
+#[test]
+fn a_list_executed_again_while_its_run_is_pending_is_submitted_after_that_run() {
+    // Lists are recorded for one run at a time on the Vulkan host: an
+    // execution while the last run is pending waits for that run (D3D12
+    // would queue it at once), and one after the run does not wait.
+    run(|host, device| {
+        if host != Host::Vulkan {
+            return;
+        }
+        let ours = device
+            .cast_object_ref::<larp_vk::d3d12::device::Device>()
+            .expect("ours");
+        let reruns = || ours.core.reruns[0].load(Ordering::Relaxed);
+        let q = queue(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+        let gate = fence(device, 0);
+        let done = fence(device, 0);
+        let n = TILE as usize;
+        let upload = committed(
+            device,
+            D3D12_HEAP_TYPE_UPLOAD,
+            n as u64,
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+        );
+        write(&upload, 0, &pattern(n, 9));
+        let back = committed(
+            device,
+            D3D12_HEAP_TYPE_READBACK,
+            n as u64,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        );
+        let (_allocator, l) = list(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+        let before = reruns();
+        // SAFETY: live objects; the queue holds the first run until the gate.
+        unsafe {
+            l.CopyResource(&back, &upload);
+            l.Close().unwrap();
+            q.Wait(&gate, 1).unwrap();
+            q.ExecuteCommandLists(&[Some(l.cast().unwrap())]);
+        }
+        let again = Sent((q.clone(), l.clone(), done.clone()));
+        let second = std::thread::spawn(move || {
+            let again = again;
+            let (q, l, done) = &again.0;
+            // SAFETY: as above.
+            unsafe {
+                q.ExecuteCommandLists(&[Some(l.cast().unwrap())]);
+                q.Signal(done, 1).unwrap();
+            }
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            !second.is_finished(),
+            "the list was submitted again while its first run was pending"
+        );
+        // SAFETY: a live fence.
+        unsafe { gate.Signal(1) }.unwrap();
+        second.join().unwrap();
+        wait(&done, 1);
+        assert_eq!(read(&back, 0, n), pattern(n, 9));
+        assert_eq!(reruns(), before + 1);
+        // Its runs done, the list runs again with no wait.
+        // SAFETY: as above.
+        unsafe {
+            q.ExecuteCommandLists(&[Some(l.cast().unwrap())]);
+            q.Signal(&done, 2).unwrap();
+        }
+        wait(&done, 2);
+        assert_eq!(reruns(), before + 1);
+    });
+}
+
 #[test]
 fn descriptions_heap_properties_and_sizes_of_buffers_match() {
     let results = run(|_, device| {

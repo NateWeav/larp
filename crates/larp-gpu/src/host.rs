@@ -14303,6 +14303,19 @@ pub(crate) fn vulkan_pipeline_counts(now: bool) {
             "vulkan textures on used memory since the last line: zeroing flushes that waited for the work in flight, \
              textures they started, textures a list had started first, flushes that left them (a fence not reached)"
         );
+        // Lists executed again while a run of theirs was still pending:
+        // each such execution waited for that run.
+        static RERUNS: Mutex<[u64; 2]> = Mutex::new([0; 2]);
+        let now = device.core.reruns.each_ref().map(|c| c.load(Ordering::Relaxed));
+        let mut last = RERUNS.lock().unwrap_or_else(|e| e.into_inner());
+        let [lists, us] = std::array::from_fn(|i| now[i] - last[i]);
+        *last = now;
+        tracing::info!(
+            lists,
+            waited_ms = us / 1000,
+            "vulkan lists executed again while a run of theirs was pending, since the last line, and how long \
+             their executions waited for it"
+        );
     }
 }
 
