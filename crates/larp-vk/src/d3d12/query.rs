@@ -761,17 +761,23 @@ pub mod addresses {
 
     /// `buffer` is let go.
     pub fn forget(vk: &crate::Device, address: u64, buffer: vk::Buffer) {
-        GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         with(|all| {
-            let Some(ranges) = all.get_mut(&key(vk)) else {
-                return;
-            };
-            if let Some(list) = ranges.get_mut(&address) {
+            if let Some(ranges) = all.get_mut(&key(vk))
+                && let Some(list) = ranges.get_mut(&address)
+            {
                 list.retain(|&(_, b)| b != buffer);
                 if list.is_empty() {
                     ranges.remove(&address);
                 }
             }
+            // After the buffer is out, and under the lock a finder takes:
+            // one that read the generation before this found the buffer
+            // and drops it at its next look; one that reads it after no
+            // longer finds the buffer. (Raised before the removal, a
+            // finder between the two kept a destroyed buffer under the
+            // new generation, to be bound when its address was given
+            // again to another buffer.)
+            GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         });
     }
 
