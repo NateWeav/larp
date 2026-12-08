@@ -155,6 +155,11 @@ pub(crate) fn spirv() -> Option<SpirvOptions> {
 fn spirv_key(options: &SpirvOptions) -> Vec<u8> {
     let mut key = b"spirv".to_vec();
     key.extend(options.max_subgroup.to_le_bytes());
+    // (the retry's forms for 32 lanes, where the device runs them: `min_subgroup`)
+    if options.min_subgroup != 0 {
+        key.extend(b"min");
+        key.extend(options.min_subgroup.to_le_bytes());
+    }
     key.extend((options.per_primitive_rows.len() as u32).to_le_bytes());
     for row in &options.per_primitive_rows {
         key.extend(row.to_le_bytes());
@@ -570,7 +575,7 @@ mod target_tests {
             })
             .unwrap()
         };
-        let options = |max_subgroup| SpirvOptions { max_subgroup, per_primitive_rows: Vec::new() };
+        let options = |max_subgroup| SpirvOptions { max_subgroup, ..Default::default() };
         assert_eq!(get("shader.dxil", &[], b"dxil").dxil, b"dxil");
         assert_eq!(get("shader.spv", &spirv_key(&options(64)), b"spv64").dxil, b"spv64");
         assert_eq!(get("shader.spv", &spirv_key(&options(32)), b"spv32").dxil, b"spv32");

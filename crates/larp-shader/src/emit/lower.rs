@@ -2328,9 +2328,12 @@ pub fn bvh_fences_enabled() -> bool {
 /// miscompile into an out-of-bounds view-heap address and remove the device
 /// (`0x887A0006`). Limited to pixel shaders (ported from iceboerg00/larp-amd
 /// `5d7f95f`) so compute shaders keep per-lane indices intact.
+///
+/// A workaround of the D3D12 driver's compiler: a SPIR-V translation (the
+/// Vulkan host, another compiler) takes it only where the switch asks.
 pub fn heap_first_lane_enabled() -> bool {
     heap_first_lane_for(
-        host_is_amd(),
+        host_is_amd() && super::bitcode::spirv::options().is_none(),
         super::on_wine(),
         std::env::var("LARP_HEAP_FIRST_LANE").ok().as_deref(),
     )
@@ -2552,8 +2555,9 @@ pub fn host_uses_wave32() -> bool {
         return false;
     }
     // (a SPIR-V translation: the device's subgroup sizes, for this call alone)
+    // (with the retry's forms for 32 lanes on a device that also runs them, `with_forced_wave32`)
     if let Some(wave32) = super::bitcode::spirv::host_wave32() {
-        return wave32;
+        return wave32 || FORCED_WAVE32.get();
     }
     #[cfg(test)]
     if let Some(wave32) = TEST_HOST_WAVE32.get() {
@@ -2571,6 +2575,10 @@ thread_local! {
 /// too: a program may then also be translated with the forms for 32 lanes
 /// ([`with_forced_wave32`]).
 pub(super) fn host_runs_wave64() -> bool {
+    // (a SPIR-V translation: the device's subgroup sizes, for this call alone)
+    if let Some(wave64) = super::bitcode::spirv::host_runs_wave64() {
+        return wave64;
+    }
     HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed) == 64
 }
 

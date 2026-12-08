@@ -2426,6 +2426,7 @@ fn create() -> windows::core::Result<Host> {
                 // (`SpirvOptions::max_subgroup`, [`spirv_options`]); the
                 // process-wide setting stays the DXIL path's.
                 VK_MAX_SUBGROUP.store(o1.WaveLaneCountMax, Ordering::Relaxed);
+                VK_MIN_SUBGROUP.store(o1.WaveLaneCountMin, Ordering::Relaxed);
             } else {
                 larp_shader::emit::set_host_max_wave(effective_wave);
             }
@@ -2605,6 +2606,8 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
 /// `WaveLaneCountMax`), 0 before it is made and on D3D12: what each SPIR-V
 /// translation is told ([`spirv_options`]).
 static VK_MAX_SUBGROUP: AtomicU32 = AtomicU32::new(0);
+/// The Vulkan host's smallest subgroup size (`SpirvOptions::min_subgroup`).
+static VK_MIN_SUBGROUP: AtomicU32 = AtomicU32::new(0);
 
 /// What a SPIR-V translation for this run's Vulkan host is asked for: the
 /// device's largest subgroup. The host is made first if it is not yet, as
@@ -2613,6 +2616,7 @@ pub(crate) fn spirv_options() -> larp_shader::emit::SpirvOptions {
     let _ = host();
     larp_shader::emit::SpirvOptions {
         max_subgroup: VK_MAX_SUBGROUP.load(Ordering::Relaxed),
+        min_subgroup: VK_MIN_SUBGROUP.load(Ordering::Relaxed),
         per_primitive_rows: Vec::new(),
     }
 }

@@ -714,8 +714,11 @@ pub fn no_live_quads_key() -> Option<String> {
 /// to vkd3d-proton and RADV/ACO, which run the first form, and the other form there gives the
 /// quad partners of killed lanes undefined derivatives (rainbow glass and lamps on an RX 9070 XT
 /// under Proton). As `LARP_LOOP_EXIT` and `LARP_JOIN_EDGES`, measured on Windows only.
+///
+/// A SPIR-V translation (the Vulkan host, whose driver is not `amdxc64`) is not taken by host
+/// either: as under Wine, only a list or `all` in the switch takes its programs.
 fn live_quads_host() -> bool {
-    lower::host_is_amd() && !on_wine()
+    lower::host_is_amd() && !on_wine() && bitcode::spirv::options().is_none()
 }
 
 /// [`translate`] with every pixel program's killed lanes leaving at the kill, whatever

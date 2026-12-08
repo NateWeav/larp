@@ -60,6 +60,12 @@ pub struct SpirvOptions {
     /// 64 (or 0: not said) keeps it in waves of 64 where it needs them. A
     /// module that needs a size says so in its notes.
     pub max_subgroup: u32,
+    /// The device's smallest subgroup size (`minSubgroupSize`; 0: not
+    /// said). A device of 64-lane subgroups that also runs 32 (AMD RDNA)
+    /// has a program that does not translate for 64 lanes tried once more
+    /// with the forms for 32, as `translate` does on such a D3D12 host;
+    /// the module then asks for subgroups of 32 in its notes.
+    pub min_subgroup: u32,
     /// A pixel stage of a mesh pipeline: the signature rows of its inputs
     /// the mesh stage writes per primitive. Vulkan links those only when
     /// both sides say so (`PerPrimitiveEXT`), which the pixel program alone
@@ -97,6 +103,17 @@ pub(crate) fn options() -> Option<SpirvOptions> {
 /// translation, the process-wide setting holds).
 pub(crate) fn host_wave32() -> Option<bool> {
     SPIRV.with(|s| s.borrow().as_ref().map(|o| o.max_subgroup == 32))
+}
+
+/// Whether the device of the SPIR-V translation on this thread runs
+/// subgroups of 64 lanes as its widest and of 32 too (`None`: no SPIR-V
+/// translation, the process-wide setting holds).
+pub(crate) fn host_runs_wave64() -> Option<bool> {
+    SPIRV.with(|s| {
+        s.borrow()
+            .as_ref()
+            .map(|o| o.max_subgroup == 64 && o.min_subgroup != 0 && o.min_subgroup <= 32)
+    })
 }
 
 /// The kinds of root view a stage reads.
