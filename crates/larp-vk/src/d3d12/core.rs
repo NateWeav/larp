@@ -901,13 +901,19 @@ impl Core {
                         }
                     }
                     self.aliased[ALIASED_STARTED].fetch_add(started, Ordering::Relaxed);
-                    after = self
-                        .slots
-                        .iter()
-                        .zip(values)
-                        .filter(|&(_, v)| v != 0)
-                        .map(|(s, v)| (s.timeline, v))
-                        .collect();
+                    // Only a texture started here needs the work before:
+                    // fills of new memory and starts of new textures do
+                    // not, and a flush with none of these waits for
+                    // nothing.
+                    if started > 0 {
+                        after = self
+                            .slots
+                            .iter()
+                            .zip(values)
+                            .filter(|&(_, v)| v != 0)
+                            .map(|(s, v)| (s.timeline, v))
+                            .collect();
+                    }
                 }
             }
         }
@@ -1570,5 +1576,122 @@ mod tests {
             raw.destroy_semaphore(gate, None);
             raw.destroy_semaphore(fence, None);
         }
+    }
+    /// A flush that starts no texture on used memory (a list moved each
+    /// one first) waits for no work in flight: its fill of new memory runs
+    /// while another queue's work is still held.
+    #[test]
+    fn a_flush_that_starts_no_texture_on_used_memory_waits_for_no_work_in_flight() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        let device = match crate::d3d12::create_device(&crate::d3d12::Options::default()) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("skipped: {e:#}");
+                return;
+            }
+        };
+        let ours = device
+            .cast_object_ref::<crate::d3d12::device::Device>()
+            .expect("ours");
+        let core = &ours.core;
+        let raw = core.vk.raw();
+        let Some(k) = core
+            .slots
+            .iter()
+            .position(|s| s.queue != core.slots[0].queue)
+        else {
+            return eprintln!("skipped: one queue only");
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: plain object creation.
+        unsafe {
+            device.CreateHeap(
+                &D3D12_HEAP_DESC {
+                    SizeInBytes: 1 << 20,
+                    Properties: D3D12_HEAP_PROPERTIES {
+                        Type: D3D12_HEAP_TYPE_DEFAULT,
+                        ..Default::default()
+                    },
+                    Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES,
+                    ..Default::default()
+                },
+                &mut heap,
+            )
+        }
+        .expect("a heap");
+        let heap = heap.expect("a heap");
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 64,
+            Height: 64,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            ..Default::default()
+        };
+        let place = || {
+            let mut made: Option<ID3D12Resource> = None;
+            // SAFETY: plain object creation.
+            unsafe {
+                device.CreatePlacedResource(&heap, 0, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made)
+            }
+            .expect("a placed texture");
+            made.expect("a placed texture")
+        };
+        let first = place();
+        core.flush_zeroing().expect("the first started");
+        // Work in flight on another queue, held by a gate outside its
+        // slot's count, and counted work behind it.
+        let gate = timeline(&core.vk, 0).expect("a gate");
+        let slot = &core.slots[k];
+        core.vk.queues()[slot.queue].with(|queue| {
+            let wait = [vk::SemaphoreSubmitInfo::default()
+                .semaphore(gate)
+                .value(1)
+                .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
+            let submit = vk::SubmitInfo2::default().wait_semaphore_infos(&wait);
+            // SAFETY: the queue is held; the gate is live.
+            unsafe { raw.queue_submit2(queue, &[submit], vk::Fence::null()) }.expect("submitted")
+        });
+        core.submit(k, &[], &[], &[]).expect("submitted");
+        // A texture on used memory that a list has moved already, and new
+        // memory to fill.
+        let second = place();
+        {
+            let r = second
+                .cast_object_ref::<crate::d3d12::resource::Resource>()
+                .expect("ours");
+            let image = r.image.as_ref().expect("a texture");
+            let home = image.home(0);
+            image.global.lock().unwrap().iter_mut().for_each(|g| *g = home);
+        }
+        let m = core
+            .allocate(1 << 16, crate::d3d12::memory::Kind::Card, u32::MAX, true)
+            .expect("card memory");
+        let value = core.flush_zeroing().expect("flushed");
+        let began = std::time::Instant::now();
+        let ran = loop {
+            // SAFETY: a live semaphore.
+            let ran = unsafe { raw.get_semaphore_counter_value(core.zero_timeline) }.expect("read");
+            if ran >= value || began.elapsed().as_secs() >= 2 {
+                break ran;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        };
+        let open = vk::SemaphoreSignalInfo::default().semaphore(gate).value(1);
+        // SAFETY: a live semaphore; the value rises.
+        unsafe { raw.signal_semaphore(&open) }.expect("the gate opens");
+        assert!(ran >= value, "the fill waited for the other queue's work");
+        assert_eq!(core.aliased[ALIASED_FLUSHES].load(Ordering::Relaxed), 0);
+        core.vk.wait_idle().expect("idle");
+        core.free(m, ());
+        drop((first, second, heap));
+        // SAFETY: nothing waits on it any more.
+        unsafe { raw.destroy_semaphore(gate, None) };
     }
 }
