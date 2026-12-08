@@ -450,6 +450,33 @@ pub fn scope_counts(device: &ID3D12Device) -> Option<ScopeCounts> {
     Some(*device.core.scopes.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
+/// The rendering scopes of the lists closed between `before` and `now`
+/// (two of [`scope_counts`]), for the log: begun, and ended and kept by
+/// cause.
+pub fn scope_counts_line(before: &ScopeCounts, now: &ScopeCounts) -> String {
+    let mut d = ScopeCounts {
+        begun: now.begun.saturating_sub(before.begun),
+        ..ScopeCounts::default()
+    };
+    for i in 0..End::ALL.len() {
+        d.ended[i] = now.ended[i].saturating_sub(before.ended[i]);
+        d.kept[i] = now.kept[i].saturating_sub(before.kept[i]);
+    }
+    let named = |counts: &[u64; End::ALL.len()]| {
+        ScopeCounts::named(counts)
+            .iter()
+            .map(|(e, n)| format!("{e:?} {n}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    format!(
+        "rendering scopes begun {}; ended by {}; kept through {}",
+        d.begun,
+        named(&d.ended),
+        named(&d.kept)
+    )
+}
+
 /// Ends the scope open in `scopes`, if any, for `why`: the end of
 /// rendering, the moves back, and the writes noted for the commands after
 /// it.
@@ -1738,6 +1765,22 @@ mod tests {
             depth_writes: writes,
             stencil_writes: false,
         }
+    }
+
+    #[test]
+    fn the_scope_line_says_what_changed_since_the_last_by_cause() {
+        let mut before = ScopeCounts::default();
+        before.begun = 10;
+        before.ended[End::Barrier as usize] = 4;
+        let mut now = before;
+        now.begun = 25;
+        now.ended[End::Barrier as usize] = 9;
+        now.ended[End::Dispatch as usize] = 3;
+        now.kept[End::Marker as usize] = 2;
+        assert_eq!(
+            scope_counts_line(&before, &now),
+            "rendering scopes begun 15; ended by Barrier 5, Dispatch 3; kept through Marker 2"
+        );
     }
 
     #[test]

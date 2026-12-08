@@ -14251,6 +14251,13 @@ pub(crate) fn vulkan_pipeline_counts(now: bool) {
     let Ok(device) = host.device.cast::<ID3D12Device14>() else { return };
     if let Ok(device) = device.cast_object_ref::<larp_vk::d3d12::device::Device>() {
         device.core.engine.log_counts();
+        // The rendering scopes the lists closed since the last line began
+        // and why each ended: how often draws were split.
+        static SCOPES: Mutex<Option<larp_vk::d3d12::draw::ScopeCounts>> = Mutex::new(None);
+        let now = *device.core.scopes.lock().unwrap_or_else(|e| e.into_inner());
+        let mut last = SCOPES.lock().unwrap_or_else(|e| e.into_inner());
+        let before = last.replace(now).unwrap_or_default();
+        tracing::info!("vulkan {}", larp_vk::d3d12::draw::scope_counts_line(&before, &now));
     }
 }
 
