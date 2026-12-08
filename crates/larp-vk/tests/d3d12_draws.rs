@@ -2076,6 +2076,98 @@ fn a_texture_never_written_reads_as_zeros_copied_or_sampled() {
     assert!(sampled.iter().all(|&b| b == 0), "the sampled texture");
 }
 
+/// A texture placed on heap memory a texture of a list still running used,
+/// sampled by a shader through the heap before any list touches it: D3D12
+/// gives contents (undefined) and no error. The host starts it after the
+/// work submitted before it, so the draw reads it in its home layout and
+/// the validation layer, which reports a read of a texture in
+/// `UNDEFINED`, says nothing; the contents are not compared.
+#[test]
+fn a_texture_placed_on_memory_used_before_is_sampled_before_any_list_touches_it() {
+    const SIZE: (u32, u32) = (8, 8);
+    let vs = colored_vs();
+    let ps = plane_fetch_ps(false);
+    let results = run(|host, device| {
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: SIZE.0.into(),
+            Height: SIZE.1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R32_FLOAT,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            ..Default::default()
+        };
+        let (memory, first) = placed_texture(device, &desc, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        // The first texture read by a list still running when the second
+        // is placed on its memory (both kept: D3D12 lets placed resources
+        // alias).
+        let q = queue(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+        let f = fence(device, 0);
+        let (_a, l) = list(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+        let _back = ReadBack::record(device, &l, &first);
+        submit(&q, &l, &f, 1);
+        let mut second: Option<ID3D12Resource> = None;
+        // SAFETY: plain object creation, where the first one was.
+        unsafe {
+            device.CreatePlacedResource(
+                &memory,
+                0,
+                &desc,
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                None,
+                &mut second,
+            )
+        }
+        .expect("a texture placed where the first was");
+        let second = second.expect("a placed texture");
+        let flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+        let srv = [one(D3D12_DESCRIPTOR_RANGE_TYPE_SRV)];
+        let rs = root_signature(device, &[pixel_table(&srv)], &[], flags);
+        let pso = Pso {
+            vs: Some(&vs),
+            ps: Some(&ps),
+            input: colored_input(),
+            targets: vec![DXGI_FORMAT_R32_FLOAT],
+            ..Default::default()
+        }
+        .make(device, host, &rs)
+        .expect("a pipeline");
+        let t = render_target(device, DXGI_FORMAT_R32_FLOAT, SIZE, 1);
+        let views = rtvs(device, &[&t]);
+        let heap = view_heap(device, host, 2).expect("a view heap");
+        // SAFETY: live objects; the handle is in the heap.
+        unsafe {
+            device.CreateShaderResourceView(
+                &second,
+                None,
+                cpu_at(device, &heap, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1),
+            )
+        };
+        let (_vb, vb) = vertices(device, &quad(-1.0, 1.0, 1.0, -1.0, 0.5, WHITE));
+        // SAFETY: live objects; the second texture is named by no command.
+        let drawn_back = drawn(device, |list| unsafe {
+            list.ClearRenderTargetView(views.handles[0], &[1.0, 1.0, 1.0, 1.0], None);
+            list.SetDescriptorHeaps(&heaps_of(&heap));
+            list.SetGraphicsRootSignature(&rs);
+            list.SetGraphicsRootDescriptorTable(0, gpu_handle(device, &heap, 1));
+            list.SetPipelineState(&pso);
+            whole(list, SIZE);
+            ia(list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, &vb);
+            list.OMSetRenderTargets(1, Some(&views.handles[0]), false, None);
+            list.DrawInstanced(6, 1, 0, 0);
+            read_target(device, list, &t)
+        });
+        wait(&f, 1);
+        drop(first);
+        drawn_back.pixels().len()
+    });
+    same("the drawn picture's size", &results);
+}
+
 #[test]
 fn a_scope_interrupted_by_copies_keeps_every_pixel_drawn_before_and_after() {
     const SIZE: (u32, u32) = (16, 16);

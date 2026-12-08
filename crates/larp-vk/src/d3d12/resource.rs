@@ -474,11 +474,13 @@ impl Resource {
         let fresh = heap.first_use(offset, needs.size);
         let zeroed = (heap.desc.Flags & D3D12_HEAP_FLAG_CREATE_NOT_ZEROED).0 == 0;
         let made = Self::texture(device, &plan, image, Place::Placed { heap });
-        // Memory another resource used may be in use still: left to the
-        // first list that touches the texture, as D3D12 leaves an aliased
-        // texture's contents to the title.
+        // Memory another resource used may be in use still: started after
+        // all the work submitted before, its contents left as they are, as
+        // D3D12 leaves an aliased texture's contents to the title.
         if fresh {
             made.start(zeroed && !targets);
+        } else if let Some(image) = &made.image {
+            device.core.init_aliased_image(image.clone());
         }
         Ok(made)
     }
