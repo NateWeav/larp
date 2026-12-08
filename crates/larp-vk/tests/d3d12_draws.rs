@@ -4263,3 +4263,204 @@ fn a_target_the_pixel_shader_does_not_write_keeps_its_contents() {
         "the target the shader has no output for"
     );
 }
+// ---------------------------------------------------------------------
+// Resolves.
+
+/// What a resolve test draws into and resolves.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Resolved {
+    /// `R32_FLOAT` colour.
+    Float,
+    /// `R32_UINT` colour.
+    Uint,
+    /// `R32_TYPELESS` drawn as `D32_FLOAT` depth, resolved as
+    /// `R32_FLOAT` (D3D12 resolves no depth or stencil format, and no
+    /// stencil at all).
+    Depth,
+}
+
+/// Writes 7 to an integer target.
+fn seven_ps() -> Code {
+    Code {
+        hlsl: hlsl(
+            "uint main(float4 p : SV_Position) : SV_Target { return 7; }",
+            "ps_5_1",
+        ),
+        spirv: wgsl(
+            "@fragment fn main() -> @location(0) u32 { return 7u; }",
+            &[],
+        ),
+    }
+}
+
+/// A 4-sample 16 by 16 texture of `what`, cleared (colour 0.75 or 3,
+/// depth 1), with a triangle drawn over its upper left half (colour 0.25
+/// or 7, depth 0.25), so the pixels its edge crosses hold samples of both;
+/// resolved with `mode` to a single-sampled texture at `at` (`rect` of
+/// the source); the destination's bytes.
+fn resolved(
+    host: Host,
+    device: &ID3D12Device,
+    what: Resolved,
+    mode: D3D12_RESOLVE_MODE,
+    at: (u32, u32),
+    rect: Option<windows::Win32::Foundation::RECT>,
+) -> Vec<u8> {
+    const SIZE: (u32, u32) = (16, 16);
+    let vs = colored_vs();
+    let (ps, ps_uint) = (colored_ps(), seven_ps());
+    let depthy = what == Resolved::Depth;
+    let (resource_format, view_format) = match what {
+        Resolved::Float => (DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_FLOAT),
+        Resolved::Uint => (DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32_UINT),
+        Resolved::Depth => (DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32_FLOAT),
+    };
+    let rs = ia_root(device);
+    let pso = Pso {
+        vs: Some(&vs),
+        ps: (!depthy).then_some(if what == Resolved::Uint {
+            &ps_uint
+        } else {
+            &ps
+        }),
+        input: colored_input(),
+        targets: if depthy {
+            vec![]
+        } else {
+            vec![resource_format]
+        },
+        dsv: if depthy {
+            DXGI_FORMAT_D32_FLOAT
+        } else {
+            DXGI_FORMAT_UNKNOWN
+        },
+        samples: 4,
+        depth: if depthy {
+            depth_state(Some(D3D12_COMPARISON_FUNC_ALWAYS), true, None, false)
+        } else {
+            D3D12_DEPTH_STENCIL_DESC1::default()
+        },
+        ..Default::default()
+    }
+    .make(device, host, &rs)
+    .expect("a pipeline");
+    let flags = if depthy {
+        D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
+    } else {
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
+    };
+    let ms_state = if depthy {
+        D3D12_RESOURCE_STATE_DEPTH_WRITE
+    } else {
+        D3D12_RESOURCE_STATE_RENDER_TARGET
+    };
+    let ms = texture(device, resource_format, SIZE, 4, flags, ms_state);
+    let one = texture(
+        device,
+        resource_format,
+        SIZE,
+        1,
+        flags,
+        D3D12_RESOURCE_STATE_RESOLVE_DEST,
+    );
+    let (_vb, vb) = vertices(
+        device,
+        &tri(
+            (-1.0, 1.0),
+            (0.9, 1.0),
+            (-1.0, -0.7),
+            0.25,
+            [0.25, 0.0, 0.0, 1.0],
+        ),
+    );
+    let views = (!depthy).then(|| rtvs(device, &[&ms]));
+    let ds = depthy.then(|| {
+        let heap = cpu_heap(device, D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1);
+        let h = cpu_at(device, &heap, D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 0);
+        let desc = D3D12_DEPTH_STENCIL_VIEW_DESC {
+            Format: DXGI_FORMAT_D32_FLOAT,
+            ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2DMS,
+            ..Default::default()
+        };
+        // SAFETY: live objects; the handle is in the heap.
+        unsafe { device.CreateDepthStencilView(&ms, Some(&desc), h) };
+        (heap, h)
+    });
+    let back = drawn(device, |list| unsafe {
+        let l1: ID3D12GraphicsCommandList1 = list.cast().expect("list 1");
+        match (&views, &ds) {
+            (Some(v), _) => {
+                if what == Resolved::Uint {
+                    list.ClearRenderTargetView(v.handles[0], &[3.0, 0.0, 0.0, 0.0], None);
+                } else {
+                    list.ClearRenderTargetView(v.handles[0], &[0.75, 0.0, 0.0, 0.0], None);
+                }
+                list.OMSetRenderTargets(1, Some(&v.handles[0]), false, None);
+            }
+            (_, Some((_, h))) => {
+                list.ClearDepthStencilView(*h, D3D12_CLEAR_FLAG_DEPTH, 1.0, 0, None);
+                list.OMSetRenderTargets(0, None, false, Some(h));
+            }
+            _ => unreachable!(),
+        }
+        list.SetGraphicsRootSignature(&rs);
+        list.SetPipelineState(&pso);
+        whole(list, SIZE);
+        ia(list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, &vb);
+        list.DrawInstanced(3, 1, 0, 0);
+        barrier(list, &ms, ms_state, D3D12_RESOURCE_STATE_RESOLVE_SOURCE);
+        let rect = rect.as_ref().map(std::ptr::from_ref);
+        l1.ResolveSubresourceRegion(&one, 0, at.0, at.1, &ms, 0, rect, view_format, mode);
+        barrier(
+            list,
+            &one,
+            D3D12_RESOURCE_STATE_RESOLVE_DEST,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+        );
+        ReadBack::record(device, list, &one)
+    });
+    back.pixels()
+}
+
+/// Resolves of colour and depth with the modes Vulkan's resolves make,
+/// whole and of a region (colour: to another place), read back alike. Before, an average of depth took sample zero's depth where
+/// D3D12 averages. A min or max of colour (which D3D12 on the card this
+/// was written on makes) is not made here: Vulkan resolves colour by
+/// average alone, and the resolve is dropped as an error of the list.
+#[test]
+fn resolves_of_colour_and_depth_match() {
+    let region = windows::Win32::Foundation::RECT {
+        left: 2,
+        top: 3,
+        right: 12,
+        bottom: 11,
+    };
+    let cases = [
+        (Resolved::Float, D3D12_RESOLVE_MODE_AVERAGE, (0, 0), None),
+        (
+            Resolved::Float,
+            D3D12_RESOLVE_MODE_AVERAGE,
+            (4, 1),
+            Some(region),
+        ),
+        (Resolved::Depth, D3D12_RESOLVE_MODE_AVERAGE, (0, 0), None),
+        (Resolved::Depth, D3D12_RESOLVE_MODE_MIN, (0, 0), None),
+        (Resolved::Depth, D3D12_RESOLVE_MODE_MAX, (0, 0), None),
+        (
+            Resolved::Depth,
+            D3D12_RESOLVE_MODE_MAX,
+            (2, 3),
+            Some(region),
+        ),
+    ];
+    for (what, mode, at, rect) in cases {
+        let results = run(|host, device| resolved(host, device, what, mode, at, rect));
+        let name = format!("{what:?} resolved by mode {} to {at:?}", mode.0);
+        let Some(bytes) = same(&name, &results) else {
+            continue;
+        };
+        // Something was resolved: the edge's pixels are neither value.
+        let distinct: std::collections::BTreeSet<&[u8]> = bytes.chunks(4).collect();
+        assert!(distinct.len() > 1, "{name}: one value");
+    }
+}

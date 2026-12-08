@@ -1236,7 +1236,11 @@ impl List {
 
     /// `ResolveSubresource` and `ResolveSubresourceRegion`: a colour
     /// average by `vkCmdResolveImage` where both images have one format,
-    /// else through a render pass's resolve (in place only).
+    /// else through a render pass's resolve (in place only): depth by
+    /// average, min or max, stencil by min or max, of the modes the device
+    /// has; an integer's or stencil's average by sample zero; `DECOMPRESS`
+    /// as a copy. A min or max of colour, which Vulkan's resolves do not
+    /// make, is dropped (an error of the list).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn resolve(
         &self,
@@ -1329,34 +1333,58 @@ impl List {
             });
             return;
         }
+        if mode == D3D12_RESOLVE_MODE_DECOMPRESS {
+            return self.decompress(&d, dsub, at, &s, ssub, r, (width, height));
+        }
         // Through a render pass: in place, of the modes the device has.
         if at != (r.left as u32, r.top as u32) || r.left < 0 || r.top < 0 {
             return self.fail_texture("a resolve to another place of a depth or integer texture");
         }
-        let limits = &self.device.textures.limits;
-        let vk_mode = match mode {
-            D3D12_RESOLVE_MODE_MIN => vk::ResolveModeFlags::MIN,
-            D3D12_RESOLVE_MODE_MAX => vk::ResolveModeFlags::MAX,
-            D3D12_RESOLVE_MODE_AVERAGE if depth || integer => vk::ResolveModeFlags::SAMPLE_ZERO,
-            D3D12_RESOLVE_MODE_AVERAGE => vk::ResolveModeFlags::AVERAGE,
-            _ => return self.fail_texture("a resolve mode other than average, min and max"),
-        };
         let aspect = if depth {
             s.plane_aspect(sp)
         } else {
             vk::ImageAspectFlags::COLOR
         };
-        if depth {
-            let modes = if aspect == vk::ImageAspectFlags::STENCIL {
-                limits.stencil_resolve_modes
-            } else {
-                limits.depth_resolve_modes
-            };
-            if !modes.contains(vk_mode) {
-                return self.fail_texture("a depth resolve mode the device has not");
+        let limits = &self.device.textures.limits;
+        let modes = match aspect {
+            vk::ImageAspectFlags::STENCIL => limits.stencil_resolve_modes,
+            vk::ImageAspectFlags::DEPTH => limits.depth_resolve_modes,
+            // A colour attachment resolves floats by average and integers
+            // by sample zero, nothing else
+            // (VUID-VkRenderingAttachmentInfo-imageView-06129, -06130).
+            _ if integer => vk::ResolveModeFlags::SAMPLE_ZERO,
+            _ => vk::ResolveModeFlags::AVERAGE,
+        };
+        let vk_mode = match mode {
+            D3D12_RESOLVE_MODE_MIN => vk::ResolveModeFlags::MIN,
+            D3D12_RESOLVE_MODE_MAX => vk::ResolveModeFlags::MAX,
+            // D3D12 averages depth; stencil and integers it does not
+            // average (sample zero's is taken).
+            D3D12_RESOLVE_MODE_AVERAGE
+                if aspect == vk::ImageAspectFlags::DEPTH
+                    && modes.contains(vk::ResolveModeFlags::AVERAGE) =>
+            {
+                vk::ResolveModeFlags::AVERAGE
             }
-        } else if integer && vk_mode != vk::ResolveModeFlags::SAMPLE_ZERO {
-            return self.fail_texture("a min or max resolve of an integer colour texture");
+            D3D12_RESOLVE_MODE_AVERAGE if aspect == vk::ImageAspectFlags::DEPTH => {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    tracing::warn!(
+                        "d3d12 on vulkan: an average resolve of depth on a device that does not                          average depth: sample zero's is taken (said once)"
+                    )
+                });
+                vk::ResolveModeFlags::SAMPLE_ZERO
+            }
+            D3D12_RESOLVE_MODE_AVERAGE if depth || integer => vk::ResolveModeFlags::SAMPLE_ZERO,
+            D3D12_RESOLVE_MODE_AVERAGE => vk::ResolveModeFlags::AVERAGE,
+            _ => return self.fail_texture("a resolve mode other than average, min and max"),
+        };
+        if !modes.contains(vk_mode) {
+            return self.fail_texture(if depth {
+                "a depth or stencil resolve mode the device has not"
+            } else {
+                "a min or max resolve of a colour texture (Vulkan resolves colour by average)"
+            });
         }
         let _ = dp;
         let shared = &self.device.textures;
@@ -1452,6 +1480,70 @@ impl List {
                 device.cmd_begin_rendering(command, &info);
                 device.cmd_end_rendering(command);
             }
+            layout::record_moves(device, command, &s, &sa);
+            layout::record_moves(device, command, &d, &da);
+            t.tracker.wrote(&d, &[du], &da);
+        });
+    }
+
+    /// `D3D12_RESOLVE_MODE_DECOMPRESS`: a multisampled subresource's
+    /// samples as they are. In place, nothing to do (Vulkan keeps no
+    /// compression a title sees); to another subresource of as many
+    /// samples, a copy of the region.
+    #[allow(clippy::too_many_arguments)]
+    fn decompress(
+        &self,
+        d: &Arc<Image>,
+        dsub: u32,
+        at: (u32, u32),
+        s: &Arc<Image>,
+        ssub: u32,
+        r: RECT,
+        (width, height): (u32, u32),
+    ) {
+        if Arc::ptr_eq(d, s) && dsub == ssub && at == (r.left as u32, r.top as u32) {
+            return;
+        }
+        if d.samples != s.samples || r.left < 0 || r.top < 0 {
+            return self.fail_texture("a decompressing resolve between unlike textures");
+        }
+        let (dm, dl, dp) = d.split(dsub);
+        let (sm, sl, sp) = s.split(ssub);
+        let layers = |aspect, mip, layer| vk::ImageSubresourceLayers {
+            aspect_mask: aspect,
+            mip_level: mip,
+            base_array_layer: layer,
+            layer_count: 1,
+        };
+        let region = vk::ImageCopy {
+            src_subresource: layers(s.plane_aspect(sp), sm, sl),
+            src_offset: vk::Offset3D {
+                x: r.left,
+                y: r.top,
+                z: 0,
+            },
+            dst_subresource: layers(d.plane_aspect(dp), dm, dl),
+            dst_offset: vk::Offset3D {
+                x: at.0 as i32,
+                y: at.1 as i32,
+                z: 0,
+            },
+            extent: vk::Extent3D {
+                width,
+                height,
+                depth: 1,
+            },
+        };
+        let (su, du) = (s.unit(ssub), d.unit(dsub));
+        let (s, d) = (s.clone(), d.clone());
+        self.with_textures(End::Resolve, |device, command, _, t| {
+            let (sl, sb, sa) = t.tracker.ensure(&s, &[su], Use::CopySource);
+            let (dl, db, da) = t.tracker.ensure(&d, &[du], Use::CopyDest);
+            layout::record_moves(device, command, &s, &sb);
+            layout::record_moves(device, command, &d, &db);
+            // SAFETY: recording; both images live, of as many samples, the
+            // region inside both, each in the layout named.
+            unsafe { device.cmd_copy_image(command, s.raw, sl, d.raw, dl, &[region]) };
             layout::record_moves(device, command, &s, &sa);
             layout::record_moves(device, command, &d, &da);
             t.tracker.wrote(&d, &[du], &da);
