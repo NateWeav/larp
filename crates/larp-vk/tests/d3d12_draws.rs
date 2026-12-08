@@ -3261,3 +3261,155 @@ fn a_draw_after_the_optimised_link_lands_binds_it_when_only_the_viewport_changed
         );
     });
 }
+
+// ---------------------------------------------------------------------
+// Border colours and targets without alpha.
+
+/// A sampler of `BORDER` addressing whose border colour is none of
+/// Vulkan's three: texels sampled outside [0, 1] are that colour, on
+/// D3D12 and here where the device keeps colours of their own.
+#[test]
+fn a_sampler_s_own_border_colour_is_sampled_outside_the_texture() {
+    const SIZE: (u32, u32) = (8, 8);
+    let vs = colored_vs();
+    let ps = sampling_ps(true);
+    let texels: [u32; 16] = std::array::from_fn(|i| 0xff00_0000 | (i as u32 * 0x0011_0d07));
+    let border = [0.25f32, 0.5, 0.75, 1.0];
+    let results = run(|host, device| {
+        let srv = [one(D3D12_DESCRIPTOR_RANGE_TYPE_SRV)];
+        let smp = [one(D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER)];
+        let flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+        let rs = root_signature(device, &[pixel_table(&srv), pixel_table(&smp)], &[], flags);
+        let pso = Pso {
+            vs: Some(&vs),
+            ps: Some(&ps),
+            input: colored_input(),
+            ..Default::default()
+        }
+        .make(device, host, &rs)
+        .expect("a pipeline");
+        let t = render_target(device, DXGI_FORMAT_R8G8B8A8_UNORM, SIZE, 1);
+        let views = rtvs(device, &[&t]);
+        let (_vb, vb) = vertices(device, &quad(-1.0, 1.0, 1.0, -1.0, 0.5, WHITE));
+        let views_heap = view_heap(device, host, 4).expect("a view heap");
+        // SAFETY: plain object creation.
+        let samplers: ID3D12DescriptorHeap = unsafe {
+            device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+                NumDescriptors: 1,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            })
+        }
+        .expect("a sampler heap");
+        let (_alloc, list) = list(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+        let (tex, _up) = uploaded_texture(device, &list, &texels);
+        let sampler = D3D12_SAMPLER_DESC {
+            AddressU: D3D12_TEXTURE_ADDRESS_MODE_BORDER,
+            AddressV: D3D12_TEXTURE_ADDRESS_MODE_BORDER,
+            AddressW: D3D12_TEXTURE_ADDRESS_MODE_BORDER,
+            BorderColor: border,
+            ..point_sampler()
+        };
+        // SAFETY: live objects; the handles lie in their heaps.
+        let back = unsafe {
+            device.CreateShaderResourceView(
+                &tex,
+                None,
+                cpu_at(
+                    device,
+                    &views_heap,
+                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    0,
+                ),
+            );
+            device.CreateSampler(
+                &sampler,
+                cpu_at(device, &samplers, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, 0),
+            );
+            clear(&list, &views, CLEAR);
+            list.SetDescriptorHeaps(&[Some(views_heap.clone()), Some(samplers.clone())]);
+            whole(&list, SIZE);
+            ia(&list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, &vb);
+            list.OMSetRenderTargets(1, Some(&views.handles[0]), false, None);
+            list.SetGraphicsRootSignature(&rs);
+            list.SetPipelineState(&pso);
+            list.SetGraphicsRootDescriptorTable(0, gpu_handle(device, &views_heap, 0));
+            list.SetGraphicsRootDescriptorTable(1, samplers.GetGPUDescriptorHandleForHeapStart());
+            list.DrawInstanced(6, 1, 0, 0);
+            read_target(device, &list, &t)
+        };
+        execute(device, &list);
+        back.pixels()
+    });
+    let Some(image) = same("sampled with a border colour", &results) else {
+        return;
+    };
+    assert_eq!(px(&image, 8, 0, 0), texels[0].to_le_bytes(), "inside");
+    let edge = px(&image, 8, 7, 7);
+    assert_ne!(
+        edge,
+        [0, 0, 0, 0],
+        "the border is the sampler's, not transparent black"
+    );
+    for (got, want) in edge.iter().zip(border) {
+        assert!(
+            (f32::from(*got) - want * 255.0).abs() <= 1.0,
+            "the border colour: {edge:?}"
+        );
+    }
+}
+
+/// A `B8G8R8X8_UNORM` target has no alpha: D3D12 blends with its
+/// destination alpha 1, whatever a clear gave for alpha. Ours is a
+/// `B8G8R8A8` image whose alpha byte the clear wrote as 0.
+#[test]
+fn destination_alpha_of_a_target_without_alpha_is_one_when_blending() {
+    const SIZE: (u32, u32) = (4, 4);
+    let (vs, ps) = (colored_vs(), colored_ps());
+    let results = run(|host, device| {
+        let rs = ia_root(device);
+        let mut blend = no_blend();
+        blend.RenderTarget[0] = blend_target(
+            true,
+            D3D12_BLEND_DEST_ALPHA,
+            D3D12_BLEND_INV_DEST_ALPHA,
+            D3D12_COLOR_WRITE_ENABLE_ALL,
+        );
+        let pso = Pso {
+            vs: Some(&vs),
+            ps: Some(&ps),
+            input: colored_input(),
+            targets: vec![DXGI_FORMAT_B8G8R8X8_UNORM],
+            blend,
+            ..Default::default()
+        }
+        .make(device, host, &rs)
+        .expect("a pipeline");
+        let t = render_target(device, DXGI_FORMAT_B8G8R8X8_UNORM, SIZE, 1);
+        let views = rtvs(device, &[&t]);
+        // Red over a clear of blue with alpha 0, on the left half.
+        let (_vb, vb) = vertices(device, &quad(-1.0, 1.0, 0.0, -1.0, 0.5, RED));
+        // SAFETY: live objects.
+        let back = drawn(device, |list| unsafe {
+            clear(list, &views, [0.0, 0.0, 1.0, 0.0]);
+            list.SetGraphicsRootSignature(&rs);
+            list.SetPipelineState(&pso);
+            whole(list, SIZE);
+            ia(list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, &vb);
+            list.OMSetRenderTargets(1, Some(&views.handles[0]), false, None);
+            list.DrawInstanced(6, 1, 0, 0);
+            read_target(device, list, &t)
+        });
+        // The X byte is undefined: blue, green, red only.
+        back.pixels()
+            .chunks_exact(4)
+            .map(|p| [p[0], p[1], p[2]])
+            .collect::<Vec<_>>()
+    });
+    let Some(image) = same("blended over a target without alpha", &results) else {
+        return;
+    };
+    assert_eq!(image[0], [0, 0, 255], "the source, at destination alpha 1");
+    assert_eq!(image[3], [255, 0, 0], "the clear where nothing was drawn");
+}
