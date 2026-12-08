@@ -1058,6 +1058,216 @@ fn barrier(
     };
 }
 
+/// A build a list was asked for and has not written into its command
+/// buffer yet ([`Builds`]).
+struct Pending {
+    inputs: Inputs,
+    src: vk::AccelerationStructureKHR,
+    dst: vk::AccelerationStructureKHR,
+    scratch: u64,
+    /// The bytes it writes (destination, scratch) and reads (an update's
+    /// source), by address and length, for [`Builds::meets`].
+    writes: [(u64, u64); 2],
+    reads: Option<(u64, u64)>,
+    /// Where its compacted size goes: buffer and offset, one per
+    /// post-build description.
+    posts: Vec<(vk::Buffer, u64)>,
+}
+
+/// The builds a list was asked for since its last command of another
+/// kind, written into its command buffer together, as one
+/// `vkCmdBuildAccelerationStructuresKHR` call, when the next command of
+/// any other kind comes or the list closes ([`List::with_open`]).
+///
+/// D3D12 runs builds with no barrier between them as it likes, in any
+/// order and overlapping, and its drivers build them as one batch; one
+/// Vulkan call a build has each call run on its own, the card mostly idle
+/// through the small builds' phases. Builds that D3D12 lets overlap are
+/// those Vulkan lets share a call, but for one rule: no build's writes may
+/// meet another's reads or writes (VUID-vkCmdBuildAccelerationStructuresKHR-
+/// dstAccelerationStructure-03702 and on). D3D12 makes such builds a race,
+/// a title's error; a build that meets one waiting starts a new call, so
+/// that each call stays valid. The compacted sizes asked for with the
+/// builds are written after them all, with one barrier before and one copy
+/// of the query results a size, between the two barriers the copies need.
+/// The batching of builds as vkd3d-proton does it.
+#[derive(Default)]
+pub(crate) struct Builds {
+    pending: Vec<Pending>,
+}
+
+/// Whether two byte ranges (address, length) share a byte.
+fn meet(a: (u64, u64), b: (u64, u64)) -> bool {
+    a.1 != 0 && b.1 != 0 && a.0 < b.0.saturating_add(b.1) && b.0 < a.0.saturating_add(a.1)
+}
+
+impl Builds {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.pending.is_empty()
+    }
+
+    /// Forgets the builds (a list reset).
+    pub(crate) fn clear(&mut self) {
+        self.pending.clear();
+    }
+
+    /// Whether `p`'s writes meet any waiting build's reads or writes, or
+    /// its reads any waiting build's writes.
+    fn meets(&self, p: &Pending) -> bool {
+        self.pending.iter().any(|q| {
+            p.writes.iter().any(|&w| q.writes.iter().any(|&v| meet(w, v)) || q.reads.is_some_and(|r| meet(w, r)))
+                || p.reads.is_some_and(|r| q.writes.iter().any(|&v| meet(r, v)))
+        })
+    }
+
+    /// Writes the waiting builds into `command`, then their compacted
+    /// sizes; `Err` where the queries for the sizes could not be had (the
+    /// builds are written).
+    pub(crate) fn flush(
+        &mut self,
+        rt: &Raytracing,
+        device: &ash::Device,
+        command: vk::CommandBuffer,
+        pool: &Pool,
+    ) -> Result<(), HRESULT> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let pending = std::mem::take(&mut self.pending);
+        let infos: Vec<vk::AccelerationStructureBuildGeometryInfoKHR<'_>> = pending
+            .iter()
+            .map(|p| {
+                p.inputs
+                    .info()
+                    .src_acceleration_structure(p.src)
+                    .dst_acceleration_structure(p.dst)
+                    .scratch_data(vk::DeviceOrHostAddressKHR {
+                        device_address: p.scratch,
+                    })
+            })
+            .collect();
+        let ranges: Vec<&[vk::AccelerationStructureBuildRangeInfoKHR]> =
+            pending.iter().map(|p| p.inputs.ranges.as_slice()).collect();
+        // SAFETY: recording outside a rendering scope (the caller's); the
+        // structures live (kept until their buffers go), no build's writes
+        // meet another's reads or writes ([`Builds::meets`]), the inputs
+        // and scratch the title's, by address, live until the list has run
+        // (its promise to D3D12).
+        unsafe { rt.ext.cmd_build_acceleration_structures(command, &infos, &ranges) };
+        let posts: Vec<(vk::AccelerationStructureKHR, vk::Buffer, u64)> = pending
+            .iter()
+            .flat_map(|p| p.posts.iter().map(move |&(b, o)| (p.dst, b, o)))
+            .collect();
+        if posts.is_empty() {
+            return Ok(());
+        }
+        use vk::{AccessFlags2 as A, PipelineStageFlags2 as S};
+        // The builds' results before their sizes are read (D3D12 writes
+        // post-build information as part of the build).
+        barrier(
+            device,
+            command,
+            (S::ACCELERATION_STRUCTURE_BUILD_KHR, A::ACCELERATION_STRUCTURE_WRITE_KHR),
+            (S::ACCELERATION_STRUCTURE_BUILD_KHR, A::ACCELERATION_STRUCTURE_READ_KHR),
+        );
+        let raws: Vec<_> = posts.iter().map(|p| p.0).collect();
+        let places: Vec<_> = posts.iter().map(|p| (p.1, p.2)).collect();
+        write_sizes(rt, device, command, pool, &raws, &places)
+    }
+}
+
+/// Writes the compacted sizes of `raws`, built, each into its place
+/// (buffer and offset, on 8 bytes) in `command`: one query a structure,
+/// copied as one run where the places follow each other in one buffer.
+fn write_sizes(
+    rt: &Raytracing,
+    device: &ash::Device,
+    command: vk::CommandBuffer,
+    pool: &Pool,
+    raws: &[vk::AccelerationStructureKHR],
+    places: &[(vk::Buffer, u64)],
+) -> Result<(), HRESULT> {
+    let n = raws.len() as u32;
+    let (queries, first) = pool.rt.lock().unwrap_or_else(|e| e.into_inner()).take(&rt.core, n)?;
+    use vk::{AccessFlags2 as A, PipelineStageFlags2 as S};
+    // SAFETY: recording on a graphics or compute family (`of`); the pool is
+    // the allocator's, kept until its reset; the structures are built (the
+    // caller's barrier, or the title's after its build); the places lie in
+    // live buffers, on 8 bytes.
+    unsafe {
+        device.cmd_reset_query_pool(command, queries, first, n);
+        rt.ext.cmd_write_acceleration_structures_properties(
+            command,
+            raws,
+            vk::QueryType::ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR,
+            queries,
+            first,
+        );
+        // The copy is a transfer, which the title's barriers around its
+        // build do not name: it waits for all earlier work, all later work
+        // waits for it.
+        barrier(device, command, (S::ALL_COMMANDS, A::MEMORY_WRITE), (S::COPY, A::TRANSFER_WRITE));
+        for (start, len) in runs(places) {
+            let (buffer, offset) = places[start];
+            device.cmd_copy_query_pool_results(
+                command,
+                queries,
+                first + start as u32,
+                len as u32,
+                buffer,
+                offset,
+                8,
+                vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
+            );
+        }
+        barrier(
+            device,
+            command,
+            (S::COPY, A::TRANSFER_WRITE),
+            (S::ALL_COMMANDS, A::MEMORY_READ | A::MEMORY_WRITE),
+        );
+    }
+    Ok(())
+}
+
+/// Where `desc` has the compacted sizes of `n` structures written: the
+/// buffer and offset of its destination. `None` (said once) for
+/// information other than `COMPACTED_SIZE`; `Err` (logged) for a
+/// destination in no buffer or off 8 bytes.
+fn size_place(
+    rt: &Raytracing,
+    desc: &D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC,
+    n: usize,
+) -> Result<Option<(vk::Buffer, u64)>, HRESULT> {
+    if desc.InfoType != D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE {
+        said_once(
+            "post-build information other than COMPACTED_SIZE refused",
+            "CURRENT_SIZE and SERIALIZATION need VK_KHR_ray_tracing_maintenance1; TOOLS_VISUALIZATION has no Vulkan counterpart",
+        );
+        return Ok(None);
+    }
+    addresses::find(&rt.core.vk, desc.DestBuffer, 8 * n as u64)
+        .filter(|_| desc.DestBuffer.is_multiple_of(8))
+        .map(Some)
+        .ok_or_else(|| {
+            tracing::error!(at = desc.DestBuffer, "d3d12 on vulkan: post-build information to no buffer: dropped");
+            E_INVALIDARG
+        })
+}
+
+/// The runs of `places` that follow each other 8 bytes apart in one buffer,
+/// as (first index, length).
+fn runs(places: &[(vk::Buffer, u64)]) -> Vec<(usize, usize)> {
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for (k, &(buffer, offset)) in places.iter().enumerate() {
+        match runs.last_mut() {
+            Some((start, len)) if places[*start].0 == buffer && places[*start].1 + 8 * *len as u64 == offset => *len += 1,
+            _ => runs.push((k, 1)),
+        }
+    }
+    runs
+}
+
 impl List {
     /// `BuildRaytracingAccelerationStructure`.
     pub(crate) fn build_structure(
@@ -1102,66 +1312,67 @@ impl List {
             if scratch == 0 {
                 return Err("no scratch".to_owned());
             }
-            Ok((inputs, src, dst, scratch.next_multiple_of(rt.scratch_align)))
+            let scratch = scratch.next_multiple_of(rt.scratch_align);
+            let scratch_size = if inputs.update {
+                sizes.update_scratch_size
+            } else {
+                sizes.build_scratch_size
+            };
+            let src_at = desc.SourceAccelerationStructureData;
+            let reads = src
+                .filter(|_| src_at != 0 && src_at != dst_at)
+                .map(|s| (src_at, s.size));
+            Ok(Pending {
+                src: src.map_or(vk::AccelerationStructureKHR::null(), |s| s.raw),
+                dst: dst.raw,
+                scratch,
+                writes: [(dst_at, dst.size), (scratch, scratch_size)],
+                reads,
+                posts: Vec::new(),
+                inputs,
+            })
+            .map(|p| (p, dst))
         })();
-        let (inputs, src, dst, scratch) = match made {
+        let (mut pending, dst) = match made {
             Ok(m) => m,
             Err(why) => {
                 tracing::error!(why, "d3d12 on vulkan: a structure build dropped");
                 return self.fail(E_INVALIDARG);
             }
         };
+        // Where its compacted sizes go; a description naming no buffer
+        // fails the list, the build stays.
+        for post in posts {
+            match size_place(rt, post, 1) {
+                Ok(Some(place)) => pending.posts.push(place),
+                Ok(None) => {}
+                Err(e) => self.fail(e),
+            }
+        }
         let mut recorded = false;
+        let mut failed = None;
         let top = desc.Inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
         let dst_at = desc.DestAccelerationStructureData;
-        self.record_open(End::RayTracing, |o| {
-            let command = o.command;
+        self.record_build(|o, builds| {
             if let Some(r) = o.crumbs.as_mut() {
                 r.build(dst_at);
             }
-            let info = inputs
-                .info()
-                .src_acceleration_structure(
-                    src.map_or(vk::AccelerationStructureKHR::null(), |s| s.raw),
-                )
-                .dst_acceleration_structure(dst.raw)
-                .scratch_data(vk::DeviceOrHostAddressKHR {
-                    device_address: scratch,
-                });
-            // SAFETY: recording; the structures are live (kept until their
-            // buffers go), the inputs and scratch the title's, by address,
-            // live until the list has run (its promise to D3D12).
-            unsafe {
-                rt.ext
-                    .cmd_build_acceleration_structures(command, &[info], &[&inputs.ranges])
-            };
+            // A build that meets one waiting goes in a call of its own,
+            // after (see `Builds`).
+            if builds.meets(&pending) {
+                if let Err(e) = builds.flush(rt, o.device, o.command, o.pool) {
+                    failed = Some(e);
+                }
+            }
+            builds.pending.push(pending);
             recorded = true;
         });
-        if !recorded {
-            return;
+        if let Some(e) = failed {
+            tracing::error!(error = %e, "d3d12 on vulkan: post-build information dropped");
+            self.fail(e);
         }
-        rt.written_as(&dst, Some(top));
-        if !posts.is_empty() {
-            // The build's result before its sizes are read (D3D12 writes
-            // post-build information as part of the build).
-            self.record(End::RayTracing, |device, command, _| {
-                use vk::{AccessFlags2 as A, PipelineStageFlags2 as S};
-                barrier(
-                    device,
-                    command,
-                    (
-                        S::ACCELERATION_STRUCTURE_BUILD_KHR,
-                        A::ACCELERATION_STRUCTURE_WRITE_KHR,
-                    ),
-                    (
-                        S::ACCELERATION_STRUCTURE_BUILD_KHR,
-                        A::ACCELERATION_STRUCTURE_READ_KHR,
-                    ),
-                );
-            });
-            for post in posts {
-                self.post_build(rt, post, &[dst]);
-            }
+        if recorded {
+            rt.written_as(&dst, Some(top));
         }
     }
 
@@ -1195,83 +1406,19 @@ impl List {
         desc: &D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC,
         structures: &[Found],
     ) {
-        if desc.InfoType != D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE {
-            said_once(
-                "post-build information other than COMPACTED_SIZE refused",
-                "CURRENT_SIZE and SERIALIZATION need VK_KHR_ray_tracing_maintenance1; TOOLS_VISUALIZATION has no Vulkan counterpart",
-            );
-            return;
-        }
         if structures.is_empty() {
             return;
         }
-        let n = structures.len() as u32;
-        let bytes = 8 * u64::from(n);
-        let Some((buffer, offset)) = addresses::find(&rt.core.vk, desc.DestBuffer, bytes)
-            .filter(|_| desc.DestBuffer.is_multiple_of(8))
-        else {
-            tracing::error!(
-                at = desc.DestBuffer,
-                "d3d12 on vulkan: post-build information to no buffer: dropped"
-            );
-            return self.fail(E_INVALIDARG);
+        let first = match size_place(rt, desc, structures.len()) {
+            Ok(Some(place)) => place,
+            Ok(None) => return,
+            Err(e) => return self.fail(e),
         };
         let raws: Vec<_> = structures.iter().map(|s| s.raw).collect();
+        let places: Vec<_> = (0..raws.len() as u64).map(|k| (first.0, first.1 + 8 * k)).collect();
         let mut failed = None;
         self.record(End::RayTracing, |device, command, pool: &Pool| {
-            let taken = pool
-                .rt
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take(&rt.core, n);
-            let (queries, first) = match taken {
-                Ok(t) => t,
-                Err(e) => {
-                    failed = Some(e);
-                    return;
-                }
-            };
-            use vk::{AccessFlags2 as A, PipelineStageFlags2 as S};
-            // SAFETY: recording on a graphics or compute family (`of`);
-            // the pool is the allocator's, kept until its reset; the
-            // structures are built (the build before, or the title's
-            // barrier after its build); the destination lies in a live
-            // buffer, on 8 bytes.
-            unsafe {
-                device.cmd_reset_query_pool(command, queries, first, n);
-                rt.ext.cmd_write_acceleration_structures_properties(
-                    command,
-                    &raws,
-                    vk::QueryType::ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR,
-                    queries,
-                    first,
-                );
-                // The copy is a transfer, which the title's barriers around
-                // its build do not name: it waits for all earlier work, all
-                // later work waits for it.
-                barrier(
-                    device,
-                    command,
-                    (S::ALL_COMMANDS, A::MEMORY_WRITE),
-                    (S::COPY, A::TRANSFER_WRITE),
-                );
-                device.cmd_copy_query_pool_results(
-                    command,
-                    queries,
-                    first,
-                    n,
-                    buffer,
-                    offset,
-                    8,
-                    vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
-                );
-                barrier(
-                    device,
-                    command,
-                    (S::COPY, A::TRANSFER_WRITE),
-                    (S::ALL_COMMANDS, A::MEMORY_READ | A::MEMORY_WRITE),
-                );
-            }
+            failed = write_sizes(rt, device, command, pool, &raws, &places).err();
         });
         if let Some(e) = failed {
             tracing::error!(error = %e, "d3d12 on vulkan: post-build information dropped");
@@ -1383,6 +1530,56 @@ pub(crate) fn prebuild(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A waiting build writing `dst` and `scratch` (address, length) and
+    /// reading `src`.
+    fn pending(dst: (u64, u64), scratch: (u64, u64), src: Option<(u64, u64)>) -> Pending {
+        Pending {
+            inputs: Inputs {
+                ty: vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL,
+                flags: vk::BuildAccelerationStructureFlagsKHR::empty(),
+                update: src.is_some(),
+                geometries: Vec::new(),
+                ranges: Vec::new(),
+            },
+            src: vk::AccelerationStructureKHR::null(),
+            dst: vk::AccelerationStructureKHR::null(),
+            scratch: scratch.0,
+            writes: [dst, scratch],
+            reads: src,
+            posts: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn builds_share_a_call_unless_one_writes_what_another_reads_or_writes() {
+        let mut b = Builds::default();
+        b.pending.push(pending((0x1000, 0x100), (0x10_0000, 0x200), None));
+        // Disjoint: shares the call (ranges that only touch do not meet).
+        assert!(!b.meets(&pending((0x1100, 0x100), (0x10_0200, 0x200), None)));
+        // Its destination in the waiting one's.
+        assert!(b.meets(&pending((0x1080, 0x100), (0x20_0000, 0x200), None)));
+        // Its scratch on the waiting one's.
+        assert!(b.meets(&pending((0x2000, 0x100), (0x10_01F0, 0x200), None)));
+        // An update reading what the waiting one writes.
+        assert!(b.meets(&pending((0x3000, 0x100), (0x30_0000, 0x200), Some((0x1000, 0x100)))));
+        // A build writing what a waiting update reads.
+        let mut u = Builds::default();
+        u.pending.push(pending((0x5000, 0x100), (0x50_0000, 0x100), Some((0x6000, 0x100))));
+        assert!(u.meets(&pending((0x6000, 0x80), (0x60_0000, 0x100), None)));
+        // An update in place reads nothing apart from what it writes.
+        assert!(!u.meets(&pending((0x7000, 0x100), (0x70_0000, 0x100), None)));
+        // Nothing of no bytes meets.
+        assert!(!meet((0x1000, 0), (0x1000, 0x100)));
+    }
+
+    #[test]
+    fn compacted_sizes_one_after_another_are_copied_as_one_run() {
+        let (a, b) = (<vk::Buffer as vk::Handle>::from_raw(1), <vk::Buffer as vk::Handle>::from_raw(2));
+        let places = [(a, 0), (a, 8), (a, 16), (b, 24), (b, 32), (a, 24), (a, 40)];
+        assert_eq!(runs(&places), [(0, 3), (3, 2), (5, 1), (6, 1)]);
+        assert!(runs(&[]).is_empty());
+    }
 
     #[test]
     fn build_flags_keep_their_bits_and_lose_perform_update() {

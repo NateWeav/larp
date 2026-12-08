@@ -52,6 +52,7 @@ use crate::d3d12::draw::{End, ScopeCounts, Scopes};
 use crate::d3d12::exclusive::Exclusive;
 use crate::d3d12::object::{Base, device_child, stub};
 use crate::d3d12::query::ListQueryState;
+use crate::d3d12::raytracing::Builds;
 use crate::d3d12::resource::Resource;
 use crate::d3d12::texwork::Textures;
 use crate::d3d12::transient::Transient;
@@ -266,6 +267,8 @@ pub(crate) struct ListState {
     /// The breadcrumbs of the recording ([`crate::d3d12::crumbs`]), where
     /// the device keeps them.
     crumbs: Option<Recorder>,
+    /// Structure builds not yet written ([`Builds`]).
+    builds: Builds,
 }
 
 /// What a queue submits of a closed list.
@@ -573,6 +576,7 @@ impl List {
                 held: Held::default(),
                 queries: ListQueryState::default(),
                 crumbs: None,
+                builds: Builds::default(),
             }),
             closed: Mutex::new(None),
         })
@@ -610,9 +614,17 @@ impl List {
     /// removes the device then; here the call is dropped and `Close` says
     /// so). The one way into the recording state while the list is open:
     /// the binding state's setters and draws come in here directly, every
-    /// other command through [`List::record_open`].
+    /// other command through [`List::record_open`]. Structure builds
+    /// waiting to be written ([`Builds`]) are written first.
     #[inline]
     pub(crate) fn with_open<R>(&self, f: impl FnOnce(&mut Open<'_>) -> R) -> Option<R> {
+        self.open_with(true, |o, _| f(o))
+    }
+
+    /// [`List::with_open`], the waiting builds written first where `flush`
+    /// says, and given to `f`.
+    #[inline]
+    fn open_with<R>(&self, flush: bool, f: impl FnOnce(&mut Open<'_>, &mut Builds) -> R) -> Option<R> {
         let mut s = self.state.lock();
         if !s.open {
             s.error.get_or_insert(E_FAIL);
@@ -627,10 +639,11 @@ impl List {
             held,
             queries,
             crumbs,
+            builds,
             ..
         } = &mut *s;
         let r = current.as_ref().expect("an open list records");
-        Some(f(&mut Open {
+        let mut o = Open {
             device: self.device.core.vk.raw(),
             command: r.command,
             pool: &r.pool,
@@ -642,7 +655,48 @@ impl List {
             error,
             crumbs,
             core: &self.device.core,
-        }))
+        };
+        if flush && !builds.is_empty() {
+            self.flush_builds(builds, o.device, o.command, o.pool, o.error);
+        }
+        Some(f(&mut o, builds))
+    }
+
+    /// Writes the waiting builds into `command` (no rendering scope is
+    /// open while builds wait: a build ends it, and whatever begins one
+    /// comes through [`List::with_open`], which writes them first).
+    #[cold]
+    fn flush_builds(
+        &self,
+        builds: &mut Builds,
+        device: &ash::Device,
+        command: vk::CommandBuffer,
+        pool: &Pool,
+        error: &mut Option<HRESULT>,
+    ) {
+        let Some(rt) = self.device.raytracing.as_ref() else {
+            builds.clear();
+            return;
+        };
+        if let Err(e) = builds.flush(rt, device, command, pool) {
+            tracing::error!(error = %e, "d3d12 on vulkan: post-build information dropped");
+            error.get_or_insert(e);
+        }
+    }
+
+    /// Records a structure build: `f` has the open list, outside any
+    /// rendering scope, and the builds waiting, which it adds to
+    /// ([`Builds`]).
+    pub(crate) fn record_build(&self, f: impl FnOnce(&mut Open<'_>, &mut Builds)) {
+        self.open_with(false, |o, builds| {
+            o.end_scope(End::RayTracing);
+            if o.crumbs.is_some()
+                && let Some(what) = crumb_name(End::RayTracing)
+            {
+                o.mark(what, None);
+            }
+            f(o, builds)
+        });
     }
 
     /// [`List::with_open`] outside any rendering scope (an open one is
@@ -721,6 +775,7 @@ impl List {
         let initial = state.as_ref().and_then(|p| s.held.hold(p));
         s.binder = Binder::new(&s.held, initial);
         s.queries = ListQueryState::default();
+        s.builds.clear();
         if let Some(c) = self.device.core.crumbs.as_ref() {
             let hint = s.crumbs.as_ref().map_or(0, |r| r.hint);
             s.crumbs = Some(c.recorder(hint));
@@ -744,9 +799,14 @@ impl List {
             queries,
             crumbs,
             held,
+            builds,
+            error,
             ..
         } = &mut *s;
         let r = current.as_ref().expect("an open list records");
+        if !builds.is_empty() {
+            self.flush_builds(builds, device, r.command, &r.pool, error);
+        }
         crate::d3d12::draw::end_scope(device, r.command, textures, scopes, End::Close);
         let summary = textures.close();
         queries.close(&self.device.core.vk, r.command);
