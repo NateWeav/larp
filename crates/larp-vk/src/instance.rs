@@ -518,6 +518,7 @@ impl Instance {
             sampler_anisotropy: t(f.sampler_anisotropy),
             independent_blend: t(f.independent_blend),
             multi_draw_indirect: t(f.multi_draw_indirect),
+            draw_indirect_first_instance: t(f.draw_indirect_first_instance),
             draw_indirect_count: t(v12.draw_indirect_count),
             depth_clamp: t(f.depth_clamp),
             depth_bias_clamp: t(f.depth_bias_clamp),

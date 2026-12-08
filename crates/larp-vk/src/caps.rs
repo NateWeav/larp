@@ -260,6 +260,10 @@ pub struct Caps {
     /// (alpha one where the format has none), a write there dropped, as
     /// D3D12 defines them. Off with `LARP_VK_ROBUST=0`.
     pub robust_image_access2: bool,
+    /// `drawIndirectFirstInstance`: an indirect draw's arguments may start
+    /// at an instance other than 0, as D3D12's `StartInstanceLocation`
+    /// does (VUID-VkDrawIndirectCommand-firstInstance-00501 without it).
+    pub draw_indirect_first_instance: bool,
     /// `separateDepthStencilLayouts` (1.2 core, optional): the depth and
     /// stencil planes of a texture in layouts of their own, as D3D12's
     /// barriers on one plane of a depth-stencil texture move them.

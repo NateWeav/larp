@@ -154,6 +154,7 @@ impl Device {
             .sampler_anisotropy(true)
             .independent_blend(true)
             .multi_draw_indirect(true)
+            .draw_indirect_first_instance(c.draw_indirect_first_instance)
             .depth_clamp(true)
             .depth_bias_clamp(true)
             .depth_bounds(c.depth_bounds)
