@@ -889,7 +889,7 @@ impl List {
             // the regions inside both (clamped by the caller; the buffer
             // sized for them), the image in `sl`.
             unsafe {
-                device.cmd_copy_image_to_buffer(command, src.raw, sl, scratch.buffer, &to_buffer)
+                device.cmd_copy_image_to_buffer(command, src.raw, sl, scratch.buffer(), &to_buffer)
             };
             layout::record_moves(device, command, src, &sa);
             let written = [vk::MemoryBarrier2::default()
@@ -908,7 +908,7 @@ impl List {
             layout::record_moves(device, command, dst, &db);
             // SAFETY: as above, from the scratch buffer into `dst` in `dl`.
             unsafe {
-                device.cmd_copy_buffer_to_image(command, scratch.buffer, dst.raw, dl, &to_image)
+                device.cmd_copy_buffer_to_image(command, scratch.buffer(), dst.raw, dl, &to_image)
             };
             layout::record_moves(device, command, dst, &da);
             t.tracker.wrote(dst, dunits, &da);

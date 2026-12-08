@@ -96,16 +96,122 @@ impl Converter {
     }
 }
 
-/// A list's scratch buffer, given back once nothing submitted uses it.
+/// Scratch buffers are made in multiples of this.
+const SCRATCH_STEP: u64 = 64 << 10;
+/// The most bytes of scratch buffers [`ScratchPool`] keeps unused; one
+/// given back past it is freed.
+pub(crate) const SCRATCH_KEPT: u64 = 96 << 20;
+
+/// A scratch buffer and its memory, bound and addressed.
+pub(crate) struct Kept {
+    pub(crate) buffer: vk::Buffer,
+    memory: Memory,
+    address: u64,
+}
+
+impl Kept {
+    fn size(&self) -> u64 {
+        self.memory.size
+    }
+
+    /// Destroys the buffer and frees its memory.
+    ///
+    /// # Safety
+    /// Nothing submitted uses either any more.
+    unsafe fn destroy(self, device: &ash::Device) {
+        // SAFETY: the caller's word; the buffer goes before its memory.
+        unsafe {
+            device.destroy_buffer(self.buffer, None);
+            device.free_memory(self.memory.raw, None);
+        }
+    }
+}
+
+/// The scratch buffers no list holds any more and nothing submitted
+/// uses, for the next copy through one: copies between depth and colour
+/// textures come every frame from many lists, and a buffer made and freed
+/// for each costs an allocation of the card's memory on the recording
+/// thread and a free on the watcher (each some hundreds of microseconds,
+/// hundreds of them a second). At most [`SCRATCH_KEPT`] bytes are kept.
+#[derive(Default)]
+pub struct ScratchPool {
+    idle: std::sync::Mutex<Vec<Kept>>,
+}
+
+impl ScratchPool {
+    fn idle(&self) -> std::sync::MutexGuard<'_, Vec<Kept>> {
+        self.idle.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The smallest kept buffer of at least `size` bytes and at most twice
+    /// that, if any.
+    fn take(&self, size: u64) -> Option<Kept> {
+        let mut idle = self.idle();
+        let best = idle
+            .iter()
+            .enumerate()
+            .filter(|(_, k)| k.size() >= size && k.size() <= size.saturating_mul(2))
+            .min_by_key(|(_, k)| k.size())
+            .map(|(i, _)| i)?;
+        Some(idle.swap_remove(best))
+    }
+
+    /// Keeps `kept` for a later copy, or frees it past [`SCRATCH_KEPT`].
+    ///
+    /// # Safety
+    /// Nothing submitted uses `kept` any more.
+    unsafe fn put(&self, device: &ash::Device, kept: Kept) {
+        let mut idle = self.idle();
+        let held: u64 = idle.iter().map(Kept::size).sum();
+        if held + kept.size() <= SCRATCH_KEPT {
+            idle.push(kept);
+            return;
+        }
+        drop(idle);
+        // SAFETY: the caller's word.
+        unsafe { kept.destroy(device) };
+    }
+
+    /// The bytes and buffers kept.
+    #[cfg(test)]
+    pub(crate) fn held(&self) -> (u64, usize) {
+        let idle = self.idle();
+        (idle.iter().map(Kept::size).sum(), idle.len())
+    }
+
+    /// Frees every buffer kept.
+    ///
+    /// # Safety
+    /// The device is idle.
+    pub(crate) unsafe fn clear(&self, device: &ash::Device) {
+        for kept in std::mem::take(&mut *self.idle()) {
+            // SAFETY: the caller's word.
+            unsafe { kept.destroy(device) };
+        }
+    }
+}
+
+/// A list's scratch buffer, given back to the device's [`ScratchPool`]
+/// once nothing submitted uses it.
 pub struct Scratch {
     core: Arc<Core>,
-    pub(crate) buffer: vk::Buffer,
-    memory: Option<Memory>,
-    address: u64,
+    kept: Option<Kept>,
 }
 
 impl Scratch {
     pub(crate) fn new(core: &Arc<Core>, size: u64) -> Option<Self> {
+        let size = size.max(1).next_multiple_of(SCRATCH_STEP);
+        let kept = match core.scratch.take(size) {
+            Some(k) => k,
+            None => Self::make(core, size)?,
+        };
+        Some(Self {
+            core: core.clone(),
+            kept: Some(kept),
+        })
+    }
+
+    fn make(core: &Core, size: u64) -> Option<Kept> {
         let (buffer, needs) = core.make_buffer(size, false).ok()?;
         let device = core.vk.raw();
         let memory = match core.allocate(needs.size, Kind::Card, needs.memory_type_bits, false) {
@@ -126,25 +232,30 @@ impl Scratch {
         let info = vk::BufferDeviceAddressInfo::default().buffer(buffer);
         // SAFETY: a buffer made for device addresses, bound to memory.
         let address = unsafe { device.get_buffer_device_address(&info) };
-        Some(Self {
-            core: core.clone(),
+        Some(Kept {
             buffer,
-            memory: Some(memory),
+            memory,
             address,
         })
+    }
+
+    pub(crate) fn buffer(&self) -> vk::Buffer {
+        self.kept.as_ref().map_or(vk::Buffer::null(), |k| k.buffer)
+    }
+
+    fn address(&self) -> u64 {
+        self.kept.as_ref().map_or(0, |k| k.address)
     }
 }
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        let buffer = self.buffer;
-        match self.memory.take() {
-            Some(m) => self.core.free_buffer(buffer, m),
-            None => self.core.retire(move |device| {
-                // SAFETY: nothing submitted uses it any more.
-                unsafe { device.destroy_buffer(buffer, None) };
-            }),
-        }
+        let Some(kept) = self.kept.take() else { return };
+        let pool = self.core.scratch.clone();
+        self.core.retire(move |device| {
+            // SAFETY: nothing submitted uses it any more.
+            unsafe { pool.put(device, kept) };
+        });
     }
 }
 
@@ -244,7 +355,7 @@ pub fn copy(
     let words = ((end - start) / 4) as u32;
     let convert = |mode: u32| {
         let mut push = [0u8; 16];
-        push[..8].copy_from_slice(&s.address.to_le_bytes());
+        push[..8].copy_from_slice(&s.address().to_le_bytes());
         push[8..12].copy_from_slice(&words.to_le_bytes());
         push[12..].copy_from_slice(&mode.to_le_bytes());
         // SAFETY: recording outside a rendering scope; the pipeline and
@@ -266,15 +377,19 @@ pub fn copy(
             size: end - start,
         }];
         // SAFETY: recording; both buffers live, the range inside both.
-        unsafe { device.cmd_copy_buffer(command, buffer.buffer, s.buffer, &whole) };
+        unsafe { device.cmd_copy_buffer(command, buffer.buffer, s.buffer(), &whole) };
         barrier(device, command, copy, compute);
         convert(0);
         barrier(device, command, compute, copy);
         // SAFETY: as `raw`, from the scratch buffer.
-        unsafe { device.cmd_copy_buffer_to_image(command, s.buffer, image.raw, layout, &shifted) };
+        unsafe {
+            device.cmd_copy_buffer_to_image(command, s.buffer(), image.raw, layout, &shifted)
+        };
     } else {
         // SAFETY: as `raw`, to the scratch buffer.
-        unsafe { device.cmd_copy_image_to_buffer(command, image.raw, layout, s.buffer, &shifted) };
+        unsafe {
+            device.cmd_copy_image_to_buffer(command, image.raw, layout, s.buffer(), &shifted)
+        };
         barrier(device, command, copy, compute);
         convert(1);
         barrier(device, command, compute, copy);
@@ -294,7 +409,7 @@ pub fn copy(
             }
         }
         // SAFETY: recording; both buffers live, every row inside both.
-        unsafe { device.cmd_copy_buffer(command, s.buffer, buffer.buffer, &rows) };
+        unsafe { device.cmd_copy_buffer(command, s.buffer(), buffer.buffer, &rows) };
     }
     scratch.push(s);
 }
@@ -465,6 +580,59 @@ impl Words {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows_core::Interface;
+
+    /// A scratch buffer given back is taken again by the next copy of a
+    /// size it holds (not more than twice its need), instead of memory
+    /// being allocated for each copy; past what the pool keeps, buffers
+    /// given back are freed.
+    #[test]
+    fn scratch_buffers_given_back_are_reused_and_the_pool_is_bounded() {
+        let device = match crate::d3d12::create_device(&crate::d3d12::Options::default()) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("skipped: {e:#}");
+                return;
+            }
+        };
+        let ours = device
+            .cast_object_ref::<crate::d3d12::device::Device>()
+            .expect("ours");
+        let core = &ours.core;
+        // Whatever the device's creation submitted has run: a buffer given
+        // back goes to the pool at once, not on the watcher.
+        core.vk.wait_idle().expect("idle");
+        let six = 6 << 20;
+        let first = Scratch::new(core, six).expect("a scratch buffer");
+        let buffer = first.buffer();
+        assert_ne!(buffer, vk::Buffer::null());
+        drop(first);
+        assert_eq!(core.scratch.held().1, 1);
+        let again = Scratch::new(core, six - 1000).expect("a scratch buffer");
+        assert_eq!(
+            again.buffer(),
+            buffer,
+            "the buffer given back is taken again"
+        );
+        assert_eq!(core.scratch.held(), (0, 0));
+        // One too small for a request is not taken, nor one more than
+        // twice as large as it.
+        drop(again);
+        let large = Scratch::new(core, six + 1).expect("a scratch buffer");
+        assert_ne!(large.buffer(), buffer);
+        let small = Scratch::new(core, 1 << 20).expect("a scratch buffer");
+        assert_ne!(small.buffer(), buffer);
+        assert_eq!(core.scratch.held().1, 1);
+        drop((large, small));
+        // Past the bound, buffers given back are freed.
+        let many: Vec<Scratch> = (0..=SCRATCH_KEPT / six + 2)
+            .map(|_| Scratch::new(core, six).expect("a scratch buffer"))
+            .collect();
+        drop(many);
+        let (bytes, _) = core.scratch.held();
+        assert!(bytes <= SCRATCH_KEPT, "{bytes} bytes kept");
+        assert!(bytes > SCRATCH_KEPT - six - (8 << 20), "{bytes} bytes kept");
+    }
 
     #[test]
     fn the_conversion_shader_is_whole_spirv_with_its_bound_above_every_id() {

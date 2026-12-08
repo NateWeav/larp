@@ -300,6 +300,9 @@ pub struct Core {
     pub crumbs: Option<Arc<crate::d3d12::crumbs::Crumbs>>,
     /// `LARP_VK_ISOLATE`'s shaders ([`Isolate`]).
     pub isolate: Isolate,
+    /// The scratch buffers of copies through one, kept for reuse
+    /// ([`crate::d3d12::convert24::ScratchPool`]).
+    pub(crate) scratch: Arc<crate::d3d12::convert24::ScratchPool>,
 }
 
 /// A new timeline semaphore at `initial`.
@@ -423,6 +426,7 @@ impl Core {
             aliased: Default::default(),
             crumbs: None,
             isolate: Isolate::from_env(),
+            scratch: Arc::default(),
         };
         let mut families = Vec::new();
         let info = core.buffer_info(1 << 16, false, &mut families);
@@ -1086,6 +1090,9 @@ impl Drop for Core {
                 (d.run)(device);
             }
         }
+        // SAFETY: the device is idle, and every scratch buffer given back
+        // is in the pool now.
+        unsafe { self.scratch.clear(device) };
         if let Some(c) = self.crumbs.take() {
             // SAFETY: the device is idle: no marker is still to be written.
             unsafe { c.destroy(device) };
