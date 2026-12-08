@@ -91,7 +91,8 @@ pub struct EngineOptions {
     /// A run under a capture tool: a scope of its own.
     pub capture: bool,
     /// Threads making optimised links; 0: a quarter of the cores, at
-    /// least one.
+    /// least one; [`NO_OPTIMISERS`]: none, every pipeline stays
+    /// fast-linked.
     pub optimisers: usize,
     pub heap_capacity: HeapCapacity,
     /// Every request makes a pipeline of its own, as a host that compiles
@@ -99,6 +100,9 @@ pub struct EngineOptions {
     /// whose parts are the same share one.
     pub no_link_sharing: bool,
 }
+
+/// [`EngineOptions::optimisers`] for no optimised links at all.
+pub const NO_OPTIMISERS: usize = usize::MAX;
 
 /// Things made once while something holds them, by key: one making for
 /// callers asking at once, a [`Weak`] kept so a thing goes with its last
@@ -567,6 +571,7 @@ impl Engine {
         if mode == LinkMode::FastLink {
             let n = match options.optimisers {
                 0 => (std::thread::available_parallelism().map_or(4, |n| n.get()) / 4).max(1),
+                NO_OPTIMISERS => 0,
                 n => n,
             };
             for i in 0..n {

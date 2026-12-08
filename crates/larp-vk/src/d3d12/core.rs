@@ -301,6 +301,37 @@ fn timeline(vk: &crate::Device, initial: u64) -> std::result::Result<vk::Semapho
     unsafe { vk.raw().create_semaphore(&info, None) }
 }
 
+/// `LARP_VK_OPTIMISERS`: the threads making optimised links, `0` for none
+/// (every pipeline stays fast-linked); unset or not a number: the engine's
+/// own choice. A diagnostic, for measuring what the optimised links cost
+/// the CPU and save the card.
+fn optimisers_asked() -> Option<usize> {
+    optimisers_from(std::env::var("LARP_VK_OPTIMISERS").ok().as_deref())
+}
+
+fn optimisers_from(value: Option<&str>) -> Option<usize> {
+    match value?.trim().parse::<usize>().ok()? {
+        0 => Some(crate::pipeline::engine::NO_OPTIMISERS),
+        n => Some(n.min(64)),
+    }
+}
+
+#[cfg(test)]
+mod optimiser_tests {
+    use super::optimisers_from;
+    use crate::pipeline::engine::NO_OPTIMISERS;
+
+    #[test]
+    fn the_optimisers_asked_for_are_a_count_none_or_the_engines_choice() {
+        assert_eq!(optimisers_from(None), None);
+        assert_eq!(optimisers_from(Some("")), None);
+        assert_eq!(optimisers_from(Some("many")), None);
+        assert_eq!(optimisers_from(Some(" 0 ")), Some(NO_OPTIMISERS));
+        assert_eq!(optimisers_from(Some("1")), Some(1));
+        assert_eq!(optimisers_from(Some("999")), Some(64));
+    }
+}
+
 impl Core {
     pub fn new(
         vk: Arc<crate::Device>,
@@ -312,6 +343,7 @@ impl Core {
             crate::pipeline::EngineOptions {
                 pipelines_dir: options.pipelines_dir.clone(),
                 capture: options.capture,
+                optimisers: optimisers_asked().unwrap_or(engine.optimisers),
                 ..engine.clone()
             },
         )
