@@ -256,6 +256,135 @@ fn dispatches_of_the_shaders_isolate_names_are_counted_and_still_compute() {
     });
 }
 
+/// A command signature of one argument of `kind`, of `stride` bytes.
+fn indirect_signature(
+    device: &ID3D12Device,
+    kind: D3D12_INDIRECT_ARGUMENT_TYPE,
+    stride: u32,
+) -> ID3D12CommandSignature {
+    let argument = D3D12_INDIRECT_ARGUMENT_DESC {
+        Type: kind,
+        ..Default::default()
+    };
+    let mut made: Option<ID3D12CommandSignature> = None;
+    // SAFETY: plain object creation; the description points at a live
+    // argument.
+    unsafe {
+        device.CreateCommandSignature(
+            &D3D12_COMMAND_SIGNATURE_DESC {
+                ByteStride: stride,
+                NumArgumentDescs: 1,
+                pArgumentDescs: &argument,
+                NodeMask: 0,
+            },
+            None::<&ID3D12RootSignature>,
+            &mut made,
+        )
+    }
+    .expect("a command signature");
+    made.expect("a command signature")
+}
+
+/// The draws and dispatches of an `ExecuteIndirect` of a pipeline state
+/// `LARP_VK_ISOLATE` names are isolated as direct ones are: each
+/// `ExecuteIndirect` counted once, and it still draws and computes.
+#[test]
+fn indirect_draws_and_dispatches_of_a_shader_isolate_names_are_isolated() {
+    use d3d12_common::draws::*;
+    let (vs, ps) = (colored_vs(), colored_ps());
+    on_vulkan_alone(|device| {
+        let rs = ia_root(&device);
+        let gfx = Pso {
+            vs: Some(&vs),
+            ps: Some(&ps),
+            input: colored_input(),
+            ..Default::default()
+        }
+        .make(&device, Host::Vulkan, &rs)
+        .expect("a pipeline");
+        // SAFETY: a live object.
+        unsafe {
+            gfx.SetName(&windows_core::HSTRING::from(
+                "vs 00000000000000bb ps 2222222222222222",
+            ))
+        }
+        .expect("named");
+        let crs = root_signature(
+            &device,
+            &[root_view(D3D12_ROOT_PARAMETER_TYPE_UAV, 0, 0)],
+            &[],
+            D3D12_ROOT_SIGNATURE_FLAG_NONE,
+        );
+        let cs = compute_pso(&device, &crs, &iota_spirv(), &[]).expect("a pipeline");
+        // SAFETY: a live object.
+        unsafe { cs.SetName(&windows_core::HSTRING::from("cs 2222222222222222")) }.expect("named");
+        assert!(larp_vk::d3d12::crumbs::set_isolate(
+            &device,
+            "2222222222222222"
+        ));
+        let draws = indirect_signature(&device, D3D12_INDIRECT_ARGUMENT_TYPE_DRAW, 16);
+        let dispatches = indirect_signature(&device, D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, 12);
+        let args = upload(&device, &[6, 1, 0, 0, 1, 1, 1]);
+        let t = render_target(
+            &device,
+            windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM,
+            (8, 8),
+            1,
+        );
+        let views = rtvs(&device, &[&t]);
+        let green = [0.0, 1.0, 0.0, 1.0];
+        let (_vb, vb) = vertices(
+            &device,
+            &[
+                v(-1.0, 1.0, 0.5, green),
+                v(1.0, 1.0, 0.5, green),
+                v(-1.0, -1.0, 0.5, green),
+                v(1.0, 1.0, 0.5, green),
+                v(1.0, -1.0, 0.5, green),
+                v(-1.0, -1.0, 0.5, green),
+            ],
+        );
+        let out = output(&device, 64);
+        let before = larp_vk::d3d12::crumbs::isolated_commands(&device).expect("ours");
+        let (_alloc, list) = list(&device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+        // SAFETY: live objects; the arguments lie in the buffer.
+        let back = unsafe {
+            clear(&list, &views, [0.0; 4]);
+            list.SetGraphicsRootSignature(&rs);
+            list.SetPipelineState(&gfx);
+            whole(&list, (8, 8));
+            ia(
+                &list,
+                windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+                &vb,
+            );
+            list.OMSetRenderTargets(1, Some(&views.handles[0]), false, None);
+            list.ExecuteIndirect(&draws, 1, &args, 0, None, 0);
+            list.SetComputeRootSignature(&crs);
+            list.SetPipelineState(&cs);
+            list.SetComputeRootUnorderedAccessView(0, address(&out));
+            list.ExecuteIndirect(&dispatches, 1, &args, 16, None, 0);
+            barrier(
+                &list,
+                &t,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            );
+            ReadBack::record(&device, &list, &t)
+        };
+        let computed = d3d12_common::pipelines::finish(&device, &list, &[(&out, 64)]);
+        assert_eq!(
+            larp_vk::d3d12::crumbs::isolated_commands(&device).expect("ours") - before,
+            2
+        );
+        assert!(
+            back.pixels().chunks(4).all(|p| p == [0, 255, 0, 255]),
+            "drawn"
+        );
+        assert_eq!(computed[0], (0..64).collect::<Vec<u32>>());
+    });
+}
+
 /// A draw of a pipeline state `LARP_VK_ISOLATE` names ends the rendering
 /// scope before and after it for its barriers, and still draws.
 #[test]
