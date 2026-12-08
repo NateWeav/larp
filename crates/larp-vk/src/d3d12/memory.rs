@@ -279,6 +279,22 @@ impl Core {
         })
     }
 
+    /// Destroys `buffer` and frees `memory`, the buffer's, in that order,
+    /// once nothing submitted may use either: one retire, so the memory is
+    /// never freed under a buffer still to be destroyed.
+    pub fn free_buffer(&self, buffer: vk::Buffer, memory: Memory) {
+        self.forget_zero(memory.raw);
+        let raw = memory.raw;
+        self.retire(move |device| {
+            // SAFETY: nothing submitted uses either any more; the buffer
+            // goes before the memory it is bound to; freeing unmaps.
+            unsafe {
+                device.destroy_buffer(buffer, None);
+                device.free_memory(raw, None);
+            }
+        });
+    }
+
     /// Frees `memory` once nothing submitted may use it, then lets `after`
     /// go (the private data of the object it was).
     pub fn free(&self, memory: Memory, after: impl Send + 'static) {

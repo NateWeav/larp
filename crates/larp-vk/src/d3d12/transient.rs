@@ -146,12 +146,7 @@ impl Transient {
     /// Gives the chunks back once nothing submitted may read them.
     pub fn release(&mut self, core: &Core) {
         for c in self.chunks.drain(..) {
-            let buffer = c.buffer;
-            core.retire(move |device| {
-                // SAFETY: no submitted work reads it any more.
-                unsafe { device.destroy_buffer(buffer, None) };
-            });
-            core.free(c.memory, ());
+            core.free_buffer(c.buffer, c.memory);
         }
     }
 }

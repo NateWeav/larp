@@ -138,12 +138,12 @@ impl Scratch {
 impl Drop for Scratch {
     fn drop(&mut self) {
         let buffer = self.buffer;
-        self.core.retire(move |device| {
-            // SAFETY: nothing submitted uses it any more.
-            unsafe { device.destroy_buffer(buffer, None) };
-        });
-        if let Some(m) = self.memory.take() {
-            self.core.free(m, ());
+        match self.memory.take() {
+            Some(m) => self.core.free_buffer(buffer, m),
+            None => self.core.retire(move |device| {
+                // SAFETY: nothing submitted uses it any more.
+                unsafe { device.destroy_buffer(buffer, None) };
+            }),
         }
     }
 }
