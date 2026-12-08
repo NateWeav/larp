@@ -541,6 +541,81 @@ pub fn entry_stage(words: &[u32]) -> Result<Stage> {
     found.context("no entry point")
 }
 
+/// The locations a fragment shader's outputs lie at, as bits: each
+/// `Output` variable's `Location`. `None` where one is not a scalar or a
+/// vector (an array or a block spans locations this does not count) or
+/// the module cannot be read.
+fn pixel_outputs(words: &[u32]) -> Option<u32> {
+    use std::collections::HashMap;
+    if words.len() < 5 {
+        return None;
+    }
+    let mut location: HashMap<u32, u32> = HashMap::new();
+    let mut plain: std::collections::HashSet<u32> = Default::default();
+    let mut pointee: HashMap<u32, u32> = HashMap::new();
+    let mut outputs: Vec<u32> = Vec::new();
+    let mut at = 5;
+    while at < words.len() {
+        let n = (words[at] >> 16) as usize;
+        if n == 0 || at + n > words.len() {
+            return None;
+        }
+        let i = &words[at..at + n];
+        match i[0] & 0xffff {
+            // OpDecorate %id Location n
+            71 if n >= 4 && i[2] == 30 => {
+                location.insert(i[1], i[3]);
+            }
+            // OpMemberDecorate %struct m Location n: outputs in a block,
+            // not counted here.
+            72 if n >= 5 && i[3] == 30 => return None,
+            // OpTypeBool, OpTypeInt, OpTypeFloat, OpTypeVector
+            20..=23 => {
+                plain.insert(i[1]);
+            }
+            // OpTypePointer %id Output %type
+            32 if n >= 4 && i[2] == 3 => {
+                pointee.insert(i[1], i[3]);
+            }
+            // OpVariable %type %id Output
+            59 if n >= 4 && i[3] == 3 => outputs.push(i[2]),
+            // OpFunction: the declarations are over.
+            54 => break,
+            _ => {}
+        }
+        at += n;
+    }
+    let mut ptr_of: HashMap<u32, u32> = HashMap::new();
+    // The variables' pointer types, read again: an OpVariable's first
+    // word after the opcode is its type.
+    at = 5;
+    while at < words.len() {
+        let n = (words[at] >> 16) as usize;
+        if n == 0 || at + n > words.len() {
+            break;
+        }
+        let i = &words[at..at + n];
+        if i[0] & 0xffff == 59 && n >= 4 && i[3] == 3 {
+            ptr_of.insert(i[2], i[1]);
+        }
+        if i[0] & 0xffff == 54 {
+            break;
+        }
+        at += n;
+    }
+    let mut bits = 0u32;
+    for v in outputs {
+        // Built-ins (depth, sample mask) have no location.
+        let Some(&l) = location.get(&v) else { continue };
+        let ty = pointee.get(ptr_of.get(&v)?)?;
+        if !plain.contains(ty) || l >= 32 {
+            return None;
+        }
+        bits |= 1 << l;
+    }
+    Some(bits)
+}
+
 /// What a stage's [`Shader`] is made of: its module's bytes (their
 /// BLAKE3), its slot, the root signature (its hash), the pipeline's kind
 /// and the sampler limits its immediate samplers are made within.
@@ -1053,6 +1128,15 @@ impl Device_Impl {
             r.forced_sample_count
         );
         let blend = cs::blend(&d.blend);
+        // The render targets the pixel shader writes: D3D12 leaves one it
+        // does not declare as it was, whatever the write mask says, where
+        // Vulkan writes undefined values to an attachment the fragment
+        // shader has no output for. No pixel shader writes none. `None`:
+        // the outputs could not be read, every mask as the title gave it.
+        let written = match &pixel {
+            Some(ps) => pixel_outputs(&ps.code),
+            None => Some(0),
+        };
         let colors = d
             .targets
             .iter()
@@ -1164,7 +1248,9 @@ impl Device_Impl {
                             src_alpha: factor(a.src_alpha),
                             dst_alpha: factor(a.dst_alpha),
                             alpha_op: a.alpha_op,
-                            write_mask: if f == vk::Format::UNDEFINED {
+                            write_mask: if f == vk::Format::UNDEFINED
+                                || written.is_some_and(|w| w & (1 << i) == 0)
+                            {
                                 vk::ColorComponentFlags::empty()
                             } else {
                                 a.write_mask
@@ -1287,6 +1373,38 @@ fn answer(what: &str, e: anyhow::Error) -> HRESULT {
 
 #[cfg(test)]
 mod tests {
+    /// The output locations of a fragment shader: those of its `Output`
+    /// variables, built-ins aside; `None` for a block of outputs.
+    #[test]
+    fn a_fragment_shader_s_output_locations_are_read_from_its_variables() {
+        // %float, %v4 = vec4, pointer Output %v4, two variables at 0 and 2,
+        // one built-in (FragDepth) without a location.
+        let w = |op: u32, rest: &[u32]| {
+            let mut v = vec![((rest.len() as u32 + 1) << 16) | op];
+            v.extend_from_slice(rest);
+            v
+        };
+        let mut words = vec![0x0723_0203, 0x0001_0500, 0, 100, 0];
+        words.extend(w(71, &[10, 30, 0]));
+        words.extend(w(71, &[11, 30, 2]));
+        words.extend(w(71, &[12, 11, 22]));
+        words.extend(w(22, &[1, 32]));
+        words.extend(w(23, &[2, 1, 4]));
+        words.extend(w(32, &[3, 3, 2]));
+        words.extend(w(32, &[4, 3, 1]));
+        words.extend(w(59, &[3, 10, 3]));
+        words.extend(w(59, &[3, 11, 3]));
+        words.extend(w(59, &[4, 12, 3]));
+        words.extend(w(54, &[5, 6, 0, 7]));
+        assert_eq!(super::pixel_outputs(&words), Some(0b101));
+        // A block of outputs with member locations: not read.
+        let mut block = words.clone();
+        let at = 5;
+        let member = w(72, &[20, 0, 30, 1]);
+        block.splice(at..at, member);
+        assert_eq!(super::pixel_outputs(&block), None);
+    }
+
     use super::*;
     use windows::Win32::Graphics::Dxgi::Common::{
         DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,

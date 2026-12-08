@@ -3658,3 +3658,49 @@ fn a_view_clamped_to_a_least_mip_samples_no_mip_before_it() {
         vec![c(0), c(1), c(2), c(2), [0; 4], [0; 4], [0; 4], [0; 4]]
     );
 }
+
+/// A render target bound in a slot the pixel shader does not write keeps
+/// what it held on D3D12, whatever the write mask: here a clear, under a
+/// draw whose shader writes target 0 alone.
+#[test]
+fn a_target_the_pixel_shader_does_not_write_keeps_its_contents() {
+    const SIZE: (u32, u32) = (4, 4);
+    let (vs, ps) = (colored_vs(), colored_ps());
+    let results = run(|host, device| {
+        let rs = ia_root(device);
+        let pso = Pso {
+            vs: Some(&vs),
+            ps: Some(&ps),
+            input: colored_input(),
+            targets: vec![DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM],
+            ..Default::default()
+        }
+        .make(device, host, &rs)
+        .expect("a pipeline");
+        let a = render_target(device, DXGI_FORMAT_R8G8B8A8_UNORM, SIZE, 1);
+        let b = render_target(device, DXGI_FORMAT_R8G8B8A8_UNORM, SIZE, 1);
+        let views = rtvs(device, &[&a, &b]);
+        let (_vb, vb) = vertices(device, &quad(-1.0, 1.0, 1.0, -1.0, 0.5, RED));
+        // SAFETY: live objects.
+        let (ra, rb) = drawn(device, |list| unsafe {
+            clear(list, &views, [0.0, 0.0, 1.0, 1.0]);
+            list.SetGraphicsRootSignature(&rs);
+            list.SetPipelineState(&pso);
+            whole(list, SIZE);
+            ia(list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, &vb);
+            list.OMSetRenderTargets(2, Some(&views.handles[0]), true, None);
+            list.DrawInstanced(6, 1, 0, 0);
+            (read_target(device, list, &a), read_target(device, list, &b))
+        });
+        (px(&ra.pixels(), 4, 1, 1), px(&rb.pixels(), 4, 1, 1))
+    });
+    let Some((a, b)) = same("two targets, one written", &results) else {
+        return;
+    };
+    assert_eq!(a, [255, 0, 0, 255], "the target written");
+    assert_eq!(
+        b,
+        [0, 0, 255, 255],
+        "the target the shader has no output for"
+    );
+}
