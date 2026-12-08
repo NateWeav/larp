@@ -179,6 +179,10 @@ pub struct Core {
     /// [`Zeroing::timeline`], read without its lock (which is taken
     /// before a queue's, never after).
     zero_timeline: vk::Semaphore,
+    /// The zeroing timeline's value of the last fill submitted (as
+    /// `Zeroing::flushed`, stored under its lock): what [`Core::retire`]
+    /// waits for beside the slots'.
+    zero_flushed: AtomicU64,
     /// The rendering scopes of every list closed so far
     /// ([`crate::d3d12::draw::scope_counts`]).
     pub scopes: Mutex<crate::d3d12::draw::ScopeCounts>,
@@ -243,9 +247,16 @@ impl Core {
         families.sort_unstable();
         families.dedup();
         let memory = Types::read(&vk);
+        let zero_timeline = timeline(&vk, 0).context("the zeroing timeline")?;
+        // The watcher waits on the zeroing timeline as on one more slot's:
+        // retired memory waits for the fills submitted before it went.
         let watch = Arc::new(Watch {
-            slots: slots.iter().map(|s| s.timeline).collect(),
-            completed: slots.iter().map(|_| AtomicU64::new(0)).collect(),
+            slots: slots
+                .iter()
+                .map(|s| s.timeline)
+                .chain([zero_timeline])
+                .collect(),
+            completed: (0..=slots.len()).map(|_| AtomicU64::new(0)).collect(),
             wake: timeline(&vk, 0).context("the watcher's timeline")?,
             woken: Mutex::new(0),
             items: Mutex::default(),
@@ -259,7 +270,6 @@ impl Core {
             .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
         // SAFETY: a live device and a plain creation.
         let pool = unsafe { vk.raw().create_command_pool(&pool_info, None) }?;
-        let zero_timeline = timeline(&vk, 0).context("the zeroing timeline")?;
         let zeroing = Zeroing {
             pool,
             timeline: zero_timeline,
@@ -282,6 +292,7 @@ impl Core {
             thread: Mutex::new(None),
             zeroing: Mutex::new(zeroing),
             zero_timeline,
+            zero_flushed: AtomicU64::new(0),
             scopes: Mutex::default(),
             crumbs: None,
         };
@@ -501,11 +512,19 @@ impl Core {
     /// Runs `run` once every queue has run all that was submitted to it so
     /// far: now, where that is so already, else on the watcher thread when
     /// it is. The deferred-destruction rule of this module.
+    ///
+    /// The fills of zeros submitted so far count as submitted work (they
+    /// run on the first slot's queue but signal a timeline of their own):
+    /// memory let go while its fill runs is freed after it, not under it.
+    /// [`Core::forget_zero`] before a retire makes that so for a fill of
+    /// that memory taken by a flush on another thread meanwhile: the flush
+    /// stores its value before it lets the zeroing lock go.
     pub fn retire(&self, run: impl FnOnce(&ash::Device) + Send + 'static) {
         let after: Vec<u64> = self
             .slots
             .iter()
             .map(|s| s.submitted.load(Ordering::Acquire))
+            .chain([self.zero_flushed.load(Ordering::Acquire)])
             .collect();
         if self.watch.reached(&after) {
             run(self.vk.raw());
@@ -577,13 +596,15 @@ impl Core {
     /// zeroing timeline's value every submission is to wait for.
     fn flush_zeroing(&self) -> std::result::Result<u64, HRESULT> {
         let mut z = self.zeroing.lock().unwrap_or_else(|e| e.into_inner());
-        if z.pending.is_empty() {
+        if z.pending.is_empty() && z.in_flight.is_empty() {
             return Ok(z.flushed);
         }
         let device = self.vk.raw();
         // SAFETY: a live semaphore.
         let done = unsafe { device.get_semaphore_counter_value(z.timeline) }
             .map_err(|r| self.failed(r))?;
+        // The buffers of fills that have run go now, whether or not
+        // there is more to fill (they hold no memory, but are objects).
         let (finished, running): (Vec<_>, Vec<_>) =
             z.in_flight.drain(..).partition(|(v, _, _)| *v <= done);
         z.in_flight = running;
@@ -593,6 +614,9 @@ impl Core {
                 unsafe { device.destroy_buffer(b, None) };
             }
             z.free.push(command);
+        }
+        if z.pending.is_empty() {
+            return Ok(z.flushed);
         }
         let command = match z.free.pop() {
             Some(c) => c,
@@ -649,6 +673,7 @@ impl Core {
                 .map_err(|r| self.failed(r))
         })?;
         z.flushed = value;
+        self.zero_flushed.store(value, Ordering::Release);
         z.in_flight
             .push((value, command, pending.into_iter().map(|p| p.1).collect()));
         Ok(value)
@@ -847,5 +872,89 @@ impl Watch {
             }
             drop(held);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+    use windows_core::Interface;
+
+    /// Sets a flag when dropped: what `Core::free` lets go after the
+    /// memory.
+    struct Flag(Arc<AtomicBool>);
+
+    impl Drop for Flag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    /// Memory let go while its fill of zeros is submitted and not yet run
+    /// is freed after the fill, not under it. The first slot's queue is
+    /// held by a batch waiting on a gate (submitted outside the slot's
+    /// count, so nothing else waits for it): the fill queued behind it
+    /// cannot run until the gate opens, and the memory must still be
+    /// there.
+    #[test]
+    fn memory_let_go_while_its_fill_of_zeros_runs_is_freed_after_the_fill() {
+        let device = match crate::d3d12::create_device(&crate::d3d12::Options::default()) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("skipped: {e:#}");
+                return;
+            }
+        };
+        let ours = device
+            .cast_object_ref::<crate::d3d12::device::Device>()
+            .expect("ours");
+        let core = &ours.core;
+        let raw = core.vk.raw();
+        let gate = timeline(&core.vk, 0).expect("a gate");
+        let slot0 = &core.slots[0];
+        core.vk.queues()[slot0.queue].with(|queue| {
+            let wait = [vk::SemaphoreSubmitInfo::default()
+                .semaphore(gate)
+                .value(1)
+                .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
+            let submit = vk::SubmitInfo2::default().wait_semaphore_infos(&wait);
+            // SAFETY: the queue is held; the gate is live.
+            unsafe { raw.queue_submit2(queue, &[submit], vk::Fence::null()) }.expect("submitted")
+        });
+        let m = core
+            .allocate(1 << 20, crate::d3d12::memory::Kind::Card, u32::MAX, true)
+            .expect("card memory");
+        let value = core.flush_zeroing().expect("the fill submitted");
+        assert!(value > 0, "a fill was submitted");
+        let freed = Arc::new(AtomicBool::new(false));
+        core.free(m, Flag(freed.clone()));
+        // SAFETY: a live semaphore.
+        let ran = unsafe { raw.get_semaphore_counter_value(core.zero_timeline) }.expect("read");
+        let early = freed.load(Ordering::Acquire);
+        // The gate opens before anything is asserted: a device let go
+        // with its queue held would wait for ever.
+        let open = vk::SemaphoreSignalInfo::default().semaphore(gate).value(1);
+        // SAFETY: a live semaphore; the value rises.
+        unsafe { raw.signal_semaphore(&open) }.expect("the gate opens");
+        if ran >= value {
+            eprintln!("skipped: the fill ran before the gate opened");
+        } else {
+            assert!(
+                !early,
+                "the memory was freed while its fill was still to run"
+            );
+        }
+        let began = std::time::Instant::now();
+        while !freed.load(Ordering::Acquire) {
+            assert!(
+                began.elapsed().as_secs() < 10,
+                "the memory was never freed after its fill ran"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        core.vk.wait_idle().expect("idle");
+        // SAFETY: nothing waits on the gate any more.
+        unsafe { raw.destroy_semaphore(gate, None) };
     }
 }
