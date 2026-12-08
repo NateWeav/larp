@@ -564,6 +564,65 @@ fn an_indexed_draw_reads_no_index_past_its_view() {
     assert_eq!(px(&image, w, 7, 7), [0, 0, 0, 0]);
 }
 
+/// Indices past the index buffer view are fetched as index 0 on D3D12:
+/// points from vertex 0 where the view ends early. On a device with
+/// robust buffer access ours does the same; without, it draws no index
+/// past the view (said on stderr, not failed).
+#[test]
+fn indices_past_the_view_are_index_zero() {
+    const SIZE: (u32, u32) = (8, 8);
+    let (vs, ps) = (colored_vs(), colored_ps());
+    let results = run(|host, device| {
+        let rs = ia_root(device);
+        let pso = Pso {
+            vs: Some(&vs),
+            ps: Some(&ps),
+            input: colored_input(),
+            topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT,
+            ..Default::default()
+        }
+        .make(device, host, &rs)
+        .expect("a pipeline");
+        let t = render_target(device, DXGI_FORMAT_R8G8B8A8_UNORM, SIZE, 1);
+        let views = rtvs(device, &[&t]);
+        // Points at the centres of pixels (0, 0), (2, 2), (4, 4).
+        let at = |p: f32| -1.0 + (2.0 * p + 1.0) / 8.0;
+        let points = [
+            v(at(0.0), -at(0.0), 0.5, GREEN),
+            v(at(2.0), -at(2.0), 0.5, RED),
+            v(at(4.0), -at(4.0), 0.5, BLUE),
+        ];
+        let (_vb, vb) = vertices(device, &points);
+        // The view holds indices 1 and 2; the draw reads three.
+        let indices = upload_bytes(device, &bytes_of(&[1u16, 2, 0, 0]));
+        let view = index_view(&indices, 4, DXGI_FORMAT_R16_UINT);
+        // SAFETY: live objects.
+        drawn(device, |list| unsafe {
+            clear(list, &views, CLEAR);
+            list.SetGraphicsRootSignature(&rs);
+            list.SetPipelineState(&pso);
+            whole(list, SIZE);
+            ia(list, D3D_PRIMITIVE_TOPOLOGY_POINTLIST, &vb);
+            list.IASetIndexBuffer(Some(&view));
+            list.OMSetRenderTargets(1, Some(&views.handles[0]), false, None);
+            list.DrawIndexedInstanced(3, 1, 0, 0, 0);
+            read_target(device, list, &t)
+        })
+        .pixels()
+    });
+    let w = SIZE.0;
+    for (host, image) in &results {
+        let zero = px(image, w, 0, 0);
+        eprintln!("{host:?}: pixel (0, 0) {zero:?}");
+        assert_eq!(px(image, w, 2, 2), [255, 0, 0, 255], "{host:?}: index 1");
+        assert_eq!(px(image, w, 4, 4), [0, 0, 255, 255], "{host:?}: index 2");
+    }
+    // Robust access is on unless `LARP_VK_ROBUST=0` turns it off.
+    if std::env::var("LARP_VK_ROBUST").map_or(true, |v| v.trim() != "0") {
+        same("indices past the view", &results);
+    }
+}
+
 /// Whether `device` takes a depth bias from the list (`OPTIONS16`).
 fn dynamic_depth_bias(device: &ID3D12Device) -> bool {
     let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();

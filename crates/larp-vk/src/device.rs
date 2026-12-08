@@ -87,6 +87,11 @@ impl Device {
         adapter: Adapter,
         requirements: &Requirements,
     ) -> Result<Arc<Self>> {
+        let mut adapter = adapter;
+        if robust_off() {
+            adapter.caps.robust_buffer_access2 = false;
+            adapter.caps.robust_image_access2 = false;
+        }
         let c = adapter.caps;
         let missing = c.missing();
         if !missing.is_empty() {
@@ -145,6 +150,7 @@ impl Device {
         let mut vendor = vendor_features(&instance, &adapter, &requirements.features, &names);
 
         let core = vk::PhysicalDeviceFeatures::default()
+            .robust_buffer_access(c.robust_buffer_access2)
             .sampler_anisotropy(true)
             .independent_blend(true)
             .multi_draw_indirect(true)
@@ -301,9 +307,13 @@ impl Device {
         let mut bias = vk::PhysicalDeviceDepthBiasControlFeaturesEXT::default()
             .depth_bias_control(true)
             .depth_bias_exact(c.depth_bias_exact);
-        // Only null descriptors: robust access costs on every access, and
-        // D3D12 promises nothing of the kind beyond null views.
-        let mut robust = vk::PhysicalDeviceRobustness2FeaturesEXT::default().null_descriptor(true);
+        // Null descriptors, and D3D12's bounds where offered: a read past
+        // a view is zero and a write past it dropped, which D3D12 defines
+        // and titles count on (`Caps::robust_buffer_access2`).
+        let mut robust = vk::PhysicalDeviceRobustness2FeaturesEXT::default()
+            .null_descriptor(true)
+            .robust_buffer_access2(c.robust_buffer_access2)
+            .robust_image_access2(c.robust_image_access2);
         let mut m5 = vk::PhysicalDeviceMaintenance5FeaturesKHR::default().maintenance5(true);
         let mut m6 = vk::PhysicalDeviceMaintenance6FeaturesKHR::default().maintenance6(true);
         let mut unused = vk::PhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT::default()
@@ -455,6 +465,8 @@ impl Device {
             driver = %adapter.driver_info,
             link = ?c.link_mode(),
             descriptor_buffer = c.descriptor_buffer,
+            robust_buffers = c.robust_buffer_access2,
+            robust_images = c.robust_image_access2,
             mesh_shader = c.mesh_shader,
             ray_query = c.acceleration_structure && c.ray_query,
             vendor_extensions = granted.device_extensions.len(),
@@ -1391,4 +1403,16 @@ mod tests {
         assert!(text.contains("a vendor binary of 512 bytes"), "{text}");
         assert!(fault.report(false).contains("no address binding reports"));
     }
+}
+
+/// `LARP_VK_ROBUST=0`: the device is made without `robustBufferAccess2`
+/// and `robustImageAccess2` (to measure what they cost); on otherwise
+/// where the driver offers them.
+fn robust_off() -> bool {
+    std::env::var("LARP_VK_ROBUST").is_ok_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no"
+        )
+    })
 }

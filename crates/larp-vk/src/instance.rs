@@ -660,6 +660,9 @@ impl Instance {
                 border.custom_border_colors,
             ) && t(border.custom_border_color_without_format),
             null_descriptor: on(ash::ext::robustness2::NAME, robust.null_descriptor),
+            robust_buffer_access2: on(ash::ext::robustness2::NAME, robust.robust_buffer_access2)
+                && t(f.robust_buffer_access),
+            robust_image_access2: on(ash::ext::robustness2::NAME, robust.robust_image_access2),
             texel_buffer_update_after_bind: t(
                 v12.descriptor_binding_uniform_texel_buffer_update_after_bind
             ) && t(

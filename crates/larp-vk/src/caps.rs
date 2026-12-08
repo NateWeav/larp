@@ -250,6 +250,16 @@ pub struct Caps {
     /// `VK_EXT_robustness2`'s `nullDescriptor`: D3D12's null views and
     /// null vertex buffers, which read zeros.
     pub null_descriptor: bool,
+    /// `robustBufferAccess2` (with `robustBufferAccess`, which it needs):
+    /// D3D12's bounds on buffer views, vertex and index fetches. A read
+    /// past a view's range is zero and a write past it is dropped, as
+    /// D3D12 defines them, and an indexed draw past its index buffer
+    /// fetches index 0. Off with `LARP_VK_ROBUST=0`.
+    pub robust_buffer_access2: bool,
+    /// `robustImageAccess2`: a texel read outside a texture view is zero
+    /// (alpha one where the format has none), a write there dropped, as
+    /// D3D12 defines them. Off with `LARP_VK_ROBUST=0`.
+    pub robust_image_access2: bool,
     /// `separateDepthStencilLayouts` (1.2 core, optional): the depth and
     /// stencil planes of a texture in layouts of their own, as D3D12's
     /// barriers on one plane of a depth-stencil texture move them.

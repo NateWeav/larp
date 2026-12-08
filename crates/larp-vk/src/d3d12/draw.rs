@@ -128,6 +128,10 @@ pub struct Functions {
     pub unused_attachments: bool,
     /// `VK_KHR_maintenance5`: index buffers bound with their view's size.
     pub maintenance5: Option<ash::khr::maintenance5::Device>,
+    /// `robustBufferAccess2` with the index buffer bound at its view's
+    /// size (`maintenance5`): an index past the view is fetched as 0, as
+    /// on D3D12, so an indexed draw is recorded whole.
+    pub robust_indices: bool,
     /// `depthBiasClamp`: without it a bias is set unclamped
     /// (VUID-vkCmdSetDepthBias-depthBiasClamp-00790).
     pub depth_bias_clamp: bool,
@@ -166,6 +170,7 @@ impl Functions {
             maintenance5: caps
                 .maintenance5
                 .then(|| ash::khr::maintenance5::Device::new(vk.instance().raw(), vk.raw())),
+            robust_indices: caps.robust_buffer_access2 && caps.maintenance5,
             gate: std::sync::OnceLock::new(),
             core: core.clone(),
         }
@@ -1629,14 +1634,21 @@ impl List {
         self.draw_with(
             "DrawIndexedInstanced",
             Shape::Indexed,
-            |device, _, command, _, limit| {
-                // Within the view: Vulkan reads no index past the range
-                // bound (VUID-vkCmdDrawIndexed-robustBufferAccess2-08798,
-                // the device is not made with robust access), where
-                // D3D12 reads index 0 (the out-of-bounds index fetch of
-                // the D3D11.3 functional specification). The primitives past the
-                // view, of index 0 on D3D12, are not drawn.
-                let indices = indices.min(limit.saturating_sub(first));
+            |device, functions, command, _, limit| {
+                // D3D12 fetches index 0 past the view (the out-of-bounds
+                // index fetch of the D3D11.3 functional specification).
+                // With robust buffer access and the buffer bound at the
+                // view's size, Vulkan does the same: the draw is recorded
+                // whole. Without, Vulkan reads no index past the range
+                // bound (VUID-vkCmdDrawIndexed-robustBufferAccess2-08798):
+                // the draw stops at the view's end, and the primitives
+                // past it, of index 0 on D3D12, are not drawn. (A view of
+                // nothing binds no size: nothing is drawn either way.)
+                let indices = if functions.robust_indices && limit > 0 {
+                    indices
+                } else {
+                    indices.min(limit.saturating_sub(first))
+                };
                 if indices == 0 {
                     return Ok(());
                 }

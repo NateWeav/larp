@@ -495,7 +495,15 @@ impl Engine {
             mesh: caps.mesh_shader,
         };
         let identity = &device.adapter.identity;
-        let scope = identity.scope(options.capture);
+        // Pipelines compiled for a device with robust access lie apart
+        // from those without: the scope is the identity's, and stricter.
+        let scope = identity.scope(options.capture).map(|s| {
+            if caps.robust_buffer_access2 || caps.robust_image_access2 {
+                format!("{s}-robust")
+            } else {
+                s
+            }
+        });
         let store = Store::new(
             options.pipelines_dir.as_deref(),
             scope.as_deref(),
