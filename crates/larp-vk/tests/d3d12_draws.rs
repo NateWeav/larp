@@ -1927,6 +1927,155 @@ fn a_draw_writes_one_plane_of_a_depth_stencil_target_while_its_shader_reads_the_
     }
 }
 
+/// A texture of `desc` placed at the start of a heap of its own (a heap
+/// of non-target textures, zeroed as D3D12 makes heaps), in `state`.
+fn placed_texture(
+    device: &ID3D12Device,
+    desc: &D3D12_RESOURCE_DESC,
+    state: D3D12_RESOURCE_STATES,
+) -> (ID3D12Heap, ID3D12Resource) {
+    // SAFETY: plain object creation.
+    unsafe {
+        let info = device.GetResourceAllocationInfo(0, &[*desc]);
+        let mut made_heap: Option<ID3D12Heap> = None;
+        device
+            .CreateHeap(
+                &D3D12_HEAP_DESC {
+                    SizeInBytes: info.SizeInBytes,
+                    Properties: heap(D3D12_HEAP_TYPE_DEFAULT),
+                    Alignment: 0,
+                    Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES,
+                },
+                &mut made_heap,
+            )
+            .expect("a heap");
+        let heap = made_heap.expect("a heap");
+        let mut made: Option<ID3D12Resource> = None;
+        device
+            .CreatePlacedResource(&heap, 0, desc, state, None, &mut made)
+            .expect("a placed texture");
+        (heap, made.expect("a placed texture"))
+    }
+}
+
+/// A texture no command ever wrote reads as zeros, as a new D3D12 texture
+/// does: copied from in the list that first touches it (each mip and
+/// slice), placed in a new heap, and sampled by a shader through the heap
+/// without any list touching it at all. Before, a new texture was in
+/// `UNDEFINED` until the first list touching it moved it, and one only
+/// sampled was read in `UNDEFINED`.
+#[test]
+fn a_texture_never_written_reads_as_zeros_copied_or_sampled() {
+    const SIZE: (u32, u32) = (8, 8);
+    let vs = colored_vs();
+    let ps = plane_fetch_ps(false);
+    let results = run(|host, device| {
+        // Copied: two mips of two slices, in `COPY_SOURCE` from the start.
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 16,
+            Height: 16,
+            DepthOrArraySize: 2,
+            MipLevels: 2,
+            Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut copied: Option<ID3D12Resource> = None;
+        // SAFETY: plain object creation.
+        unsafe {
+            device.CreateCommittedResource(
+                &heap(D3D12_HEAP_TYPE_DEFAULT),
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                None,
+                &mut copied,
+            )
+        }
+        .expect("a texture");
+        let copied = copied.expect("a texture");
+        let (_heap, placed) = placed_texture(
+            device,
+            &D3D12_RESOURCE_DESC {
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                Flags: D3D12_RESOURCE_FLAG_NONE,
+                ..desc
+            },
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+        );
+        // Sampled: never named by a command.
+        let sampled = texture(
+            device,
+            DXGI_FORMAT_R32_FLOAT,
+            SIZE,
+            1,
+            D3D12_RESOURCE_FLAG_NONE,
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+        );
+        let flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+        let srv = [one(D3D12_DESCRIPTOR_RANGE_TYPE_SRV)];
+        let rs = root_signature(device, &[pixel_table(&srv)], &[], flags);
+        let pso = Pso {
+            vs: Some(&vs),
+            ps: Some(&ps),
+            input: colored_input(),
+            targets: vec![DXGI_FORMAT_R32_FLOAT],
+            ..Default::default()
+        }
+        .make(device, host, &rs)
+        .expect("a pipeline");
+        let t = render_target(device, DXGI_FORMAT_R32_FLOAT, SIZE, 1);
+        let views = rtvs(device, &[&t]);
+        let heap = view_heap(device, host, 2).expect("a view heap");
+        // SAFETY: live objects; the handle is in the heap.
+        unsafe {
+            device.CreateShaderResourceView(
+                &sampled,
+                None,
+                cpu_at(device, &heap, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1),
+            )
+        };
+        let (_vb, vb) = vertices(device, &quad(-1.0, 1.0, 1.0, -1.0, 0.5, WHITE));
+        // SAFETY: live objects.
+        let (subs, placed_back, drawn_back) = drawn(device, |list| unsafe {
+            let subs: Vec<ReadBack> = (0..4)
+                .map(|sub| ReadBack::record_sub(device, list, &copied, sub))
+                .collect();
+            let placed_back = ReadBack::record(device, list, &placed);
+            list.ClearRenderTargetView(views.handles[0], &[1.0, 1.0, 1.0, 1.0], None);
+            list.SetDescriptorHeaps(&heaps_of(&heap));
+            list.SetGraphicsRootSignature(&rs);
+            list.SetGraphicsRootDescriptorTable(0, gpu_handle(device, &heap, 1));
+            list.SetPipelineState(&pso);
+            whole(list, SIZE);
+            ia(list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, &vb);
+            list.OMSetRenderTargets(1, Some(&views.handles[0]), false, None);
+            list.DrawInstanced(6, 1, 0, 0);
+            (subs, placed_back, read_target(device, list, &t))
+        });
+        let subs: Vec<Vec<u8>> = subs.iter().map(ReadBack::pixels).collect();
+        (subs, placed_back.pixels(), drawn_back.pixels())
+    });
+    let Some((subs, placed, sampled)) = same("textures never written", &results) else {
+        return;
+    };
+    for (i, s) in subs.iter().enumerate() {
+        assert!(
+            s.iter().all(|&b| b == 0),
+            "subresource {i} of the copied texture"
+        );
+    }
+    assert!(placed.iter().all(|&b| b == 0), "the placed texture");
+    assert!(sampled.iter().all(|&b| b == 0), "the sampled texture");
+}
+
 #[test]
 fn a_scope_interrupted_by_copies_keeps_every_pixel_drawn_before_and_after() {
     const SIZE: (u32, u32) = (16, 16);

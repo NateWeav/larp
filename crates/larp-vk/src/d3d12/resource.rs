@@ -388,7 +388,7 @@ impl Resource {
         } else {
             D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES
         };
-        Ok(Self::texture(
+        let made = Self::texture(
             device,
             &plan,
             image,
@@ -397,7 +397,27 @@ impl Resource {
                 flags: flags | only,
                 memory: Some(memory),
             },
-        ))
+        );
+        made.start(zeroed && !targets);
+        Ok(made)
+    }
+
+    /// Brings a new texture out of `UNDEFINED` before anything runs on it
+    /// ([`Core::init_image`]): cleared to zeros where `zeros` (a texture
+    /// of zeroed memory that is no render or depth target: D3D12 gives a
+    /// title that reads it before writing zeros) and its format can be
+    /// cleared (a compressed format is moved alone). Targets, which D3D12
+    /// asks a title to clear or discard first, are moved alone. For memory
+    /// of the texture's own, or of a heap no resource used before.
+    fn start(&self, zeros: bool) {
+        let Some(image) = &self.image else {
+            return;
+        };
+        let clear = zeros
+            && image.aspects() == vk::ImageAspectFlags::COLOR
+            && !crate::convert::format::info(image.dxgi).compressed()
+            && image.usage.contains(vk::ImageUsageFlags::TRANSFER_DST);
+        self.device.core.init_image(image.clone(), clear);
     }
 
     /// A texture placed at `offset` in `heap`: D3D12's rules (a heap that
@@ -446,7 +466,16 @@ impl Resource {
             unsafe { core.vk.raw().destroy_image(image, None) };
             return Err(E_INVALIDARG.into());
         }
-        Ok(Self::texture(device, &plan, image, Place::Placed { heap }))
+        let fresh = heap.first_use(offset, needs.size);
+        let zeroed = (heap.desc.Flags & D3D12_HEAP_FLAG_CREATE_NOT_ZEROED).0 == 0;
+        let made = Self::texture(device, &plan, image, Place::Placed { heap });
+        // Memory another resource used may be in use still: left to the
+        // first list that touches the texture, as D3D12 leaves an aliased
+        // texture's contents to the title.
+        if fresh {
+            made.start(zeroed && !targets);
+        }
+        Ok(made)
     }
 
     /// Classic descriptor mode: the buffer view of a typed view of this
@@ -549,6 +578,9 @@ impl Resource {
         // SAFETY: the heap's memory, of a type the buffer takes, with room.
         let bound =
             fits && unsafe { core.vk.raw().bind_buffer_memory(buffer, heap.raw, offset) }.is_ok();
+        if bound {
+            heap.first_use(offset, needs.size);
+        }
         if !bound {
             tracing::warn!(
                 offset,
@@ -788,6 +820,9 @@ impl Drop for Resource {
             core.forget_zero(m.raw);
             m.raw
         });
+        if image != vk::Image::null() {
+            core.forget_image(image);
+        }
         // The buffer, then its memory, then its private data, then the
         // heaps it lies in: the order D3D12 releases them in.
         core.retire(move |device| {

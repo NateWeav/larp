@@ -32,10 +32,10 @@
 //! 4. *Submissions join the lists*: the order lists run in is known only
 //!    at `ExecuteCommandLists`. Each texture keeps the layouts the
 //!    submissions so far leave it in ([`Image::global`], `UNDEFINED` when
-//!    made). A submission compares each list's entries with them, records
-//!    the moves that differ into a command buffer of its own run just
-//!    before the list ([`Preambles`]), and sets them to the list's exit
-//!    layouts. Moves there are from all earlier work and writes to all
+//!    made, its home once the new texture is started). A submission
+//!    compares each list's entries with them, records the moves that
+//!    differ into a command buffer of its own run just before the list
+//!    ([`Preambles`]), and sets them to the list's exit layouts. Moves there are from all earlier work and writes to all
 //!    later work.
 //!
 //! The result is that every Vulkan command and barrier names the layout
@@ -52,8 +52,13 @@
 //!   joined in the wrong order. D3D12 wants such a texture in `COMMON`
 //!   when it crosses queues; a title that waits before it signals and
 //!   moves a texture across the two is not followed.
-//! * A shader read of a texture that no list has touched yet reads an
-//!   image in `UNDEFINED`, where D3D12 reads the zeros of a new resource.
+//! * A new texture starts in its home layout, cleared to zeros where
+//!   D3D12 would give zeros ([`crate::d3d12::core::Core::init_image`]),
+//!   except one placed on heap memory another resource used: that memory
+//!   may still be in use, so the texture stays in `UNDEFINED` until the
+//!   first list that touches it, and a shader read before any list does
+//!   reads it in `UNDEFINED` (D3D12 leaves an aliased texture's contents
+//!   undefined too).
 //! * Lists executed concurrently on two queues that touch one texture
 //!   (D3D12 allows that only for textures of simultaneous access, whose
 //!   layout is always `GENERAL` and never moves).

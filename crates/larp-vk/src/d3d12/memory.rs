@@ -439,6 +439,10 @@ pub struct Heap {
     /// The allocation's handle and pointer, as `memory` has them.
     pub raw: vk::DeviceMemory,
     pub ptr: *mut u8,
+    /// The ranges resources were ever placed at (start, end), joined
+    /// where they touch: a texture placed where no resource was is on
+    /// memory nothing else uses ([`Heap::first_use`]).
+    used: std::sync::Mutex<Vec<(u64, u64)>>,
 }
 
 // SAFETY: see `Memory`.
@@ -494,12 +498,42 @@ impl Heap {
             raw: memory.raw,
             ptr: memory.ptr,
             memory: std::sync::Mutex::new(Some(memory)),
+            used: std::sync::Mutex::default(),
         })
     }
 
     fn get_desc(&self) -> D3D12_HEAP_DESC {
         self.desc
     }
+
+    /// Notes a resource placed at `offset`, `size` bytes; whether no
+    /// resource was placed on any of those bytes before.
+    pub fn first_use(&self, offset: u64, size: u64) -> bool {
+        note_range(
+            &mut self.used.lock().unwrap_or_else(|e| e.into_inner()),
+            offset,
+            size,
+        )
+    }
+}
+
+/// Adds `size` bytes at `offset` to `used` (ranges in order, joined
+/// where they overlap or touch); whether none of those bytes was in it.
+fn note_range(used: &mut Vec<(u64, u64)>, offset: u64, size: u64) -> bool {
+    let end = offset.saturating_add(size);
+    let fresh = !used.iter().any(|&(a, b)| a < end && offset < b);
+    let (mut a, mut b) = (offset, end);
+    used.retain(|&(x, y)| {
+        let joins = x <= b && a <= y;
+        if joins {
+            a = a.min(x);
+            b = b.max(y);
+        }
+        !joins
+    });
+    let at = used.partition_point(|&(x, _)| x < a);
+    used.insert(at, (a, b));
+    fresh
 }
 
 impl Drop for Heap {
@@ -689,5 +723,28 @@ mod tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod range_tests {
+    use super::note_range;
+
+    #[test]
+    fn a_range_is_fresh_until_a_resource_was_placed_on_any_of_its_bytes() {
+        let mut used = Vec::new();
+        assert!(note_range(&mut used, 0, 64));
+        assert!(note_range(&mut used, 128, 64));
+        // Touching is not overlapping.
+        assert!(note_range(&mut used, 64, 64));
+        assert_eq!(used, [(0, 192)]);
+        assert!(!note_range(&mut used, 100, 8));
+        assert!(!note_range(&mut used, 150, 100));
+        assert_eq!(used, [(0, 250)]);
+        assert!(note_range(&mut used, 1000, 10));
+        assert!(note_range(&mut used, 500, 10));
+        assert_eq!(used, [(0, 250), (500, 510), (1000, 1010)]);
+        assert!(!note_range(&mut used, 0, 2000));
+        assert_eq!(used, [(0, 2000)]);
     }
 }

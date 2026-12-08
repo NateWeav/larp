@@ -151,6 +151,9 @@ struct Zeroing {
     flushed: u64,
     /// The memory to fill, through a buffer made over it.
     pending: Vec<(vk::DeviceMemory, vk::Buffer, u64)>,
+    /// New textures to bring out of `UNDEFINED` ([`Core::init_image`]),
+    /// and whether to clear each to zeros.
+    images: Vec<(Arc<crate::d3d12::texture::Image>, bool)>,
     /// Fills submitted: their value, command buffer and buffers, reused
     /// and destroyed once the timeline has passed the value.
     in_flight: Vec<(u64, vk::CommandBuffer, Vec<vk::Buffer>)>,
@@ -287,6 +290,7 @@ impl Core {
             timeline: zero_timeline,
             flushed: 0,
             pending: Vec::new(),
+            images: Vec::new(),
             in_flight: Vec::new(),
             free: Vec::new(),
         };
@@ -600,6 +604,41 @@ impl Core {
         });
     }
 
+    /// Brings the new texture `image` out of `UNDEFINED` before any queue
+    /// runs what is submitted next: every tracked subresource to its home
+    /// layout (the one a shader reads `COMMON` in), cleared to zeros first
+    /// where `clear`. A texture a title reads before it writes it then
+    /// reads zeros, as a new D3D12 texture does, and no command or view
+    /// ever meets it in `UNDEFINED`. The layouts the submissions leave it
+    /// in start at home ([`crate::d3d12::layout`], rule 4).
+    ///
+    /// Only for memory nothing else has used: the work runs ahead of the
+    /// next submission, unordered with work already submitted.
+    pub fn init_image(&self, image: Arc<crate::d3d12::texture::Image>, clear: bool) {
+        {
+            let mut global = image.global.lock().unwrap_or_else(|e| e.into_inner());
+            for (unit, g) in global.iter_mut().enumerate() {
+                let (_, _, plane) = image.unit_split(unit as u32);
+                *g = image.home(plane);
+            }
+        }
+        self.zeroing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .images
+            .push((image, clear));
+    }
+
+    /// Forgets the start of `image` that is not submitted yet: the
+    /// texture is being destroyed.
+    pub fn forget_image(&self, image: vk::Image) {
+        self.zeroing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .images
+            .retain(|(i, _)| i.raw != image);
+    }
+
     fn zeroing_timeline(&self) -> vk::Semaphore {
         self.zero_timeline
     }
@@ -608,7 +647,7 @@ impl Core {
     /// zeroing timeline's value every submission is to wait for.
     fn flush_zeroing(&self) -> std::result::Result<u64, HRESULT> {
         let mut z = self.zeroing.lock().unwrap_or_else(|e| e.into_inner());
-        if z.pending.is_empty() && z.in_flight.is_empty() {
+        if z.pending.is_empty() && z.images.is_empty() && z.in_flight.is_empty() {
             return Ok(z.flushed);
         }
         let device = self.vk.raw();
@@ -627,7 +666,7 @@ impl Core {
             }
             z.free.push(command);
         }
-        if z.pending.is_empty() {
+        if z.pending.is_empty() && z.images.is_empty() {
             return Ok(z.flushed);
         }
         let command = match z.free.pop() {
@@ -642,6 +681,7 @@ impl Core {
             }
         };
         let pending = std::mem::take(&mut z.pending);
+        let images = std::mem::take(&mut z.images);
         // SAFETY: the pool is held under the lock; the command buffer is
         // not pending (new, or its fill has run).
         unsafe {
@@ -664,6 +704,7 @@ impl Core {
                 command,
                 &vk::DependencyInfo::default().memory_barriers(&barrier),
             );
+            record_image_starts(device, command, &images);
             device
                 .end_command_buffer(command)
                 .map_err(|r| self.failed(r))?;
@@ -689,6 +730,103 @@ impl Core {
         z.in_flight
             .push((value, command, pending.into_iter().map(|p| p.1).collect()));
         Ok(value)
+    }
+}
+
+/// Records the starts of new textures ([`Core::init_image`]): out of
+/// `UNDEFINED` to `TRANSFER_DST_OPTIMAL` and cleared to zeros where asked,
+/// then to each subresource's home layout.
+///
+/// # Safety
+/// `command` is recording on `device`; the images are live and not used
+/// by any work submitted before it.
+unsafe fn record_image_starts(
+    device: &ash::Device,
+    command: vk::CommandBuffer,
+    images: &[(Arc<crate::d3d12::texture::Image>, bool)],
+) {
+    use crate::d3d12::layout::{self, Move, Scope};
+    if images.is_empty() {
+        return;
+    }
+    let moves = |image: &crate::d3d12::texture::Image, from: Option<vk::ImageLayout>| {
+        (0..image.units())
+            .map(|unit| {
+                let (_, _, plane) = image.unit_split(unit);
+                let home = image.home(plane);
+                match from {
+                    None => Move {
+                        unit,
+                        old: vk::ImageLayout::UNDEFINED,
+                        new: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    },
+                    Some(l) => Move {
+                        unit,
+                        old: l,
+                        new: home,
+                    },
+                }
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut first = Vec::new();
+    for (image, clear) in images {
+        let m = if *clear {
+            moves(image, None)
+        } else {
+            moves(image, Some(vk::ImageLayout::UNDEFINED))
+        };
+        first.extend(layout::barriers(
+            image,
+            &m,
+            Scope::ALL_BEFORE,
+            Scope::ALL_AFTER,
+        ));
+    }
+    // SAFETY: the caller's word.
+    unsafe {
+        device.cmd_pipeline_barrier2(
+            command,
+            &vk::DependencyInfo::default().image_memory_barriers(&first),
+        )
+    };
+    let mut second = Vec::new();
+    for (image, _) in images.iter().filter(|(_, clear)| *clear) {
+        let range = vk::ImageSubresourceRange {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            base_mip_level: 0,
+            level_count: vk::REMAINING_MIP_LEVELS,
+            base_array_layer: 0,
+            layer_count: vk::REMAINING_ARRAY_LAYERS,
+        };
+        // SAFETY: as above; the image is in `TRANSFER_DST_OPTIMAL`, of a
+        // colour format that is not compressed (the caller's choice of
+        // `clear`) and made for transfers.
+        unsafe {
+            device.cmd_clear_color_image(
+                command,
+                image.raw,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &vk::ClearColorValue::default(),
+                &[range],
+            )
+        };
+        let m = moves(image, Some(vk::ImageLayout::TRANSFER_DST_OPTIMAL));
+        second.extend(layout::barriers(
+            image,
+            &m,
+            Scope::ALL_BEFORE,
+            Scope::ALL_AFTER,
+        ));
+    }
+    if !second.is_empty() {
+        // SAFETY: as above.
+        unsafe {
+            device.cmd_pipeline_barrier2(
+                command,
+                &vk::DependencyInfo::default().image_memory_barriers(&second),
+            )
+        };
     }
 }
 
