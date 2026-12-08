@@ -1254,19 +1254,41 @@ pub(crate) fn vk_validation_on() -> bool {
 }
 
 /// `LARP_VK_BREADCRUMBS`: how much the Vulkan host keeps of what its lists
-/// did, for the report of a lost device (`larp_vk::d3d12::crumbs`): on by
-/// default, `0` off, `args` with each draw's and dispatch's root arguments,
-/// `serial` also one command at a time in flight. Read once per run; no
-/// effect on D3D12.
+/// did, for the report of a lost device (`larp_vk::d3d12::crumbs`): off by
+/// default, as D3D12's DRED is ([`breadcrumbs_level`]). Read once per run;
+/// no effect on D3D12.
 pub(crate) fn vk_breadcrumbs() -> larp_vk::d3d12::crumbs::Level {
     static LEVEL: OnceLock<larp_vk::d3d12::crumbs::Level> = OnceLock::new();
-    *LEVEL.get_or_init(|| match std::env::var("LARP_VK_BREADCRUMBS") {
-        Err(_) => larp_vk::d3d12::crumbs::Level::default(),
-        Ok(text) => larp_vk::d3d12::crumbs::Level::parse(&text).unwrap_or_else(|| {
-            tracing::warn!(value = %text, "LARP_VK_BREADCRUMBS: not a known value (0, 1, args, each, serial): on");
-            larp_vk::d3d12::crumbs::Level::default()
+    *LEVEL.get_or_init(|| breadcrumbs_level(std::env::var("LARP_VK_BREADCRUMBS").ok().as_deref()))
+}
+
+/// The breadcrumbs `LARP_VK_BREADCRUMBS` asks for: unset or not a known
+/// value (said) none; `1` the commands, `args` with each draw's and
+/// dispatch's root arguments, `serial` also one command at a time in
+/// flight. Off by default: a marker written before every draw, dispatch,
+/// copy and clear and after every barrier cost the card about 1.6 ms of
+/// 47.6 a frame in the opening cutscene.
+fn breadcrumbs_level(var: Option<&str>) -> larp_vk::d3d12::crumbs::Level {
+    use larp_vk::d3d12::crumbs::Level;
+    match var {
+        None => Level::Off,
+        Some(text) => Level::parse(text).unwrap_or_else(|| {
+            tracing::warn!(value = %text, "LARP_VK_BREADCRUMBS: not a known value (0, 1, args, each, serial): off");
+            Level::Off
         }),
-    })
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn vulkan_breadcrumbs_are_off_unless_asked_for() {
+    use larp_vk::d3d12::crumbs::Level;
+    assert_eq!(breadcrumbs_level(None), Level::Off);
+    assert_eq!(breadcrumbs_level(Some("bogus")), Level::Off);
+    assert_eq!(breadcrumbs_level(Some("0")), Level::Off);
+    assert_eq!(breadcrumbs_level(Some("1")), Level::Commands);
+    assert_eq!(breadcrumbs_level(Some("args")), Level::Arguments);
+    assert_eq!(breadcrumbs_level(Some("serial")), Level::Serial);
 }
 
 /// `LARP_D3D12_GBV`: whether GPU-based validation is asked for, which acts
