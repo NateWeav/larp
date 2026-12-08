@@ -567,7 +567,24 @@ fn the_back_buffer_index_and_the_answers_to_presents_and_resizes_are_dxgis() {
         // SAFETY: a live swap chain.
         unsafe {
             note("presents", (0, sc.GetLastPresentCount().expect("a count")));
-            note("full screen", (code(sc.SetFullscreenState(true, None)), 0));
+            // DXGI grants exclusive full screen to a window in the
+            // foreground and answers NOT_CURRENTLY_AVAILABLE otherwise:
+            // which one depends on the desktop (the test's window shows
+            // without being activated, but takes the foreground where
+            // nothing else holds it). Ours always refuses. Granted, it is
+            // given back at once: a swap chain released in full screen
+            // ends the process (DXGI's rule, "you may not release a swap
+            // chain in full-screen mode").
+            let r = code(sc.SetFullscreenState(true, None));
+            if r == 0 {
+                sc.SetFullscreenState(false, None)
+                    .expect("windowed again after full screen");
+            }
+            let refused_or_granted = r == 0 || r == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE.0;
+            note(
+                "full screen refused or granted",
+                (i32::from(refused_or_granted), 0),
+            );
             note("latency", (code(sc.GetMaximumFrameLatency()), 0));
             let d0 = sc.GetDesc().expect("its description");
             note("windowed", (d0.Windowed.0, d0.BufferUsage.0));
