@@ -616,10 +616,89 @@ fn pixel_outputs(words: &[u32]) -> Option<u32> {
     Some(bits)
 }
 
+/// Rewrites a fragment shader's `Location 1` output variable(s) to
+/// `Location 0, Index 1` for dual-source blending (`SRC1_*` blend factors):
+/// D3D12 binds `SV_Target1` as the second blend source of render target 0
+/// when the pipeline's blend state names one, while Vulkan requires the
+/// variable to be decorated with `Location 0` and `Index 1` (and forbids
+/// any fragment output at `Location >= maxFragmentDualSrcAttachments`).
+///
+/// Returns `None` where the module has no `Location 1` `Output` variable,
+/// already carries an `Index` decoration on an output, uses member
+/// locations in an output block, or cannot be read.
+fn dual_source_outputs(words: &[u32]) -> Option<Vec<u32>> {
+    use std::collections::HashSet;
+    if words.len() < 5 {
+        return None;
+    }
+    let mut outputs: HashSet<u32> = HashSet::new();
+    let mut indexed: HashSet<u32> = HashSet::new();
+    let mut loc1: Vec<u32> = Vec::new();
+    let mut at = 5;
+    while at < words.len() {
+        let n = (words[at] >> 16) as usize;
+        if n == 0 || at + n > words.len() {
+            return None;
+        }
+        let i = &words[at..at + n];
+        match i[0] & 0xffff {
+            // OpDecorate %id Location 1
+            71 if n >= 4 && i[2] == 30 && i[3] == 1 => loc1.push(i[1]),
+            // OpDecorate %id Index n
+            71 if n >= 4 && i[2] == 32 => {
+                indexed.insert(i[1]);
+            }
+            // OpMemberDecorate %struct m (Location | Index) n
+            72 if n >= 5 && matches!(i[3], 30 | 32) => return None,
+            // OpVariable %type %id Output
+            59 if n >= 4 && i[3] == 3 => {
+                outputs.insert(i[2]);
+            }
+            // OpFunction: declarations are over.
+            54 => break,
+            _ => {}
+        }
+        at += n;
+    }
+    if outputs.iter().any(|v| indexed.contains(v)) {
+        return None;
+    }
+    let to_patch: HashSet<u32> = loc1.into_iter().filter(|v| outputs.contains(v)).collect();
+    if to_patch.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(words.len() + to_patch.len() * 4);
+    out.extend_from_slice(&words[..5]);
+    at = 5;
+    let mut in_header = true;
+    while at < words.len() {
+        let n = (words[at] >> 16) as usize;
+        if n == 0 || at + n > words.len() {
+            return None;
+        }
+        let i = &words[at..at + n];
+        let op = i[0] & 0xffff;
+        if op == 54 {
+            in_header = false;
+        }
+        if in_header && op == 71 && n >= 4 && i[2] == 30 && i[3] == 1 && to_patch.contains(&i[1]) {
+            // OpDecorate %id Location 0, followed by OpDecorate %id Index 1.
+            out.extend_from_slice(&[i[0], i[1], 30, 0]);
+            out.extend_from_slice(&[(4 << 16) | 71, i[1], 32, 1]);
+        } else {
+            out.extend_from_slice(i);
+        }
+        at += n;
+    }
+    Some(out)
+}
+
 /// What a stage's [`Shader`] is made of: its module's bytes (their
-/// BLAKE3), its slot, the root signature (its hash), the pipeline's kind
-/// and the sampler limits its immediate samplers are made within.
-type StageKey = ([u8; 32], Stage, Kind, [u8; 32], u32, u32);
+/// BLAKE3), its slot, the root signature (its hash), the pipeline's kind,
+/// the sampler limits its immediate samplers are made within, and whether
+/// a pixel shader's `Location 1` output is rewritten as dual-source
+/// (`Location 0, Index 1`).
+type StageKey = ([u8; 32], Stage, Kind, [u8; 32], u32, u32, bool);
 
 /// The stages made, by what they are made of, while a pipeline state holds
 /// them: the title makes thousands of pipeline states over far fewer
@@ -644,7 +723,9 @@ fn shader(
     root: &RootInfo,
     kind: Kind,
     limits: (f32, f32),
+    dual_source: bool,
 ) -> Result<(Arc<Shader>, Notes)> {
+    let dual_source = dual_source && slot == Stage::Pixel;
     let hash = *blake3::hash(bytes).as_bytes();
     let key = (
         hash,
@@ -653,6 +734,7 @@ fn shader(
         root.hash,
         limits.0.to_bits(),
         limits.1.to_bits(),
+        dual_source,
     );
     {
         let stages = STAGES.lock().unwrap_or_else(|e| e.into_inner());
@@ -662,7 +744,7 @@ fn shader(
             return Ok((shader, notes.clone()));
         }
     }
-    let (shader, notes) = make_shader(slot, bytes, root, kind, limits, hash)?;
+    let (shader, notes) = make_shader(slot, bytes, root, kind, limits, hash, dual_source)?;
     let mut stages = STAGES.lock().unwrap_or_else(|e| e.into_inner());
     let stages = stages.get_or_insert_with(Stages::default);
     stages
@@ -682,13 +764,25 @@ fn make_shader(
     root: &RootInfo,
     kind: Kind,
     limits: (f32, f32),
-    hash: [u8; 32],
+    mut hash: [u8; 32],
+    dual_source: bool,
 ) -> Result<(Arc<Shader>, Notes)> {
     let name = format!("{slot:?}");
-    let words = spirv_words(&name, bytes)?;
+    let mut words = spirv_words(&name, bytes)?;
     let stage = entry_stage(&words).with_context(|| format!("the {name} shader"))?;
     ensure!(stage == slot, "the {name} slot holds a {stage:?} shader");
     let notes = Notes::read(&words).context("the module's notes")?;
+    if dual_source
+        && stage == Stage::Pixel
+        && let Some(patched) = dual_source_outputs(&words)
+    {
+        let mut h = blake3::Hasher::new();
+        for &w in &patched {
+            h.update(&w.to_le_bytes());
+        }
+        hash = *h.finalize().as_bytes();
+        words = patched;
+    }
     if stage == Stage::Geometry {
         // The geometry stage of rectangle lists binds nothing.
         ensure!(
@@ -996,7 +1090,7 @@ impl Device_Impl {
                 d.vs.is_none() && d.ps.is_none() && d.gs.is_none() && d.ms.is_none(),
                 "a compute shader with graphics stages"
             );
-            let (shader, _) = shader(Stage::Compute, cs_code, &root, Kind::Compute, limits)?;
+            let (shader, _) = shader(Stage::Compute, cs_code, &root, Kind::Compute, limits, false)?;
             h.update(b"compute");
             h.update(&shader.hash);
             let description = *h.finalize().as_bytes();
@@ -1055,16 +1149,16 @@ impl Device_Impl {
         h.update(if kind == Kind::Mesh { b"mesh" } else { b"vert" });
         let geometry = if let Some(ms) = d.ms {
             ensure!(d.gs.is_none(), "a geometry shader in a mesh pipeline");
-            let (shader, _) = shader(Stage::Mesh, ms, root, kind, limits)?;
+            let (shader, _) = shader(Stage::Mesh, ms, root, kind, limits, false)?;
             h.update(&shader.hash);
             Geometry::Mesh { shader }
         } else {
             let vs = d.vs.expect("a vertex pipeline");
-            let (shader, notes) = shader(Stage::Vertex, vs, root, kind, limits)?;
+            let (shader, notes) = shader(Stage::Vertex, vs, root, kind, limits, false)?;
             h.update(&shader.hash);
             let geometry = match d.gs {
                 Some(gs) => {
-                    let (gs, _) = self::shader(Stage::Geometry, gs, root, kind, limits)?;
+                    let (gs, _) = self::shader(Stage::Geometry, gs, root, kind, limits, false)?;
                     h.update(&gs.hash);
                     Some(gs)
                 }
@@ -1110,9 +1204,10 @@ impl Device_Impl {
                 geometry,
             }
         };
+        let blend = cs::blend(&d.blend);
         let pixel = match d.ps {
             Some(ps) => {
-                let (ps, _) = shader(Stage::Pixel, ps, root, kind, limits)?;
+                let (ps, _) = shader(Stage::Pixel, ps, root, kind, limits, blend.dual_source)?;
                 h.update(&ps.hash);
                 Some(ps)
             }
@@ -1127,7 +1222,6 @@ impl Device_Impl {
             "a forced sample count of {}",
             r.forced_sample_count
         );
-        let blend = cs::blend(&d.blend);
         // The render targets the pixel shader writes: D3D12 leaves one it
         // does not declare as it was, whatever the write mask says, where
         // Vulkan writes undefined values to an attachment the fragment
@@ -1224,6 +1318,17 @@ impl Device_Impl {
                     .iter()
                     .enumerate()
                     .map(|(i, &f)| {
+                        // A slot with no format (`UNKNOWN`), or past target 0
+                        // under dual-source blending (Vulkan forbids `SRC1_*`
+                        // factors at attachment indices >=
+                        // `maxFragmentDualSrcAttachments`, 1), is left unblended
+                        // and masked out.
+                        if f == vk::Format::UNDEFINED || (blend.dual_source && i > 0) {
+                            return pl::AttachmentBlend {
+                                write_mask: vk::ColorComponentFlags::empty(),
+                                ..pl::AttachmentBlend::default()
+                            };
+                        }
                         let a = &blend.attachments[i];
                         // A `B8G8R8X8` target is a `B8G8R8A8` image here:
                         // D3D12 reads its destination alpha as 1, Vulkan
@@ -1248,9 +1353,7 @@ impl Device_Impl {
                             src_alpha: factor(a.src_alpha),
                             dst_alpha: factor(a.dst_alpha),
                             alpha_op: a.alpha_op,
-                            write_mask: if f == vk::Format::UNDEFINED
-                                || written.is_some_and(|w| w & (1 << i) == 0)
-                            {
+                            write_mask: if written.is_some_and(|w| w & (1 << i) == 0) {
                                 vk::ColorComponentFlags::empty()
                             } else {
                                 a.write_mask
@@ -1403,6 +1506,68 @@ mod tests {
         let member = w(72, &[20, 0, 30, 1]);
         block.splice(at..at, member);
         assert_eq!(super::pixel_outputs(&block), None);
+    }
+
+    /// Dual-source patching moves only `Output` variables at `Location 1`
+    /// to `Location 0, Index 1`, leaving `Input` variables at `Location 1`
+    /// and modules that already have `Index` or no `Location 1` output alone.
+    #[test]
+    fn dual_source_outputs_moves_location_one_output_to_location_zero_index_one() {
+        let w = |op: u32, rest: &[u32]| {
+            let mut v = vec![((rest.len() as u32 + 1) << 16) | op];
+            v.extend_from_slice(rest);
+            v
+        };
+        let mut words = vec![0x0723_0203, 0x0001_0500, 0, 100, 0];
+        // Input %9 at Location 1; Outputs %10 at Location 0 and %11 at Location 1.
+        words.extend(w(71, &[9, 30, 1]));
+        words.extend(w(71, &[10, 30, 0]));
+        words.extend(w(71, &[11, 30, 1]));
+        words.extend(w(22, &[1, 32]));
+        words.extend(w(23, &[2, 1, 4]));
+        words.extend(w(32, &[3, 1, 2])); // OpTypePointer Input %v4
+        words.extend(w(32, &[4, 3, 2])); // OpTypePointer Output %v4
+        words.extend(w(59, &[3, 9, 1])); // Input %9
+        words.extend(w(59, &[4, 10, 3])); // Output %10
+        words.extend(w(59, &[4, 11, 3])); // Output %11
+        words.extend(w(54, &[5, 6, 0, 7]));
+
+        assert_eq!(super::pixel_outputs(&words), Some(0b11));
+        let patched = super::dual_source_outputs(&words).expect("rewritten");
+        // After patching, both outputs live at Location 0.
+        assert_eq!(super::pixel_outputs(&patched), Some(0b01));
+        // Input %9 keeps Location 1; Output %11 has Location 0 and Index 1.
+        let mut decs = Vec::new();
+        let mut at = 5;
+        while at < patched.len() {
+            let n = (patched[at] >> 16) as usize;
+            let i = &patched[at..at + n];
+            if i[0] & 0xffff == 71 {
+                decs.push((i[1], i[2], i[3]));
+            }
+            if i[0] & 0xffff == 54 {
+                break;
+            }
+            at += n;
+        }
+        assert_eq!(
+            decs,
+            vec![(9, 30, 1), (10, 30, 0), (11, 30, 0), (11, 32, 1)]
+        );
+        // Already patched (has Index): untouched.
+        assert!(super::dual_source_outputs(&patched).is_none());
+        // No Location 1 output (only Input %9 at Location 1): untouched.
+        let mut only_loc0 = vec![0x0723_0203, 0x0001_0500, 0, 100, 0];
+        only_loc0.extend(w(71, &[9, 30, 1]));
+        only_loc0.extend(w(71, &[10, 30, 0]));
+        only_loc0.extend(w(22, &[1, 32]));
+        only_loc0.extend(w(23, &[2, 1, 4]));
+        only_loc0.extend(w(32, &[3, 1, 2]));
+        only_loc0.extend(w(32, &[4, 3, 2]));
+        only_loc0.extend(w(59, &[3, 9, 1]));
+        only_loc0.extend(w(59, &[4, 10, 3]));
+        only_loc0.extend(w(54, &[5, 6, 0, 7]));
+        assert!(super::dual_source_outputs(&only_loc0).is_none());
     }
 
     use super::*;

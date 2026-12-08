@@ -4464,3 +4464,159 @@ fn resolves_of_colour_and_depth_match() {
         assert!(distinct.len() > 1, "{name}: one value");
     }
 }
+
+/// Dual-source blending: a pixel shader that writes `SV_Target0` and
+/// `SV_Target1` (emitted as `Location 0` and `Location 1`, the same
+/// shader a two-target pass uses) blended into one target with `SRC1_*`
+/// factors uses its second output as `Index 1` of target 0, as D3D12
+/// does, without interfering with two-target pipelines built from the
+/// same shader bytecode, on both UNORM and HDR float targets and after
+/// optimised pipeline links land.
+#[test]
+fn dual_source_blending_uses_output_one_as_src1() {
+    const SIZE: (u32, u32) = (4, 4);
+    let (vs, ps) = (colored_vs(), two_targets_ps());
+    // Target cleared to [0.5, 0.5, 0.5, 1.0].
+    // Vertex colour c = [0.4, 0.1, 0.0, 1.0]:
+    //   SV_Target0 = c      = [0.4, 0.1, 0.0, 1.0]
+    //   SV_Target1 = c.bgra = [0.0, 0.1, 0.4, 1.0]
+    // With ONE * src0 + SRC1_COLOR * dst:
+    //   R = 0.4 + 0.0 * 0.5 = 0.40 (102)
+    //   G = 0.1 + 0.1 * 0.5 = 0.15 (38)
+    //   B = 0.0 + 0.4 * 0.5 = 0.20 (51)
+    // Without rewriting Location 1 to Location 0 Index 1, SRC1_COLOR reads
+    // src0 instead of src1 on AMD ([153, 38, 0, 255]) and trips
+    // VUID-vkCmdDraw-maxFragmentDualSrcAttachments-09239.
+    let results = run(|host, device| {
+        let rs = ia_root(device);
+        let mut blend = no_blend();
+        blend.RenderTarget[0] = blend_target(
+            true,
+            D3D12_BLEND_ONE,
+            D3D12_BLEND_SRC1_COLOR,
+            D3D12_COLOR_WRITE_ENABLE_ALL,
+        );
+        let ds_unorm = Pso {
+            vs: Some(&vs),
+            ps: Some(&ps),
+            input: colored_input(),
+            targets: vec![DXGI_FORMAT_R8G8B8A8_UNORM],
+            blend,
+            ..Default::default()
+        }
+        .make(device, host, &rs)
+        .expect("a UNORM dual-source pipeline");
+        // Same shader bytecode in an HDR RGBA16F dual-source pipeline (the
+        // format of the scene colour buffer), with values past 1.0.
+        let ds_hdr = Pso {
+            vs: Some(&vs),
+            ps: Some(&ps),
+            input: colored_input(),
+            targets: vec![DXGI_FORMAT_R16G16B16A16_FLOAT],
+            blend,
+            ..Default::default()
+        }
+        .make(device, host, &rs)
+        .expect("an RGBA16F dual-source pipeline");
+        // Same shader bytecode in a normal two-target pipeline: its
+        // Location 1 output must remain target 1, not Index 1 of target 0.
+        let mrt = Pso {
+            vs: Some(&vs),
+            ps: Some(&ps),
+            input: colored_input(),
+            targets: vec![DXGI_FORMAT_R8G8B8A8_UNORM; 2],
+            blend: no_blend(),
+            ..Default::default()
+        }
+        .make(device, host, &rs)
+        .expect("a two-target pipeline sharing the same pixel shader");
+        // Wait for background optimised links so both fast-link and
+        // optimised-link paths are covered.
+        larp_vk::d3d12::pso::engine_wait_optimised(device);
+
+        let t_unorm = render_target(device, DXGI_FORMAT_R8G8B8A8_UNORM, SIZE, 1);
+        let t_hdr = render_target(device, DXGI_FORMAT_R16G16B16A16_FLOAT, SIZE, 1);
+        let t_mrt0 = render_target(device, DXGI_FORMAT_R8G8B8A8_UNORM, SIZE, 1);
+        let t_mrt1 = render_target(device, DXGI_FORMAT_R8G8B8A8_UNORM, SIZE, 1);
+        let v_unorm = rtvs(device, &[&t_unorm]);
+        let v_hdr = rtvs(device, &[&t_hdr]);
+        let v_mrt = rtvs(device, &[&t_mrt0, &t_mrt1]);
+        let (_vb_u, vb_u) = vertices(
+            device,
+            &quad(-1.0, 1.0, 1.0, -1.0, 0.5, [0.4, 0.1, 0.0, 1.0]),
+        );
+        // HDR: c = [2.0, 0.5, 0.25, 1.0] -> src0 = [2.0, 0.5, 0.25, 1.0],
+        // src1 = [0.25, 0.5, 2.0, 1.0]. Over dst = [12.0, 4.0, 2.0, 1.0]:
+        //   R = 2.0 + 0.25 * 12.0 = 5.0
+        //   G = 0.5 + 0.50 *  4.0 = 2.5
+        //   B = 0.25 + 2.0 *  2.0 = 4.25
+        let (_vb_h, vb_h) = vertices(
+            device,
+            &quad(-1.0, 1.0, 1.0, -1.0, 0.5, [2.0, 0.5, 0.25, 1.0]),
+        );
+        // SAFETY: live objects.
+        let (ru, rh, rm0, rm1) = drawn(device, |list| unsafe {
+            clear(list, &v_unorm, [0.5, 0.5, 0.5, 1.0]);
+            clear(list, &v_hdr, [12.0, 4.0, 2.0, 1.0]);
+            clear(list, &v_mrt, CLEAR);
+            list.SetGraphicsRootSignature(&rs);
+            whole(list, SIZE);
+            list.SetPipelineState(&ds_unorm);
+            ia(list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, &vb_u);
+            list.OMSetRenderTargets(1, Some(&v_unorm.handles[0]), false, None);
+            list.DrawInstanced(6, 1, 0, 0);
+
+            list.SetPipelineState(&ds_hdr);
+            ia(list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, &vb_h);
+            list.OMSetRenderTargets(1, Some(&v_hdr.handles[0]), false, None);
+            list.DrawInstanced(6, 1, 0, 0);
+
+            list.SetPipelineState(&mrt);
+            ia(list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, &vb_u);
+            list.OMSetRenderTargets(2, Some(v_mrt.handles.as_ptr()), false, None);
+            list.DrawInstanced(6, 1, 0, 0);
+
+            (
+                read_target(device, list, &t_unorm),
+                read_target(device, list, &t_hdr),
+                read_target(device, list, &t_mrt0),
+                read_target(device, list, &t_mrt1),
+            )
+        });
+        (ru.pixels(), rh.pixels(), rm0.pixels(), rm1.pixels())
+    });
+    let Some((_, (u0, h0, m00, m10))) = results.first() else {
+        return;
+    };
+    for (_, (u, h, m0, m1)) in &results[1..] {
+        close("dual-source UNORM", u, u0, SIZE.0, 1);
+        assert_eq!(h, h0, "dual-source RGBA16F");
+        close("two-target 0", m0, m00, SIZE.0, 1);
+        close("two-target 1", m1, m10, SIZE.0, 1);
+    }
+    let (u, h, m0, m1) = &results.last().unwrap().1;
+    close(
+        "dual-source UNORM expected",
+        &px(u, 4, 1, 1),
+        &[102, 38, 51, 255],
+        1,
+        1,
+    );
+    // Exact half-float values: 5.0 = 0x4500, 2.5 = 0x4100, 4.25 = 0x4440, 1.0 = 0x3c00.
+    let f16_px: [u16; 4] = std::array::from_fn(|i| u16::from_le_bytes([h[2 * i], h[2 * i + 1]]));
+    assert_eq!(f16_px, [0x4500, 0x4100, 0x4440, 0x3c00]);
+    close(
+        "two-target 0 expected",
+        &px(m0, 4, 1, 1),
+        &[102, 26, 0, 255],
+        1,
+        1,
+    );
+    close(
+        "two-target 1 expected",
+        &px(m1, 4, 1, 1),
+        &[0, 26, 102, 255],
+        1,
+        1,
+    );
+}
