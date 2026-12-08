@@ -479,6 +479,49 @@ pub(crate) fn note_target(resource: crate::object::This) {
 }
 
 #[cfg(feature = "diagnostics")]
+/// Sizes `<w>x<h>` listed (comma-separated) in the variable `name`, read once by the caller.
+fn sizes(name: &str) -> Vec<(u64, u32)> {
+    std::env::var(name)
+        .unwrap_or_default()
+        .split(',')
+        .filter_map(|s| s.trim().split_once('x'))
+        .filter_map(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))
+        .collect()
+}
+
+#[cfg(feature = "diagnostics")]
+/// `LARP_DUMP_READS=<w>x<h>[,...]`: textures of those sizes a dumped frame's
+/// shaders read are dumped with its targets (a compute pass's output read
+/// by a draw, which no draw renders to).
+pub(crate) fn note_read(resource: crate::object::This) {
+    static WANTED: std::sync::OnceLock<Vec<(u64, u32)>> = std::sync::OnceLock::new();
+    let wanted = WANTED.get_or_init(|| sizes("LARP_DUMP_READS"));
+    if wanted.is_empty() || resource.is_null() || !dumped(crate::queue::presented() + 1) {
+        return;
+    }
+    let Some(copy) = crate::resource::host_copy(resource) else { return };
+    // SAFETY: a live resource.
+    let d = unsafe { copy.texture.GetDesc() };
+    if !wanted.contains(&(d.Width, d.Height)) {
+        return;
+    }
+    let mut targets = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
+    if !targets.iter().any(|&(r, _)| r == resource as usize) {
+        targets.push((resource as usize, copy));
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+/// `LARP_DUMP_RAW=<w>x<h>[,...]`: dumped textures of those sizes are also
+/// written as they are, `<name>-p<row pitch>.raw` (every row of the first
+/// level and slice, `pitch` bytes apart), to compare values the pictures
+/// scale.
+fn raw_wanted(width: u64, height: u32) -> bool {
+    static WANTED: std::sync::OnceLock<Vec<(u64, u32)>> = std::sync::OnceLock::new();
+    WANTED.get_or_init(|| sizes("LARP_DUMP_RAW")).contains(&(width, height))
+}
+
+#[cfg(feature = "diagnostics")]
 /// At the present of frame `frame`: saves the noted targets.
 pub(crate) fn dump_targets(frame: u64) {
     let targets = std::mem::take(&mut *TARGETS.lock().unwrap_or_else(|e| e.into_inner()));
@@ -1196,11 +1239,16 @@ fn dump_one(
             };
             tracing::debug!(?resource, depths = ?most(depths), top_bytes = ?most(tops), "capture: a 24-bit depth plane's values (value, texels)");
         }
+        let name = format!("frame-{frame}-{i:02}-{resource:?}-{}x{}-f{}", d.Width, d.Height, d.Format.0);
+        if raw_wanted(d.Width, d.Height)
+            && let Some(dir) = folder()
+        {
+            let path = dir.join(format!("{name}-p{pitch}.raw"));
+            if let Err(e) = std::fs::write(&path, rows) {
+                tracing::warn!(path = %path.display(), "capture: raw texels not written: {e}");
+            }
+        }
         if let Some(rgba) = to_rgba(f.Format.0 as u32, f.Width as usize, f.Height as usize, pitch, rows) {
-            let name = format!(
-                "frame-{frame}-{i:02}-{resource:?}-{}x{}-f{}",
-                d.Width, d.Height, d.Format.0
-            );
             save_as(&name, f.Width, f.Height, f.Width as usize * 4, false, &rgba);
         } else {
             tracing::debug!(format = f.Format.0, ?resource, "capture: a target not dumped, for its format");

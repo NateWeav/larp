@@ -7443,6 +7443,8 @@ fn readable(
             };
             #[cfg(feature = "diagnostics")]
             drawstat::add(drawstat::TEXTURE_RESOLVED, u64::from(side.copy.is_some()));
+            #[cfg(feature = "diagnostics")]
+            crate::capture::note_read(this);
             // A view the title placed, in another format, in the memory of
             // a texture the host writes: that texture's texels, copied on
             // the host (title memory does not have them).
