@@ -686,6 +686,27 @@ impl Engine {
         })
     }
 
+    /// Whether making `desc` would compile nothing: every part the driver
+    /// compiles is kept (in the store, on disk or queued for it): the
+    /// shader libraries (`FastLink`), with their optimised link
+    /// (`Libraries`), or the whole pipeline (`Whole`). The interface
+    /// libraries keep nothing (their driver data is empty) and are made in
+    /// microseconds; they count as kept.
+    pub fn stored(&self, desc: &GraphicsDesc) -> bool {
+        let s = &self.shared;
+        let parts = self.parts(desc);
+        let kept = |key: Key| s.store.has(&key.name());
+        match s.mode {
+            LinkMode::Whole => kept(parts.pipeline("whole")),
+            mode => {
+                [Part::PreRaster, Part::Fragment]
+                    .iter()
+                    .all(|&p| parts.get(p).is_none_or(kept))
+                    && (mode == LinkMode::FastLink || kept(parts.pipeline("optimised")))
+            }
+        }
+    }
+
     /// A compute pipeline (`CreateComputePipelineState`). Identical
     /// descriptions (shader and immediate samplers) share one `VkPipeline`
     /// while one of them is held, as graphics pipelines share a link; its

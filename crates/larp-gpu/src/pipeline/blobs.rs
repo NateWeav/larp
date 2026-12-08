@@ -718,6 +718,10 @@ fn pipeline_in<T>(
         WARMING.set((true, true));
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
     }
+    // On the Vulkan host (no blobs, [`vulkan_keeps_its_own`]) the engine
+    // knows itself whether it has a pipeline's compiled parts: made only
+    // for them, one whose parts are all kept is passed over there.
+    let vulkan_warming = store.is_none() && WARMING.get().0 && kind != "compute" && crate::host::on_vulkan();
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
     let began = Instant::now();
     let (found, replace) = match store.map_or(Found::Absent, |store| read(store, name)) {
@@ -774,7 +778,17 @@ fn pipeline_in<T>(
     let created = Instant::now();
     let pso = {
         let _call = call("make", name);
-        create(None)?
+        if vulkan_warming {
+            match larp_vk::d3d12::pso::warm_only(|| create(None)) {
+                Err(e) if e.code() == windows::Win32::Foundation::E_ABORT => {
+                    WARMING.set((true, true));
+                    return Err(e);
+                }
+                made => made?,
+            }
+        } else {
+            create(None)?
+        }
     };
     let driver = created.elapsed();
     COUNTS.without[kind].add(driver);

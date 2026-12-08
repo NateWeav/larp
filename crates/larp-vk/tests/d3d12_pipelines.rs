@@ -874,6 +874,60 @@ fn a_pipeline_state_a_list_sets_and_never_draws_with_gets_no_optimised_link() {
     });
 }
 
+/// Made only to have its parts compiled and kept (`warm_only`), a graphics
+/// pipeline state is made while a part is new and passed over (`E_ABORT`,
+/// nothing linked) once they are all kept; outside `warm_only`, and with
+/// a new part, it is made.
+#[test]
+fn a_pipeline_whose_parts_are_kept_is_passed_over_when_made_only_to_keep_them() {
+    use larp_vk::d3d12::pso::{PASSED_OVER, engine_counts, warm_only};
+    use std::sync::atomic::Ordering::Relaxed;
+    let (vs, ps, other) = (
+        vertex(),
+        pixel([0.31, 0.62, 0.93]),
+        pixel([0.93, 0.62, 0.31]),
+    );
+    on_vulkan_alone(|device| {
+        let host = Host::Vulkan;
+        let rs = graphics_root(&device);
+        let frag = larp_vk::pipeline::Part::Fragment.index();
+        let c = engine_counts(&device).expect("our device");
+        let before = PASSED_OVER.load(Relaxed);
+        let first = warm_only(|| graphics_pso(&device, host, &rs, &vs, &ps));
+        assert!(first.is_ok(), "new parts: made");
+        assert_eq!(PASSED_OVER.load(Relaxed), before);
+        drop(first);
+        let made = engine_counts(&device).expect("our device");
+        if made.libraries[frag].compiled.n == c.libraries[frag].compiled.n {
+            eprintln!("skipped: the driver kept nothing of the pixel shader's library");
+            return;
+        }
+        let links = made.fast_links.n + made.inline_links.n() + made.whole.n();
+        let again = warm_only(|| graphics_pso(&device, host, &rs, &vs, &ps));
+        assert_eq!(
+            again.as_ref().err().map(|e| e.code()),
+            Some(windows::Win32::Foundation::E_ABORT),
+            "kept parts: passed over"
+        );
+        assert_eq!(PASSED_OVER.load(Relaxed), before + 1);
+        let after = engine_counts(&device).expect("our device");
+        assert_eq!(
+            after.fast_links.n + after.inline_links.n() + after.whole.n(),
+            links,
+            "nothing linked"
+        );
+        assert!(
+            graphics_pso(&device, host, &rs, &vs, &ps).is_ok(),
+            "outside warm_only: made"
+        );
+        assert!(
+            warm_only(|| graphics_pso(&device, host, &rs, &vs, &other)).is_ok(),
+            "a new pixel shader: made"
+        );
+        assert_eq!(PASSED_OVER.load(Relaxed), before + 1);
+    });
+}
+
 #[test]
 fn two_pipelines_sharing_a_vertex_shader_compile_it_once() {
     let (vs, red, green) = (vertex(), pixel([1.0, 0.0, 0.0]), pixel([0.0, 1.0, 0.0]));

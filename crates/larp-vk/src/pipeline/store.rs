@@ -224,6 +224,25 @@ impl Store {
         found
     }
 
+    /// Whether an entry named `name` is kept: in memory (queued for the
+    /// writer, or without a scope), or a file of that name on disk. Not
+    /// read: one that turns out damaged or foreign when [`Store::get`]
+    /// reads it is compiled again then.
+    pub fn has(&self, name: &str) -> bool {
+        if self
+            .memory
+            .entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(name)
+        {
+            return true;
+        }
+        self.dir
+            .as_deref()
+            .is_some_and(|dir| path_of(dir, name).is_file())
+    }
+
     /// Keeps `data` under `name`: in memory, and on disk where there is a
     /// scope, over an entry already there only with `replace` (the one
     /// there was damaged, foreign or refused by the driver).
@@ -484,6 +503,31 @@ mod tests {
             assert!(request(&store, own), "{scope} finds its own entry");
             assert_eq!(store.counts().written, 0);
         }
+    }
+
+    /// An entry is kept from its `put`: in memory while queued, then on
+    /// disk, where a new store of the scope finds it without reading it;
+    /// another scope's store does not.
+    #[test]
+    fn an_entry_is_had_from_its_put_and_on_disk_in_its_scope_alone() {
+        let scratch = Scratch::new();
+        let root = Some(scratch.0.as_path());
+        let id = identity(0x1002, 0xab);
+        let scope = "vulkan-v1-0011223344556677-0000000000000001-plain";
+        let store = Store::new(root, Some(scope), id);
+        assert!(!store.has(NAME));
+        store.put(NAME, data(&id, b"compiled"), false);
+        assert!(store.has(NAME), "queued or written");
+        store.flush();
+        assert!(store.has(NAME), "written");
+        drop(store);
+        assert!(Store::new(root, Some(scope), id).has(NAME));
+        let other = "vulkan-v1-0011223344556677-0000000000000002-plain";
+        assert!(!Store::new(root, Some(other), id).has(NAME));
+        let unscoped = Store::new(root, None, id);
+        assert!(!unscoped.has(NAME));
+        unscoped.put(NAME, data(&id, b"compiled"), false);
+        assert!(unscoped.has(NAME), "kept in memory without a scope");
     }
 
     #[test]

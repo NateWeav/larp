@@ -1108,6 +1108,10 @@ impl Device_Impl {
         let (desc, kind) = self.graphics(d, &root, limits, &mut h)?;
         let description = *h.finalize().as_bytes();
         check_cached(core, d.cached, &description)?;
+        if WARM_ONLY.get() && core.engine.stored(&desc) {
+            PASSED_OVER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Err(PassedOver.into());
+        }
         let pipeline = core.engine.graphics(&desc)?;
         Ok(self.object(kind, pipeline, root, d, description))
     }
@@ -1451,6 +1455,46 @@ impl Device_Impl {
     }
 }
 
+thread_local! {
+    /// This thread creates pipeline states only to have their parts
+    /// compiled and kept ([`warm_only`]).
+    static WARM_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Graphics pipeline states passed over by [`warm_only`].
+pub static PASSED_OVER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Runs `f`, in which a graphics pipeline state created whose compiled
+/// parts the engine keeps already ([`crate::pipeline::Engine::stored`]) is
+/// not made: its creation answers `E_ABORT` and nothing is linked. For a
+/// caller that creates pipelines only to have them compiled and kept, and
+/// creates each again when it is used (`larp-gpu`'s warm-up, which creates
+/// every pipeline the title made in an earlier run): linking and releasing
+/// them costs time and leaves the driver's memory larger. Compute
+/// pipelines are made as always.
+pub fn warm_only<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            WARM_ONLY.set(self.0);
+        }
+    }
+    let _restore = Restore(WARM_ONLY.replace(true));
+    f()
+}
+
+/// A creation passed over in [`warm_only`].
+#[derive(Debug)]
+struct PassedOver;
+
+impl std::fmt::Display for PassedOver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("passed over: its compiled parts are kept already")
+    }
+}
+
+impl std::error::Error for PassedOver {}
+
 /// Checks a cached blob passed back (the module's notes); nothing to check
 /// where none is.
 fn check_cached(
@@ -1470,6 +1514,9 @@ fn check_cached(
 /// it refuses). Said in the log but for a cached blob, which `larp-gpu`
 /// expects to be refused now and then.
 fn answer(what: &str, e: anyhow::Error) -> HRESULT {
+    if e.downcast_ref::<PassedOver>().is_some() {
+        return windows::Win32::Foundation::E_ABORT;
+    }
     if let Some(Code(code)) = e.chain().find_map(|c| c.downcast_ref::<Code>()) {
         tracing::debug!(error = %format!("{e:#}"), "{what}: the cached blob refused");
         return *code;
