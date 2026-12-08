@@ -212,7 +212,7 @@ fn run_inner(
     shader_replace::open_for(code).map_err(anyhow::Error::msg)?;
     // `LARP_HOST_MAX_WAVE=32`: translate as for a host whose waves have
     // at most 32 lanes (as the runtime does on such a card).
-    if let Some(n) = std::env::var("LARP_HOST_MAX_WAVE").ok().and_then(|v| v.parse().ok()) {
+    if let Some(n) = host_max_wave_from_env(std::env::var("LARP_HOST_MAX_WAVE").ok().as_deref()) {
         larp_shader::emit::set_host_max_wave(n);
     }
     let dll = validate.then(Validator::default_path).flatten();
@@ -623,21 +623,27 @@ fn check(
     if t.list && shader.root_srvs.contains(&emit::SLOT_SHIFTS) {
         t.lines.push(format!("{}  adds raw view shifts (t253)", label()));
     }
-    if let Some(words) = shader.spirv() {
-        return check_spirv(&words, shader.stage, t, label);
-    }
-    // `LARP_EMIT_DUMP` with `--list`: every emitted shader as a file.
+    // `LARP_EMIT_DUMP` with `--list`: every emitted shader as a file (`.dxil`, or `.spv` with
+    // `--spirv`); with `LARP_EMIT_DUMP_HASH=<text>`, only those whose label holds it.
     if t.list
         && let Ok(dir) = std::env::var("LARP_EMIT_DUMP")
+        && std::env::var("LARP_EMIT_DUMP_HASH").map_or(true, |h| label().contains(h.trim()))
     {
         let name: String = label()
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
             .collect();
-        let _ = std::fs::write(
-            format!("{dir}/{}.dxil", &name[name.len().saturating_sub(100)..]),
-            &shader.dxil,
-        );
+        let name = &name[name.len().saturating_sub(100)..];
+        let _ = match shader.spirv() {
+            Some(words) => std::fs::write(
+                format!("{dir}/{name}.spv"),
+                words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>(),
+            ),
+            None => std::fs::write(format!("{dir}/{name}.dxil"), &shader.dxil),
+        };
+    }
+    if let Some(words) = shader.spirv() {
+        return check_spirv(&words, shader.stage, t, label);
     }
     if let Some((h, stub_ps)) = &checks.host {
         let made = match shader.stage {
@@ -923,4 +929,29 @@ fn tally_structured(program: &ir::Program, s: &structure::Structured, t: &mut Ta
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Parses the `LARP_HOST_MAX_WAVE` override. Trim shell-added whitespace,
+/// as other LARP switches do.
+fn host_max_wave_from_env(value: Option<&str>) -> Option<u32> {
+    value.and_then(|value| value.trim().parse().ok())
+}
+
+#[cfg(test)]
+mod host_max_wave_tests {
+    use super::host_max_wave_from_env;
+
+    #[test]
+    fn host_max_wave_accepts_shell_whitespace() {
+        assert_eq!(host_max_wave_from_env(Some("32 ")), Some(32));
+        assert_eq!(host_max_wave_from_env(Some(" 64\n")), Some(64));
+        assert_eq!(host_max_wave_from_env(Some("\t32\r\n")), Some(32));
+    }
+
+    #[test]
+    fn host_max_wave_ignores_missing_or_invalid_values() {
+        for value in [None, Some(""), Some("   "), Some("abc"), Some("4294967296")] {
+            assert_eq!(host_max_wave_from_env(value), None, "{value:?}");
+        }
+    }
 }

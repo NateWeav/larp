@@ -224,8 +224,9 @@ fn the_dxil_of_hand_built_modules_is_unchanged() {
         let p = random(&mut rng, 3, 0);
         h.update(&build(&p).finish());
     }
-    // (made by the DXIL writer before the SPIR-V writer came)
-    assert_eq!(&h.finalize().to_hex()[..16], "a08f784b05b775b3");
+    // (made by upstream's DXIL writer alone, origin/release/amd-v1.2.4, with
+    // these programs: the SPIR-V writer beside it changes none of its bytes)
+    assert_eq!(&h.finalize().to_hex()[..16], "cc18240a0484a94d");
 }
 
 /// Runs the random programs that end on the host's Vulkan driver and

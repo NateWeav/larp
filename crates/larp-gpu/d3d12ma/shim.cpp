@@ -70,6 +70,28 @@ extern "C" HRESULT larp_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapt
 // texture with all its levels takes under 128 KiB; the device says whether one asked is allowed.
 static const UINT64 SMALL_MOST = 128 << 10;
 
+// `ID3D12Device::GetResourceAllocationInfo` on Windows takes the result's buffer as a hidden argument
+// after `this` (the COM ABI of a method returning a structure; DirectX-Headers spells it out on
+// Windows GNU). It is called here through the vtable with that buffer, and the result is read from
+// the buffer, not from the address the method returns: a device implemented outside C++ (the Vulkan
+// host's, larp-vk, by windows-rs) fills the buffer but leaves the returned address undefined, which
+// a C++ call by value reads. A D3D12 driver fills the same buffer.
+static D3D12_RESOURCE_ALLOCATION_INFO allocation_info(ID3D12Device* device, const D3D12_RESOURCE_DESC* desc) {
+#if defined(_WIN32)
+    // IUnknown (3) and ID3D12Object (4) methods, then ID3D12Device's from GetNodeCount (7) to
+    // CopyDescriptorsSimple (24): GetResourceAllocationInfo is the 26th entry.
+    const size_t AT = 25;
+    using Method = void(STDMETHODCALLTYPE*)(ID3D12Device*, D3D12_RESOURCE_ALLOCATION_INFO*, UINT, UINT,
+                                            const D3D12_RESOURCE_DESC*);
+    D3D12_RESOURCE_ALLOCATION_INFO info = {};
+    const Method method = reinterpret_cast<Method>((*reinterpret_cast<void***>(device))[AT]);
+    method(device, &info, 0, 1, desc);
+    return info;
+#else
+    return device->GetResourceAllocationInfo(0, 1, desc);
+#endif
+}
+
 // What `desc` takes placed on 4 KiB, where that is allowed and is less than `whole` (what it takes
 // at the default alignment): `desc` then names that alignment, as the placed texture's description
 // must. Not for a target (the host allows those only the default) nor a texture of several samples.
@@ -82,7 +104,7 @@ static bool on_4k(ID3D12Device* device, D3D12_RESOURCE_DESC* desc, D3D12_RESOURC
         (desc->Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)))
         return false;
     desc->Alignment = D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT;
-    const D3D12_RESOURCE_ALLOCATION_INFO on = device->GetResourceAllocationInfo(0, 1, desc);
+    const D3D12_RESOURCE_ALLOCATION_INFO on = allocation_info(device, desc);
     if (on.SizeInBytes != UINT64_MAX && on.Alignment == D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT &&
         on.SizeInBytes < whole->SizeInBytes) {
         *whole = on;
@@ -146,7 +168,7 @@ extern "C" HRESULT larp_d3d12ma_texture(Heaps* heaps, ID3D12Device* device, cons
     *how = 0;
     *saved = 0;
     D3D12_RESOURCE_DESC desc = *asked;
-    const D3D12_RESOURCE_ALLOCATION_INFO whole = device->GetResourceAllocationInfo(0, 1, &desc);
+    const D3D12_RESOURCE_ALLOCATION_INFO whole = allocation_info(device, &desc);
     if (whole.SizeInBytes == UINT64_MAX) return E_INVALIDARG;
     D3D12_RESOURCE_ALLOCATION_INFO info = whole;
     if (on_4k(device, &desc, &info)) {
