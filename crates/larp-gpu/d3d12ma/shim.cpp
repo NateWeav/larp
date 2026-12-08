@@ -70,13 +70,25 @@ extern "C" HRESULT larp_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapt
 // texture with all its levels takes under 128 KiB; the device says whether one asked is allowed.
 static const UINT64 SMALL_MOST = 128 << 10;
 
-// DirectX-Headers exposes the COM return buffer explicitly on Windows GNU.
+// `ID3D12Device::GetResourceAllocationInfo` on Windows takes the result's buffer as a hidden argument
+// after `this` (the COM ABI of a method returning a structure; DirectX-Headers spells it out on
+// Windows GNU). It is called here through the vtable with that buffer, and the result is read from
+// the buffer, not from the address the method returns: a device implemented outside C++ (the Vulkan
+// host's, larp-vk, by windows-rs) fills the buffer but leaves the returned address undefined, which
+// a C++ call by value reads. A D3D12 driver fills the same buffer.
 static D3D12_RESOURCE_ALLOCATION_INFO allocation_info(ID3D12Device* device, const D3D12_RESOURCE_DESC* desc) {
-#if defined(_MSC_VER) || !defined(_WIN32)
-    return device->GetResourceAllocationInfo(0, 1, desc);
+#if defined(_WIN32)
+    // IUnknown (3) and ID3D12Object (4) methods, then ID3D12Device's from GetNodeCount (7) to
+    // CopyDescriptorsSimple (24): GetResourceAllocationInfo is the 26th entry.
+    const size_t AT = 25;
+    using Method = void(STDMETHODCALLTYPE*)(ID3D12Device*, D3D12_RESOURCE_ALLOCATION_INFO*, UINT, UINT,
+                                            const D3D12_RESOURCE_DESC*);
+    D3D12_RESOURCE_ALLOCATION_INFO info = {};
+    const Method method = reinterpret_cast<Method>((*reinterpret_cast<void***>(device))[AT]);
+    method(device, &info, 0, 1, desc);
+    return info;
 #else
-    D3D12_RESOURCE_ALLOCATION_INFO info;
-    return *device->GetResourceAllocationInfo(&info, 0, 1, desc);
+    return device->GetResourceAllocationInfo(0, 1, desc);
 #endif
 }
 
