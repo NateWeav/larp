@@ -14265,6 +14265,22 @@ pub(crate) fn vulkan_pipeline_counts(now: bool) {
         let mut last = SCOPES.lock().unwrap_or_else(|e| e.into_inner());
         let before = last.replace(now).unwrap_or_default();
         tracing::info!("vulkan {}", larp_vk::d3d12::draw::scope_counts_line(&before, &now));
+        // Textures placed on used memory, started by zeroing flushes that
+        // wait for the work in flight on every queue: how often that ties
+        // the queues together.
+        static ALIASED: Mutex<[u64; 4]> = Mutex::new([0; 4]);
+        let now = device.core.aliased.each_ref().map(|c| c.load(Ordering::Relaxed));
+        let mut last = ALIASED.lock().unwrap_or_else(|e| e.into_inner());
+        let [flushes, started, moved, left] = std::array::from_fn(|i| now[i] - last[i]);
+        *last = now;
+        tracing::info!(
+            flushes,
+            started,
+            moved_by_a_list = moved,
+            left,
+            "vulkan textures on used memory since the last line: zeroing flushes that waited for the work in flight, \
+             textures they started, textures a list had started first, flushes that left them (a fence not reached)"
+        );
     }
 }
 

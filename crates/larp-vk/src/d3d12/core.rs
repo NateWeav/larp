@@ -291,6 +291,9 @@ pub struct Core {
     /// The rendering scopes of every list closed so far
     /// ([`crate::d3d12::draw::scope_counts`]).
     pub scopes: Mutex<crate::d3d12::draw::ScopeCounts>,
+    /// Textures on used memory ([`Core::init_aliased_image`]), counted for
+    /// the log: [`ALIASED_FLUSHES`] and the rest by those indices.
+    pub aliased: [AtomicU64; 4],
     /// Where the lists were when the device is lost
     /// ([`crate::d3d12::crumbs`]); `None` where they are off or the device
     /// has no `VK_AMD_buffer_marker`.
@@ -308,6 +311,17 @@ fn timeline(vk: &crate::Device, initial: u64) -> std::result::Result<vk::Semapho
     // SAFETY: a live device and a plain creation.
     unsafe { vk.raw().create_semaphore(&info, None) }
 }
+
+/// [`Core::aliased`]: zeroing flushes submitted waiting for the work in
+/// flight on some queue (every later submission waits for the flush).
+pub const ALIASED_FLUSHES: usize = 0;
+/// Textures on used memory started by a flush.
+pub const ALIASED_STARTED: usize = 1;
+/// Textures on used memory a list had moved out of `UNDEFINED` first.
+pub const ALIASED_MOVED: usize = 2;
+/// Flushes that left their textures on used memory for later: a
+/// submission still to run waited for a fence not reached.
+pub const ALIASED_LEFT: usize = 3;
 
 /// `LARP_VK_OPTIMISERS`: the threads making optimised links, `0` for none
 /// (every pipeline stays fast-linked); unset or not a number: the engine's
@@ -438,6 +452,7 @@ impl Core {
             zero_timeline,
             zero_flushed: AtomicU64::new(0),
             scopes: Mutex::default(),
+            aliased: Default::default(),
             crumbs: None,
             isolate: Isolate::from_env(),
         };
@@ -864,27 +879,37 @@ impl Core {
         // submitted so far, where that can be waited for, those no list
         // has moved out of `UNDEFINED` yet.
         let mut after: Vec<(vk::Semaphore, u64)> = Vec::new();
-        if !z.aliased.is_empty()
-            && let Some(values) = self.quiet()
-        {
-            for image in std::mem::take(&mut z.aliased) {
-                let mut global = image.global.lock().unwrap_or_else(|e| e.into_inner());
-                if global.iter().all(|&g| g == vk::ImageLayout::UNDEFINED) {
-                    for (unit, g) in global.iter_mut().enumerate() {
-                        let (_, _, plane) = image.unit_split(unit as u32);
-                        *g = image.home(plane);
+        if !z.aliased.is_empty() {
+            match self.quiet() {
+                None => {
+                    self.aliased[ALIASED_LEFT].fetch_add(1, Ordering::Relaxed);
+                }
+                Some(values) => {
+                    let mut started = 0;
+                    for image in std::mem::take(&mut z.aliased) {
+                        let mut global = image.global.lock().unwrap_or_else(|e| e.into_inner());
+                        if global.iter().all(|&g| g == vk::ImageLayout::UNDEFINED) {
+                            for (unit, g) in global.iter_mut().enumerate() {
+                                let (_, _, plane) = image.unit_split(unit as u32);
+                                *g = image.home(plane);
+                            }
+                            drop(global);
+                            z.images.push((image, false));
+                            started += 1;
+                        } else {
+                            self.aliased[ALIASED_MOVED].fetch_add(1, Ordering::Relaxed);
+                        }
                     }
-                    drop(global);
-                    z.images.push((image, false));
+                    self.aliased[ALIASED_STARTED].fetch_add(started, Ordering::Relaxed);
+                    after = self
+                        .slots
+                        .iter()
+                        .zip(values)
+                        .filter(|&(_, v)| v != 0)
+                        .map(|(s, v)| (s.timeline, v))
+                        .collect();
                 }
             }
-            after = self
-                .slots
-                .iter()
-                .zip(values)
-                .filter(|&(_, v)| v != 0)
-                .map(|(s, v)| (s.timeline, v))
-                .collect();
         }
         if z.pending.is_empty() && z.images.is_empty() {
             return Ok(z.flushed);
@@ -938,6 +963,9 @@ impl Core {
                 .value(value)
                 .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
             let commands = [vk::CommandBufferSubmitInfo::default().command_buffer(command)];
+            if !after.is_empty() {
+                self.aliased[ALIASED_FLUSHES].fetch_add(1, Ordering::Relaxed);
+            }
             let wait: Vec<_> = after
                 .iter()
                 .map(|&(semaphore, value)| {
