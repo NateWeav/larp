@@ -508,46 +508,17 @@ fn texel(w: &mut Writer, image: &Image, values: &[V]) -> R<Id> {
     Ok(w.emit(SpvOp::CompositeConstruct, v4, &parts))
 }
 
-/// A half (the low 16 bits of `v`) as a float, bit for bit: denormals
-/// scaled exactly, infinities and NaNs with their payloads.
+/// A half (the low 16 bits of `v`) as a float: `UnpackHalf2x16`'s first
+/// component, which is the low half's, one conversion instruction where
+/// the device has one (as DXIL's `legacyF16ToF32` is), in place of the
+/// twenty operations of a conversion by the fields. Denormals widen
+/// exactly, infinities and NaNs keep their payloads where the device's
+/// conversion does (`every_half_widens_bit_for_bit_on_the_gpu`).
 fn half_to_float(w: &mut Writer, v: Id) -> Id {
-    let u = w.b.u32();
     let f = w.b.f32();
-    let bool_t = w.b.bool();
-    let k = |w: &mut Writer, x: u32| w.b.uint(x);
-    let (k16, k10, k13, k23) = (k(w, 16), k(w, 10), k(w, 13), k(w, 23));
-    let low = k(w, 0xFFFF);
-    let h = w.emit(SpvOp::BitwiseAnd, u, &[v, low]);
-    let sign_bit = k(w, 0x8000);
-    let sign = w.emit(SpvOp::BitwiseAnd, u, &[h, sign_bit]);
-    let sign = w.emit(SpvOp::ShiftLeftLogical, u, &[sign, k16]);
-    let e = w.emit(SpvOp::ShiftRightLogical, u, &[h, k10]);
-    let k1f = k(w, 0x1F);
-    let e = w.emit(SpvOp::BitwiseAnd, u, &[e, k1f]);
-    let k3ff = k(w, 0x3FF);
-    let mant = w.emit(SpvOp::BitwiseAnd, u, &[h, k3ff]);
-    let mant13 = w.emit(SpvOp::ShiftLeftLogical, u, &[mant, k13]);
-    // normal: the exponent rebased (15 to 127)
-    let k112 = k(w, 112);
-    let ne = w.emit(SpvOp::IAdd, u, &[e, k112]);
-    let ne = w.emit(SpvOp::ShiftLeftLogical, u, &[ne, k23]);
-    let normal = w.emit(SpvOp::BitwiseOr, u, &[ne, mant13]);
-    // infinity or NaN
-    let inf = k(w, 0x7F80_0000);
-    let special = w.emit(SpvOp::BitwiseOr, u, &[inf, mant13]);
-    // denormal (or zero): the mantissa times 2^-24, exact
-    let m = w.emit(SpvOp::ConvertUToF, f, &[mant]);
-    let scale = w.b.float_bits(2f32.powi(-24).to_bits());
-    let d = w.emit(SpvOp::FMul, f, &[m, scale]);
-    w.b.decorate(d, Decoration::NoContraction, &[]);
-    let denormal = w.emit(SpvOp::Bitcast, u, &[d]);
-    let (zero, k31) = (k(w, 0), k(w, 31));
-    let is_small = w.emit(SpvOp::IEqual, bool_t, &[e, zero]);
-    let is_special = w.emit(SpvOp::IEqual, bool_t, &[e, k31]);
-    let bits = w.emit(SpvOp::Select, u, &[is_special, special, normal]);
-    let bits = w.emit(SpvOp::Select, u, &[is_small, denormal, bits]);
-    let bits = w.emit(SpvOp::BitwiseOr, u, &[bits, sign]);
-    w.emit(SpvOp::Bitcast, f, &[bits])
+    let v2 = w.b.vector(f, 2);
+    let pair = w.ext(v2, GlslStd450Op::UnpackHalf2x16, &[v]);
+    w.emit(SpvOp::CompositeExtract, f, &[pair, 0])
 }
 
 /// `rawBufferLoad`: the dwords the mask names at the byte offset.

@@ -789,6 +789,43 @@ mod gpu {
         assert!(ran > 0, "no SM 6.6 device");
     }
 
+    /// Every half widens to the same float on the Vulkan host as on the
+    /// D3D12 hardware device (`v_cvt_f32_f16`, DXIL's `legacyF16ToF32`,
+    /// SPIR-V's `UnpackHalf2x16`): numbers and denormals exactly, and a NaN
+    /// as the D3D12 device makes it, payload and quiet bit. On WARP, which
+    /// has its own NaNs, the numbers only.
+    #[test]
+    fn every_half_widens_alike_on_both_hosts() {
+        // VOP1 v_cvt_f32_f16 (op 0x0B) v0, v1: v1 is the case's first dword.
+        let shader = build_valu_cs(&[vop1(0x0B, 0, vgpr(1))]);
+        let cases: Vec<[u32; 4]> = (0..0x1_0000u32).map(|h| [h, 0, 0, 0]).collect();
+        let mut got: std::collections::HashMap<String, Vec<u32>> = Default::default();
+        run_cases(&shader, &cases, |backend, _, v| got.entry(backend.to_owned()).or_default().push(v));
+        let nan = |h: u32| h & 0x7C00 == 0x7C00 && h & 0x3FF != 0;
+        for (backend, values) in &got {
+            for (h, &v) in values.iter().enumerate() {
+                let h = h as u32;
+                if nan(h) {
+                    assert!(f32::from_bits(v).is_nan(), "{backend}: half {h:#06x} widens to {v:#010x}, not a NaN");
+                } else {
+                    let (sign, e, m) = ((h & 0x8000) << 16, h >> 10 & 0x1F, h & 0x3FF);
+                    let want = sign
+                        | match e {
+                            0 => (m as f32 * 2f32.powi(-24)).to_bits(),
+                            31 => 0x7F80_0000,
+                            e => (e + 112) << 23 | m << 13,
+                        };
+                    assert_eq!(v, want, "{backend}: half {h:#06x} widens to {v:#010x}, want {want:#010x}");
+                }
+            }
+        }
+        if let (Some(d3d12), Some(vulkan)) = (got.get("hardware"), got.get("vulkan")) {
+            for h in 0..0x1_0000usize {
+                assert_eq!(vulkan[h], d3d12[h], "half {h:#06x}: Vulkan {:#010x}, D3D12 {:#010x}", vulkan[h], d3d12[h]);
+            }
+        }
+    }
+
     /// Codes of the normalized formats sampled below: every code of up to
     /// 10 bits; for 16 bits a stride, the RX 6700 XT's division misses
     /// (257, 261, ...) and the ends.

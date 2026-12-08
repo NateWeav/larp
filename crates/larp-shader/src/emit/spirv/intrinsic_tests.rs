@@ -747,13 +747,16 @@ fn pairs(values: &[u32]) -> Vec<u32> {
         .collect()
 }
 
-/// A half as a float, bit for bit (the reference: by its fields).
+/// A half as a float, bit for bit (the reference: by its fields), as the
+/// D3D12 device widens it: a NaN keeps its payload and comes out quiet
+/// (`every_half_widens_alike_on_both_hosts` compares the hosts).
 fn half(h: u32) -> u32 {
     let (sign, e, m) = ((h & 0x8000) << 16, h >> 10 & 0x1F, h & 0x3FF);
     sign | match (e, m) {
         (0, 0) => 0,
         (0, m) => (m as f32 * (2f32).powi(-24)).to_bits(),
-        (31, m) => 0x7F80_0000 | m << 13,
+        (31, 0) => 0x7F80_0000,
+        (31, m) => 0x7FC0_0000 | m << 13,
         (e, m) => (e + 112) << 23 | m << 13,
     }
 }
