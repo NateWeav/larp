@@ -192,6 +192,10 @@ pub enum Desc {
         offset: u64,
         /// Classic mode: the buffer view of a typed view.
         texel_view: vk::BufferView,
+        /// The bytes the title's view covers in the buffer (offset, size),
+        /// before the moves to Vulkan's alignment and limits above: what
+        /// `ClearUnorderedAccessView*` writes.
+        viewed: (u64, u64),
     },
     Acceleration {
         address: u64,
@@ -768,6 +772,7 @@ fn buffer_view(
         return Err(format!("a view from byte {offset} of a buffer of {size}"));
     }
     range = range.min(size - offset);
+    let viewed = (offset, range);
     let l = &shared.limits;
     let alignment = match kind {
         HeapKind::StorageBuffer => l.min_storage_buffer_alignment,
@@ -809,6 +814,7 @@ fn buffer_view(
         buffer: resource.buffer,
         offset: start,
         texel_view,
+        viewed,
     })
 }
 
@@ -850,6 +856,7 @@ pub fn cbv(shared: &Shared, desc: Option<&D3D12_CONSTANT_BUFFER_VIEW_DESC>) -> D
         buffer,
         offset,
         texel_view: vk::BufferView::null(),
+        viewed: (offset, range),
     }
 }
 

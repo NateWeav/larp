@@ -1496,7 +1496,67 @@ fn writes_through_a_view_of_some_slices_of_a_3d_texture_land_in_those_slices() {
         }
         .expect("a texture");
         let t = t.expect("a texture");
-        let views = view_heap(device, host, 2).expect("a view heap");
+        let views = view_heap(device, host, 3).expect("a view heap");
+        // A raw buffer cleared between the two dispatches, its view in the
+        // heap and in one the CPU reads: the clear binds nothing of the
+        // list's, so the second dispatch runs on what was set before it.
+        let cleared = {
+            let mut b: Option<ID3D12Resource> = None;
+            // SAFETY: plain object creation.
+            unsafe {
+                device.CreateCommittedResource(
+                    &heap(D3D12_HEAP_TYPE_DEFAULT),
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC {
+                        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                        ..buffer_desc(256, D3D12_RESOURCE_FLAG_NONE)
+                    },
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    None,
+                    &mut b,
+                )
+            }
+            .expect("a buffer");
+            b.expect("a buffer")
+        };
+        // SAFETY: plain object creation.
+        let cpu_views: ID3D12DescriptorHeap = unsafe {
+            device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 1,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                NodeMask: 0,
+            })
+        }
+        .expect("a heap");
+        let raw = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_UAV {
+                    NumElements: 64,
+                    Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                    ..Default::default()
+                },
+            },
+        };
+        // SAFETY: views in the heaps.
+        let cpu_raw = unsafe {
+            let inc = device
+                .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+                as usize;
+            let cpu = cpu_views.GetCPUDescriptorHandleForHeapStart();
+            device.CreateUnorderedAccessView(&cleared, None, Some(&raw), cpu);
+            device.CreateUnorderedAccessView(
+                &cleared,
+                None,
+                Some(&raw),
+                D3D12_CPU_DESCRIPTOR_HANDLE {
+                    ptr: views.GetCPUDescriptorHandleForHeapStart().ptr + 2 * inc,
+                },
+            );
+            cpu
+        };
         // Slices 2 to 4, and 6 to the end.
         for (slot, (first, size)) in [(2, 3), (6, u32::MAX)].into_iter().enumerate() {
             let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
@@ -1547,6 +1607,13 @@ fn writes_through_a_view_of_some_slices_of_a_3d_texture_land_in_those_slices() {
             list.SetComputeRootDescriptorTable(0, gpu_handle(device, &views, 0));
             list.Dispatch(1, 1, 3);
             list.SetComputeRootDescriptorTable(0, gpu_handle(device, &views, 1));
+            list.ClearUnorderedAccessViewUint(
+                gpu_handle(device, &views, 2),
+                cpu_raw,
+                &cleared,
+                &[7; 4],
+                &[],
+            );
             list.Dispatch(1, 1, 2);
             transition(
                 &list,
@@ -1612,4 +1679,419 @@ fn writes_through_a_view_of_some_slices_of_a_3d_texture_land_in_those_slices() {
     assert_eq!(slices[5], [0; 16]);
     assert_eq!(slices[6], written(0));
     assert_eq!(slices[7], written(1));
+}
+
+// ---------------------------------------------------------------------
+// Clears of unordered access views.
+
+/// What a clear of an unordered access view clears.
+#[derive(Clone, Copy, Debug)]
+enum Cleared {
+    /// A 2D texture of the format (8 by 8, two slices), viewed in the view
+    /// format as an array of the slices given.
+    Texture {
+        format: DXGI_FORMAT,
+        view: DXGI_FORMAT,
+        slices: (u32, u32),
+    },
+    /// A 3D texture of `R32_UINT` (4 by 4 by 8), viewed from a depth slice
+    /// for some.
+    Volume { first: u32, size: u32 },
+    /// A 256-byte buffer viewed from `first` element, `count` of them: raw
+    /// (`R32_TYPELESS`), structured (`stride`) or typed.
+    Buffer {
+        format: DXGI_FORMAT,
+        first: u64,
+        count: u32,
+        stride: u32,
+    },
+}
+
+/// A clear's values.
+#[derive(Clone, Copy, Debug)]
+enum ClearValues {
+    Uint([u32; 4]),
+    Float([f32; 4]),
+}
+
+/// The resource `what` names, cleared by `values` (in `rects` where
+/// given), read back whole: every subresource's bytes, or the buffer's.
+fn cleared(
+    device: &ID3D12Device,
+    host: Host,
+    what: Cleared,
+    values: ClearValues,
+    rects: &[windows::Win32::Foundation::RECT],
+) -> Vec<u8> {
+    let desc = match what {
+        Cleared::Texture { format, .. } => D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 8,
+            Height: 8,
+            DepthOrArraySize: 2,
+            MipLevels: 1,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        },
+        Cleared::Volume { .. } => D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+            Width: 4,
+            Height: 4,
+            DepthOrArraySize: 8,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R32_UINT,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        },
+        Cleared::Buffer { .. } => D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: 256,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        },
+    };
+    let mut r: Option<ID3D12Resource> = None;
+    // SAFETY: plain object creation.
+    unsafe {
+        device.CreateCommittedResource(
+            &heap(D3D12_HEAP_TYPE_DEFAULT),
+            D3D12_HEAP_FLAG_NONE,
+            &desc,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            None,
+            &mut r,
+        )
+    }
+    .expect("a resource");
+    let r = r.expect("a resource");
+    let uav = match what {
+        Cleared::Texture { view, slices, .. } => D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: view,
+            ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2DARRAY,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Texture2DArray: D3D12_TEX2D_ARRAY_UAV {
+                    MipSlice: 0,
+                    FirstArraySlice: slices.0,
+                    ArraySize: slices.1,
+                    PlaneSlice: 0,
+                },
+            },
+        },
+        Cleared::Volume { first, size } => D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_UINT,
+            ViewDimension: D3D12_UAV_DIMENSION_TEXTURE3D,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Texture3D: D3D12_TEX3D_UAV {
+                    MipSlice: 0,
+                    FirstWSlice: first,
+                    WSize: size,
+                },
+            },
+        },
+        Cleared::Buffer {
+            format,
+            first,
+            count,
+            stride,
+        } => D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: format,
+            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_UAV {
+                    FirstElement: first,
+                    NumElements: count,
+                    StructureByteStride: stride,
+                    CounterOffsetInBytes: 0,
+                    Flags: if format == DXGI_FORMAT_R32_TYPELESS {
+                        D3D12_BUFFER_UAV_FLAG_RAW
+                    } else {
+                        D3D12_BUFFER_UAV_FLAG_NONE
+                    },
+                },
+            },
+        },
+    };
+    // The view in a heap the CPU reads (the handle D3D12 reads it by) and
+    // in the shader-visible one the list has set.
+    let visible = view_heap(device, host, 4).expect("a view heap");
+    // SAFETY: plain object creation and views in the heaps.
+    let cpu_heap: ID3D12DescriptorHeap = unsafe {
+        device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            NumDescriptors: 4,
+            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+            NodeMask: 0,
+        })
+    }
+    .expect("a heap");
+    // SAFETY: as above.
+    let (cpu, gpu) = unsafe {
+        let inc = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+            as usize;
+        let cpu = D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: cpu_heap.GetCPUDescriptorHandleForHeapStart().ptr + inc,
+        };
+        let vis = D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: visible.GetCPUDescriptorHandleForHeapStart().ptr + inc,
+        };
+        device.CreateUnorderedAccessView(&r, None, Some(&uav), cpu);
+        device.CreateUnorderedAccessView(&r, None, Some(&uav), vis);
+        (cpu, gpu_handle(device, &visible, 1))
+    };
+    let (_alloc, list) = list(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+    let subresources = match what {
+        Cleared::Texture { .. } => 2,
+        _ => 1,
+    };
+    let mut fps = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); subresources as usize];
+    let mut total = 0u64;
+    // SAFETY: live objects; footprints of the resource's subresources.
+    let back = unsafe {
+        device.GetCopyableFootprints(
+            &desc,
+            0,
+            subresources,
+            0,
+            Some(fps.as_mut_ptr()),
+            None,
+            None,
+            Some(&mut total),
+        );
+        list.SetDescriptorHeaps(&heaps_of(&visible));
+
+        match values {
+            ClearValues::Uint(v) => list.ClearUnorderedAccessViewUint(gpu, cpu, &r, &v, rects),
+            ClearValues::Float(v) => list.ClearUnorderedAccessViewFloat(gpu, cpu, &r, &v, rects),
+        }
+        transition(
+            &list,
+            &r,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+        );
+        let back = committed(
+            device,
+            D3D12_HEAP_TYPE_READBACK,
+            total,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        );
+        if matches!(what, Cleared::Buffer { .. }) {
+            list.CopyResource(&back, &r);
+        } else {
+            for (sub, fp) in fps.iter().enumerate() {
+                let dst = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::ManuallyDrop::new(Some(back.clone())),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: *fp,
+                    },
+                };
+                let src = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::ManuallyDrop::new(Some(r.clone())),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        SubresourceIndex: sub as u32,
+                    },
+                };
+                list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+                drop(std::mem::ManuallyDrop::into_inner(dst.pResource));
+                drop(std::mem::ManuallyDrop::into_inner(src.pResource));
+            }
+        }
+        back
+    };
+    let q = queue(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+    let f = fence(device, 0);
+    submit(&q, &list, &f, 1);
+    wait(&f, 1);
+    read(&back, 0, total as usize)
+}
+
+/// Clears of unordered access views of textures of each kind of format
+/// (float, unorm, snorm, uint, sint, packed), of a view of another format
+/// of a typeless texture, of some slices of an array and of a 3D texture,
+/// in rectangles, and of raw and typed buffers (elements of
+/// one, two, four and sixteen bytes, and ranges of them), by both calls:
+/// the bytes read back match D3D12's.
+#[test]
+fn clears_of_unordered_access_views_of_every_kind_write_what_d3d12_writes() {
+    use ClearValues::{Float, Uint};
+    let tex = |format, view| Cleared::Texture {
+        format,
+        view,
+        slices: (0, 2),
+    };
+    let buf = |format, first, count, stride| Cleared::Buffer {
+        format,
+        first,
+        count,
+        stride,
+    };
+    let rect = |left, top, right, bottom| windows::Win32::Foundation::RECT {
+        left,
+        top,
+        right,
+        bottom,
+    };
+    let bits = Uint([0x1234_5678, 0x8000_01ff, 0x7fff_fffe, 0x3f80_0000]);
+    let floats = Float([0.25, -0.5, 1.0, 0.1]);
+    let cases: Vec<(Cleared, ClearValues, Vec<_>)> = vec![
+        (
+            tex(DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM),
+            floats,
+            vec![],
+        ),
+        (
+            tex(DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM),
+            bits,
+            vec![],
+        ),
+        (
+            tex(DXGI_FORMAT_R8G8B8A8_SNORM, DXGI_FORMAT_R8G8B8A8_SNORM),
+            floats,
+            vec![],
+        ),
+        (
+            tex(DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM),
+            floats,
+            vec![],
+        ),
+        (
+            tex(
+                DXGI_FORMAT_R16G16B16A16_FLOAT,
+                DXGI_FORMAT_R16G16B16A16_FLOAT,
+            ),
+            floats,
+            vec![],
+        ),
+        (
+            tex(
+                DXGI_FORMAT_R16G16B16A16_FLOAT,
+                DXGI_FORMAT_R16G16B16A16_FLOAT,
+            ),
+            bits,
+            vec![],
+        ),
+        (
+            tex(DXGI_FORMAT_R16G16_UNORM, DXGI_FORMAT_R16G16_UNORM),
+            floats,
+            vec![],
+        ),
+        (
+            tex(DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_FLOAT),
+            floats,
+            vec![],
+        ),
+        (
+            tex(DXGI_FORMAT_R32G32B32A32_UINT, DXGI_FORMAT_R32G32B32A32_UINT),
+            bits,
+            vec![],
+        ),
+        (
+            tex(DXGI_FORMAT_R8G8_SINT, DXGI_FORMAT_R8G8_SINT),
+            bits,
+            vec![],
+        ),
+        (
+            tex(DXGI_FORMAT_R16_SINT, DXGI_FORMAT_R16_SINT),
+            bits,
+            vec![],
+        ),
+        (
+            tex(DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R11G11B10_FLOAT),
+            floats,
+            vec![],
+        ),
+        (
+            tex(DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM),
+            floats,
+            vec![],
+        ),
+        (
+            tex(DXGI_FORMAT_R10G10B10A2_UINT, DXGI_FORMAT_R10G10B10A2_UINT),
+            bits,
+            vec![],
+        ),
+        // A typeless texture through a float view and a uint one.
+        (
+            tex(DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32_FLOAT),
+            floats,
+            vec![],
+        ),
+        (
+            tex(DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32_UINT),
+            bits,
+            vec![],
+        ),
+        // Rectangles, one past the edge.
+        (
+            tex(DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM),
+            bits,
+            vec![rect(1, 2, 4, 5), rect(6, 6, 20, 20)],
+        ),
+        (
+            tex(
+                DXGI_FORMAT_R16G16B16A16_FLOAT,
+                DXGI_FORMAT_R16G16B16A16_FLOAT,
+            ),
+            floats,
+            vec![rect(0, 0, 3, 8)],
+        ),
+        // One slice of two.
+        (
+            Cleared::Texture {
+                format: DXGI_FORMAT_R32_UINT,
+                view: DXGI_FORMAT_R32_UINT,
+                slices: (1, 1),
+            },
+            bits,
+            vec![],
+        ),
+        (
+            Cleared::Volume {
+                first: 0,
+                size: u32::MAX,
+            },
+            bits,
+            vec![],
+        ),
+        (Cleared::Volume { first: 2, size: 3 }, bits, vec![]),
+        // Raw (D3D12 clears no structured buffer), typed of 16, 4, 2 and 1
+        // bytes.
+        (buf(DXGI_FORMAT_R32_TYPELESS, 0, 64, 0), bits, vec![]),
+        (
+            buf(DXGI_FORMAT_R32_TYPELESS, 4, 20, 0),
+            bits,
+            vec![rect(3, 0, 9, 1)],
+        ),
+        (buf(DXGI_FORMAT_R32G32B32A32_FLOAT, 2, 5, 0), floats, vec![]),
+        (buf(DXGI_FORMAT_R32_FLOAT, 3, 9, 0), floats, vec![]),
+        (buf(DXGI_FORMAT_R16_UINT, 4, 10, 0), bits, vec![]),
+        (buf(DXGI_FORMAT_R8_UNORM, 1, 7, 0), floats, vec![]),
+    ];
+    for (what, values, rects) in cases {
+        let results = run(|host, device| cleared(device, host, what, values, &rects));
+        let name = format!("{what:?} cleared to {values:?} in {} rects", rects.len());
+        let Some(bytes) = same(&name, &results) else {
+            continue;
+        };
+        assert!(bytes.iter().any(|&b| b != 0), "{name}: nothing written");
+    }
 }

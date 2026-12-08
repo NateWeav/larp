@@ -1256,24 +1256,46 @@ impl ID3D12GraphicsCommandList_Impl for List_Impl {
     fn ClearUnorderedAccessViewUint(
         &self,
         _viewgpuhandleincurrentheap: &D3D12_GPU_DESCRIPTOR_HANDLE,
-        _viewcpuhandle: &D3D12_CPU_DESCRIPTOR_HANDLE,
-        _presource: windows_core::Ref<ID3D12Resource>,
-        _values: *const u32,
-        _numrects: u32,
-        _prects: *const Foundation::RECT,
+        viewcpuhandle: &D3D12_CPU_DESCRIPTOR_HANDLE,
+        presource: windows_core::Ref<ID3D12Resource>,
+        values: *const u32,
+        numrects: u32,
+        prects: *const Foundation::RECT,
     ) {
-        stub!("ID3D12GraphicsCommandList::ClearUnorderedAccessViewUint")
+        if values.is_null() {
+            return self.fail(E_INVALIDARG);
+        }
+        // SAFETY: the caller passes four values.
+        let v = unsafe { std::ptr::read_unaligned(values.cast::<[u32; 4]>()) };
+        self.clear_unordered_access_view(
+            viewcpuhandle,
+            presource,
+            crate::d3d12::uavclear::Values::Uint(v),
+            numrects,
+            prects,
+        )
     }
     fn ClearUnorderedAccessViewFloat(
         &self,
         _viewgpuhandleincurrentheap: &D3D12_GPU_DESCRIPTOR_HANDLE,
-        _viewcpuhandle: &D3D12_CPU_DESCRIPTOR_HANDLE,
-        _presource: windows_core::Ref<ID3D12Resource>,
-        _values: *const f32,
-        _numrects: u32,
-        _prects: *const Foundation::RECT,
+        viewcpuhandle: &D3D12_CPU_DESCRIPTOR_HANDLE,
+        presource: windows_core::Ref<ID3D12Resource>,
+        values: *const f32,
+        numrects: u32,
+        prects: *const Foundation::RECT,
     ) {
-        stub!("ID3D12GraphicsCommandList::ClearUnorderedAccessViewFloat")
+        if values.is_null() {
+            return self.fail(E_INVALIDARG);
+        }
+        // SAFETY: the caller passes four values.
+        let v = unsafe { std::ptr::read_unaligned(values.cast::<[f32; 4]>()) };
+        self.clear_unordered_access_view(
+            viewcpuhandle,
+            presource,
+            crate::d3d12::uavclear::Values::Float(v),
+            numrects,
+            prects,
+        )
     }
     fn DiscardResource(
         &self,

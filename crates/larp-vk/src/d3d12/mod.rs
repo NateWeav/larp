@@ -78,6 +78,7 @@ pub mod swapchain;
 pub mod texture;
 pub mod texwork;
 pub mod transient;
+pub mod uavclear;
 pub mod view;
 
 pub use swapchain::create_swap_chain;
