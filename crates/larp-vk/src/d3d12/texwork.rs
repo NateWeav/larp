@@ -1187,9 +1187,14 @@ impl List {
                     continue;
                 }
                 let units = target.units(aspect);
-                let (l, before, after) =
-                    t.tracker
-                        .ensure(&target.image, &units, Use::DepthStencil { write: true });
+                let (l, before, after) = t.tracker.ensure(
+                    &target.image,
+                    &units,
+                    Use::DepthStencil {
+                        depth: true,
+                        stencil: true,
+                    },
+                );
                 layout::record_moves(device, command, &target.image, &before);
                 after_all.extend(after);
                 written.extend(units);
@@ -1403,7 +1408,10 @@ impl List {
         let su = s.unit_of(sm, sl, plane);
         let du = d.unit_of(dm, dl, plane);
         let use_ = if depth {
-            Use::DepthStencil { write: true }
+            Use::DepthStencil {
+                depth: true,
+                stencil: true,
+            }
         } else {
             Use::ColorAttachment
         };

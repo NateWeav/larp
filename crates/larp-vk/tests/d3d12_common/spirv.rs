@@ -145,7 +145,7 @@ fn enumerants(op: &str, index: usize, before: &[String]) -> Option<&'static [(&'
         ("OpVariable", 1) => STORAGE,
         ("OpFunction", 1) => CONTROL,
         ("OpLoad", 2) | ("OpStore", 2) => ACCESS,
-        ("OpImageSampleExplicitLod", 3) => IMAGE_OPERANDS,
+        ("OpImageSampleExplicitLod", 3) | ("OpImageFetch", 3) => IMAGE_OPERANDS,
         _ => return None,
     })
 }

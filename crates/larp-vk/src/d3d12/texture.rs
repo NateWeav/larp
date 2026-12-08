@@ -843,6 +843,13 @@ impl Image {
                     L::GENERAL
                 }
             }
+            // One aspect written, the other read (planes tracked together).
+            L::DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL
+            | L::DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL
+                if depth && !apart && u.contains(U::DEPTH_STENCIL_ATTACHMENT) =>
+            {
+                layout
+            }
             L::FRAGMENT_SHADING_RATE_ATTACHMENT_OPTIMAL_KHR
                 if u.contains(U::FRAGMENT_SHADING_RATE_ATTACHMENT_KHR) =>
             {

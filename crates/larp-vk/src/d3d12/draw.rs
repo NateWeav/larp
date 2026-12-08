@@ -68,9 +68,10 @@
 //! layouts come from the tracker ([`crate::d3d12::layout`]): a target in
 //! an attachment layout (D3D12's `RENDER_TARGET`, `DEPTH_WRITE`,
 //! `DEPTH_READ`) is drawn in it; one in another is moved for the scope
-//! and back after it. Depth and stencil are attached writable where the
-//! pipeline writes either, else read-only where the tracker has them so
-//! (a read-only depth view, D3D12's `DEPTH_READ`, also read by shaders).
+//! and back after it. Depth and stencil are attached each apart: writable
+//! where the pipeline writes it, else read-only where the tracker has it
+//! so (a plane in D3D12's `DEPTH_READ`, also read by shaders, while the
+//! draw writes the other plane through a view read-only for this one).
 //!
 //! **State.** The pipeline is bound, and all its dynamic states set
 //! ([`crate::pipeline::Engine::record_dynamic`]), when the pipeline state
@@ -197,19 +198,25 @@ struct Key {
     depth: bool,
     stencil: bool,
     samples: vk::SampleCountFlags,
-    /// Depth and stencil are writable.
-    writes: bool,
+    /// Depth is writable, and stencil: each apart, as D3D12's read-only
+    /// depth and read-only stencil views are (a shader may read one plane
+    /// while the draw writes the other).
+    depth_writes: bool,
+    stencil_writes: bool,
 }
 
 impl Key {
     /// Whether a scope begun with `self` can draw with a pipeline asking
-    /// for `want`: the same attachments, and writable where it writes.
+    /// for `want`: the same attachments, and each aspect writable where it
+    /// writes it.
     fn serves(&self, want: &Key) -> bool {
         Key {
-            writes: want.writes,
+            depth_writes: want.depth_writes,
+            stencil_writes: want.stencil_writes,
             ..*self
         } == *want
-            && (self.writes || !want.writes)
+            && (self.depth_writes || !want.depth_writes)
+            && (self.stencil_writes || !want.stencil_writes)
     }
 }
 
@@ -265,7 +272,7 @@ impl Scope {
 
     /// Whether a clear of `aspects` of the depth view `view` (with its
     /// read-only flags) may be recorded inside the scope: attached as
-    /// such, writable, every aspect cleared attached, `rects` inside.
+    /// such, every aspect cleared attached and writable, `rects` inside.
     pub(crate) fn clears_depth(
         &self,
         view: (vk::ImageView, bool, bool),
@@ -274,10 +281,10 @@ impl Scope {
     ) -> bool {
         let key = &self.key;
         (key.depth || key.stencil)
-            && key.writes
             && self.depth == view
-            && (!aspects.contains(vk::ImageAspectFlags::DEPTH) || key.depth)
-            && (!aspects.contains(vk::ImageAspectFlags::STENCIL) || key.stencil)
+            && (!aspects.contains(vk::ImageAspectFlags::DEPTH) || (key.depth && key.depth_writes))
+            && (!aspects.contains(vk::ImageAspectFlags::STENCIL)
+                || (key.stencil && key.stencil_writes))
             && self.holds(rects)
     }
 
@@ -643,7 +650,8 @@ fn key_of(targets: &Targets, desc: &GraphicsDesc, unused: bool) -> Result<Fit> {
         depth,
         stencil,
         samples,
-        writes: (depth && d.depth_write) || (stencil && stencil_writes),
+        depth_writes: depth && d.depth_write,
+        stencil_writes: stencil && stencil_writes,
     }))
 }
 
@@ -697,22 +705,37 @@ fn begin_scope(
         let t = targets.depth.as_ref().expect("checked by the key");
         depth_view = (t.view, t.read_only_depth, t.read_only_stencil);
         fit(t);
-        for (on, aspect, info) in [
-            (key.depth, vk::ImageAspectFlags::DEPTH, &mut depth),
-            (key.stencil, vk::ImageAspectFlags::STENCIL, &mut stencil),
+        // Each aspect in a layout that writes it where the pipeline does
+        // and only reads it otherwise; where the planes share a layout,
+        // one that says both (`DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL`
+        // and the reverse: [`Use::layout`]).
+        let use_ = Use::DepthStencil {
+            depth: key.depth_writes,
+            stencil: key.stencil_writes,
+        };
+        for (on, writes, aspect, info) in [
+            (
+                key.depth,
+                key.depth_writes,
+                vk::ImageAspectFlags::DEPTH,
+                &mut depth,
+            ),
+            (
+                key.stencil,
+                key.stencil_writes,
+                vk::ImageAspectFlags::STENCIL,
+                &mut stencil,
+            ),
         ] {
             if !on {
                 continue;
             }
             let units = t.units(aspect);
             let drawn = textures.tracker.only_drawn(&t.image, &units);
-            let (l, before, after) =
-                textures
-                    .tracker
-                    .ensure(&t.image, &units, Use::DepthStencil { write: key.writes });
+            let (l, before, after) = textures.tracker.ensure(&t.image, &units, use_);
             record_entry(device, command, &t.image, &before, drawn, true);
-            *info = attachment(t.view, l, key.writes);
-            attached.push((t.image.clone(), units, after, key.writes));
+            *info = attachment(t.view, l, writes);
+            attached.push((t.image.clone(), units, after, writes));
         }
     }
     if attached.is_empty() {
@@ -1701,7 +1724,8 @@ mod tests {
             depth: true,
             stencil: false,
             samples: vk::SampleCountFlags::TYPE_1,
-            writes,
+            depth_writes: writes,
+            stencil_writes: false,
         }
     }
 
@@ -1713,5 +1737,23 @@ mod tests {
         assert!(key(3, false).serves(&key(3, false)));
         // Other attachments: never.
         assert!(!key(1, true).serves(&key(3, false)));
+    }
+
+    #[test]
+    fn depth_and_stencil_writes_are_served_each_apart() {
+        let ds = |depth_writes, stencil_writes| Key {
+            stencil: true,
+            depth_writes,
+            stencil_writes,
+            ..key(0, false)
+        };
+        assert!(ds(true, true).serves(&ds(false, true)));
+        assert!(ds(true, true).serves(&ds(true, false)));
+        // A scope writing stencil only (its depth read by a shader) does
+        // not serve a depth write, nor the reverse.
+        assert!(!ds(false, true).serves(&ds(true, false)));
+        assert!(!ds(true, false).serves(&ds(false, true)));
+        assert!(!ds(false, true).serves(&ds(true, true)));
+        assert!(ds(false, true).serves(&ds(false, false)));
     }
 }

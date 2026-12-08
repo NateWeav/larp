@@ -170,6 +170,32 @@ pub fn dsv(
     (heap, h)
 }
 
+/// A transition of subresource `sub` of `r`.
+pub fn barrier_sub(
+    list: &ID3D12GraphicsCommandList,
+    r: &ID3D12Resource,
+    sub: u32,
+    before: D3D12_RESOURCE_STATES,
+    after: D3D12_RESOURCE_STATES,
+) {
+    let b = D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                pResource: std::mem::ManuallyDrop::new(Some(r.clone())),
+                Subresource: sub,
+                StateBefore: before,
+                StateAfter: after,
+            }),
+        },
+    };
+    // SAFETY: a live list and resource.
+    unsafe { list.ResourceBarrier(std::slice::from_ref(&b)) };
+    let t = std::mem::ManuallyDrop::into_inner(unsafe { b.Anonymous.Transition });
+    drop(std::mem::ManuallyDrop::into_inner(t.pResource));
+}
+
 /// A transition of every subresource of `r`.
 pub fn barrier(
     list: &ID3D12GraphicsCommandList,
@@ -196,6 +222,16 @@ impl ReadBack {
         list: &ID3D12GraphicsCommandList,
         t: &ID3D12Resource,
     ) -> Self {
+        Self::record_sub(device, list, t, 0)
+    }
+
+    /// Subresource `sub`'s read-back (a plane of a depth-stencil texture).
+    pub fn record_sub(
+        device: &ID3D12Device,
+        list: &ID3D12GraphicsCommandList,
+        t: &ID3D12Resource,
+        sub: u32,
+    ) -> Self {
         // SAFETY: live objects; one subresource of a 2D texture.
         unsafe {
             let desc = t.GetDesc();
@@ -205,7 +241,7 @@ impl ReadBack {
             let mut total = 0u64;
             device.GetCopyableFootprints(
                 &desc,
-                0,
+                sub,
                 1,
                 0,
                 Some(&mut fp),
@@ -230,7 +266,7 @@ impl ReadBack {
                 pResource: std::mem::ManuallyDrop::new(Some(t.clone())),
                 Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                    SubresourceIndex: 0,
+                    SubresourceIndex: sub,
                 },
             };
             list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);

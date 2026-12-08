@@ -77,9 +77,11 @@ pub enum Use {
     ResolveDest,
     /// A colour attachment of a render pass (or a clear).
     ColorAttachment,
-    /// A depth or stencil attachment, written or only read.
+    /// A depth-stencil attachment, each aspect written or only read
+    /// (D3D12 reads one plane in shaders while it writes the other).
     DepthStencil {
-        write: bool,
+        depth: bool,
+        stencil: bool,
     },
     /// Read by shaders as a sampled image.
     Sampled,
@@ -106,24 +108,10 @@ impl Use {
                     L::COLOR_ATTACHMENT_OPTIMAL | L::ATTACHMENT_OPTIMAL | L::GENERAL
                 )
             }
-            Use::DepthStencil { write: true } => matches!(
-                l,
-                L::DEPTH_STENCIL_ATTACHMENT_OPTIMAL
-                    | L::DEPTH_ATTACHMENT_OPTIMAL
-                    | L::STENCIL_ATTACHMENT_OPTIMAL
-                    | L::ATTACHMENT_OPTIMAL
-                    | L::GENERAL
-            ),
-            Use::DepthStencil { write: false } => {
-                Use::DepthStencil { write: true }.accepts(l)
-                    || matches!(
-                        l,
-                        L::DEPTH_STENCIL_READ_ONLY_OPTIMAL
-                            | L::DEPTH_READ_ONLY_OPTIMAL
-                            | L::STENCIL_READ_ONLY_OPTIMAL
-                            | L::READ_ONLY_OPTIMAL
-                    )
-            }
+            Use::DepthStencil { depth, stencil } => match writable(l) {
+                Some((d, s)) => (d || !depth) && (s || !stencil),
+                None => false,
+            },
             Use::Sampled => matches!(
                 l,
                 L::SHADER_READ_ONLY_OPTIMAL
@@ -146,8 +134,34 @@ impl Use {
             Use::CopySource | Use::ResolveSource => L::TRANSFER_SRC_OPTIMAL,
             Use::CopyDest | Use::ResolveDest => L::TRANSFER_DST_OPTIMAL,
             Use::ColorAttachment => L::COLOR_ATTACHMENT_OPTIMAL,
-            Use::DepthStencil { write: true } => L::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-            Use::DepthStencil { write: false } => L::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+            Use::DepthStencil { depth, stencil } => {
+                if image.tracked_planes > 1 {
+                    // Each plane its own layout: the plane's write alone.
+                    let w = if image.tracked_aspect(plane) == vk::ImageAspectFlags::STENCIL {
+                        stencil
+                    } else {
+                        depth
+                    };
+                    if w {
+                        L::DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+                    } else {
+                        L::DEPTH_STENCIL_READ_ONLY_OPTIMAL
+                    }
+                } else if !image.aspects().contains(vk::ImageAspectFlags::STENCIL) {
+                    if depth {
+                        L::DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+                    } else {
+                        L::DEPTH_STENCIL_READ_ONLY_OPTIMAL
+                    }
+                } else {
+                    match (depth, stencil) {
+                        (true, true) => L::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                        (false, false) => L::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+                        (false, true) => L::DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL,
+                        (true, false) => L::DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL,
+                    }
+                }
+            }
             Use::Sampled => return image.read(plane),
             Use::Storage => L::GENERAL,
             Use::Present => return L::PRESENT_SRC_KHR,
@@ -165,6 +179,27 @@ impl Use {
     pub fn promoted(self) -> bool {
         matches!(self, Use::CopySource | Use::CopyDest | Use::Sampled)
     }
+}
+
+/// Which aspects a depth-stencil attachment in layout `l` may write
+/// (depth, stencil); `None` for a layout no depth-stencil attachment is
+/// in. A layout of one aspect (a plane tracked apart) allows any use of
+/// the other, which is not in it.
+fn writable(l: Layout) -> Option<(bool, bool)> {
+    use vk::ImageLayout as L;
+    Some(match l {
+        L::DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+        | L::DEPTH_ATTACHMENT_OPTIMAL
+        | L::STENCIL_ATTACHMENT_OPTIMAL
+        | L::ATTACHMENT_OPTIMAL
+        | L::GENERAL => (true, true),
+        L::DEPTH_READ_ONLY_OPTIMAL => (false, true),
+        L::STENCIL_READ_ONLY_OPTIMAL => (true, false),
+        L::DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL => (false, true),
+        L::DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL => (true, false),
+        L::DEPTH_STENCIL_READ_ONLY_OPTIMAL | L::READ_ONLY_OPTIMAL => (false, false),
+        _ => return None,
+    })
 }
 
 /// What a list found a subresource in when it first touched it.
@@ -773,5 +808,36 @@ impl Drop for Preambles {
             // SAFETY: none of its command buffers runs any more.
             unsafe { device.destroy_command_pool(pool, None) };
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_depth_stencil_use_takes_a_layout_writing_exactly_the_aspects_it_writes() {
+        use vk::ImageLayout as L;
+        let ds = |depth, stencil| Use::DepthStencil { depth, stencil };
+        // Read-only depth, stencil written: the depth plane may stay in its
+        // read layout, where a shader samples it.
+        assert!(ds(false, true).accepts(L::DEPTH_READ_ONLY_OPTIMAL));
+        assert!(ds(false, true).accepts(L::STENCIL_ATTACHMENT_OPTIMAL));
+        assert!(ds(false, true).accepts(L::DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL));
+        assert!(!ds(false, true).accepts(L::STENCIL_READ_ONLY_OPTIMAL));
+        assert!(!ds(false, true).accepts(L::DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL));
+        assert!(!ds(false, true).accepts(L::DEPTH_STENCIL_READ_ONLY_OPTIMAL));
+        // And the reverse.
+        assert!(ds(true, false).accepts(L::STENCIL_READ_ONLY_OPTIMAL));
+        assert!(ds(true, false).accepts(L::DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL));
+        assert!(!ds(true, false).accepts(L::DEPTH_READ_ONLY_OPTIMAL));
+        assert!(!ds(true, false).accepts(L::DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL));
+        // Neither written: any depth-stencil layout; both: only those
+        // writing both.
+        assert!(ds(false, false).accepts(L::DEPTH_STENCIL_READ_ONLY_OPTIMAL));
+        assert!(ds(false, false).accepts(L::DEPTH_STENCIL_ATTACHMENT_OPTIMAL));
+        assert!(!ds(true, true).accepts(L::DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL));
+        assert!(ds(true, true).accepts(L::DEPTH_STENCIL_ATTACHMENT_OPTIMAL));
+        assert!(!ds(false, false).accepts(L::SHADER_READ_ONLY_OPTIMAL));
     }
 }

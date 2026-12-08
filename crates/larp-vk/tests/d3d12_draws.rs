@@ -1636,6 +1636,297 @@ fn a_texture_is_sampled_through_a_view_in_the_heap_with_a_heap_sampler_and_a_sta
     assert_eq!(b, bytes_of(&texels), "through the static sampler");
 }
 
+/// Loads texel `p.xy` of texture `t0` (through a table at the pixel
+/// block's start) and writes it to target 0: the float of a depth plane,
+/// or (`uint`) the stencil of a stencil plane, which D3D12's views give
+/// as green.
+fn plane_fetch_ps(uint: bool) -> Code {
+    let hlsl_src = if uint {
+        "Texture2D<uint2> t : register(t0);
+         uint main(float4 p : SV_Position) : SV_Target { return t.Load(int3(p.xy, 0)).g; }"
+    } else {
+        "Texture2D<float> t : register(t0);
+         float main(float4 p : SV_Position) : SV_Target { return t.Load(int3(p.xy, 0)); }"
+    };
+    // The texel's vector: the float one the position is read as, or one
+    // of its own.
+    let (ty, comp, texel, vec4) = if uint {
+        ("%uint", 1, "%v4u", "%v4u = OpTypeVector %uint 4")
+    } else {
+        ("%float", 0, "%v4f", "")
+    };
+    let text = format!(
+        "OpCapability Shader
+OpCapability RuntimeDescriptorArray
+OpCapability ShaderNonUniform
+OpCapability SampledImageArrayNonUniformIndexing
+OpMemoryModel Logical GLSL450
+OpEntryPoint Fragment %main \"main\" %fc %out %pc %tex
+OpExecutionMode %main OriginUpperLeft
+OpModuleProcessed \"larp.block 4 0\"
+OpDecorate %fc BuiltIn FragCoord
+OpDecorate %out Location 0
+OpDecorate %Push Block
+OpMemberDecorate %Push 0 Offset 128
+OpDecorate %tex DescriptorSet 0
+OpDecorate %tex Binding 0
+OpDecorate %ti NonUniform
+OpDecorate %pt NonUniform
+OpDecorate %t NonUniform
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%float = OpTypeFloat 32
+%uint = OpTypeInt 32 0
+%v2f = OpTypeVector %float 2
+%v2u = OpTypeVector %uint 2
+%v4f = OpTypeVector %float 4
+{vec4}
+%img = OpTypeImage {ty} 1 0 0 0 1 0
+%imgArr = OpTypeRuntimeArray %img
+%pImgs = OpTypePointer UniformConstant %imgArr
+%pImg = OpTypePointer UniformConstant %img
+%Push = OpTypeStruct %uint
+%pPush = OpTypePointer PushConstant %Push
+%pPushU = OpTypePointer PushConstant %uint
+%pIn4 = OpTypePointer Input %v4f
+%pOutT = OpTypePointer Output {ty}
+%fc = OpVariable %pIn4 Input
+%out = OpVariable %pOutT Output
+%pc = OpVariable %pPush PushConstant
+%tex = OpVariable %pImgs UniformConstant
+%c0 = OpConstant %uint 0
+%main = OpFunction %void None %fn
+%e = OpLabel
+%pti = OpAccessChain %pPushU %pc %c0
+%ti = OpLoad %uint %pti
+%pt = OpAccessChain %pImg %tex %ti
+%t = OpLoad %img %pt
+%f = OpLoad %v4f %fc
+%x = OpCompositeExtract %float %f 0
+%y = OpCompositeExtract %float %f 1
+%xy = OpCompositeConstruct %v2f %x %y
+%ixy = OpConvertFToU %v2u %xy
+%texel = OpImageFetch {texel} %t %ixy Lod %c0
+%v = OpCompositeExtract {ty} %texel {comp}
+OpStore %out %v
+OpReturn
+OpFunctionEnd
+"
+    );
+    Code {
+        hlsl: hlsl(hlsl_src, "ps_5_1"),
+        spirv: spirv(&text),
+    }
+}
+
+/// Runs one draw writing one plane of a depth-stencil texture, then
+/// (with that plane moved to `DEPTH_READ | PIXEL_SHADER_RESOURCE` and a
+/// view read-only for it) a draw writing the other plane while its pixel
+/// shader reads the first; gives the target the shader wrote and the
+/// other plane's bytes. `read_depth`: the depth plane is the one read.
+fn one_plane_read_one_written(
+    host: Host,
+    device: &ID3D12Device,
+    read_depth: bool,
+) -> (Vec<u8>, Vec<u8>) {
+    const SIZE: (u32, u32) = (8, 8);
+    const DS: DXGI_FORMAT = DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+    let vs = colored_vs();
+    let ps = plane_fetch_ps(!read_depth);
+    let flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+    let srv = [one(D3D12_DESCRIPTOR_RANGE_TYPE_SRV)];
+    let rs = root_signature(device, &[pixel_table(&srv)], &[], flags);
+    let target_format = if read_depth {
+        DXGI_FORMAT_R32_FLOAT
+    } else {
+        DXGI_FORMAT_R32_UINT
+    };
+    let replace = face(D3D12_COMPARISON_FUNC_ALWAYS, D3D12_STENCIL_OP_REPLACE);
+    let base = Pso {
+        vs: Some(&vs),
+        input: colored_input(),
+        dsv: DS,
+        targets: vec![],
+        ..Default::default()
+    };
+    // The first draw: the plane the shader reads later, written.
+    let first = Pso {
+        depth: if read_depth {
+            depth_state(Some(D3D12_COMPARISON_FUNC_ALWAYS), true, None, false)
+        } else {
+            depth_state(None, false, Some(replace), false)
+        },
+        ..base.clone()
+    }
+    .make(device, host, &rs)
+    .expect("a pipeline");
+    // The second: the other plane written, this one only read (stencil
+    // tested for equality where stencil is the one read).
+    let second = Pso {
+        ps: Some(&ps),
+        targets: vec![target_format],
+        depth: if read_depth {
+            depth_state(
+                Some(D3D12_COMPARISON_FUNC_ALWAYS),
+                false,
+                Some(replace),
+                false,
+            )
+        } else {
+            depth_state(
+                Some(D3D12_COMPARISON_FUNC_ALWAYS),
+                true,
+                Some(face(D3D12_COMPARISON_FUNC_EQUAL, D3D12_STENCIL_OP_KEEP)),
+                false,
+            )
+        },
+        ..base.clone()
+    }
+    .make(device, host, &rs)
+    .expect("a pipeline");
+    let t = render_target(device, target_format, SIZE, 1);
+    let views = rtvs(device, &[&t]);
+    let d = texture(
+        device,
+        DXGI_FORMAT_R32G8X24_TYPELESS,
+        SIZE,
+        1,
+        D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+        D3D12_RESOURCE_STATE_DEPTH_WRITE,
+    );
+    let dsvs = cpu_heap(device, D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 2);
+    let dsv_at = |slot, flags| {
+        let h = cpu_at(device, &dsvs, D3D12_DESCRIPTOR_HEAP_TYPE_DSV, slot);
+        let desc = D3D12_DEPTH_STENCIL_VIEW_DESC {
+            Format: DS,
+            ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D,
+            Flags: flags,
+            ..Default::default()
+        };
+        // SAFETY: live objects; the handle is in the heap.
+        unsafe { device.CreateDepthStencilView(&d, Some(&desc), h) };
+        h
+    };
+    let writable = dsv_at(0, D3D12_DSV_FLAG_NONE);
+    let read_only = dsv_at(
+        1,
+        if read_depth {
+            D3D12_DSV_FLAG_READ_ONLY_DEPTH
+        } else {
+            D3D12_DSV_FLAG_READ_ONLY_STENCIL
+        },
+    );
+    let heap = view_heap(device, host, 4).expect("a view heap");
+    let (plane, srv_format) = if read_depth {
+        (0, DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS)
+    } else {
+        (1, DXGI_FORMAT_X32_TYPELESS_G8X24_UINT)
+    };
+    let srv_desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: srv_format,
+        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2D: D3D12_TEX2D_SRV {
+                MostDetailedMip: 0,
+                MipLevels: 1,
+                PlaneSlice: plane,
+                ResourceMinLODClamp: 0.0,
+            },
+        },
+    };
+    // SAFETY: live objects; the handle is in the heap.
+    unsafe {
+        device.CreateShaderResourceView(
+            &d,
+            Some(&srv_desc),
+            cpu_at(device, &heap, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2),
+        )
+    };
+    // The first draw covers the left half, the second all.
+    let mut geometry = quad(-1.0, 1.0, 0.0, -1.0, 0.625, WHITE);
+    geometry.extend(quad(-1.0, 1.0, 1.0, -1.0, 0.375, WHITE));
+    let (_vb, vb) = vertices(device, &geometry);
+    let other = 1 - plane;
+    let read = D3D12_RESOURCE_STATE_DEPTH_READ | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    // SAFETY: live objects.
+    let (colour, written) = drawn(device, |list| unsafe {
+        list.ClearRenderTargetView(views.handles[0], &CLEAR, None);
+        list.ClearDepthStencilView(
+            writable,
+            D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL,
+            0.0,
+            0,
+            None,
+        );
+        list.SetDescriptorHeaps(&heaps_of(&heap));
+        list.SetGraphicsRootSignature(&rs);
+        whole(list, SIZE);
+        ia(list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, &vb);
+        list.OMSetStencilRef(9);
+        list.OMSetRenderTargets(0, None, false, Some(&writable));
+        list.SetPipelineState(&first);
+        list.DrawInstanced(6, 1, 0, 0);
+        barrier_sub(list, &d, plane, D3D12_RESOURCE_STATE_DEPTH_WRITE, read);
+        list.SetGraphicsRootDescriptorTable(0, gpu_handle(device, &heap, 2));
+        list.OMSetRenderTargets(1, Some(&views.handles[0]), false, Some(&read_only));
+        list.SetPipelineState(&second);
+        list.DrawInstanced(6, 1, 6, 0);
+        barrier_sub(
+            list,
+            &d,
+            other,
+            D3D12_RESOURCE_STATE_DEPTH_WRITE,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+        );
+        (
+            read_target(device, list, &t),
+            ReadBack::record_sub(device, list, &d, other),
+        )
+    });
+    (colour.pixels(), written.pixels())
+}
+
+/// D3D12's depth-stencil views make depth and stencil read-only each
+/// apart: a draw may write stencil through a view of read-only depth
+/// while its pixel shader reads the depth plane, and the reverse. Each
+/// plane is attached here in a layout of its own use; one write bit for
+/// both attached the plane read as writable, in another layout than the
+/// one its shader view names (an error of the validation layer).
+#[test]
+fn a_draw_writes_one_plane_of_a_depth_stencil_target_while_its_shader_reads_the_other() {
+    const W: u32 = 8;
+    let dwords = |b: &[u8]| -> Vec<u32> {
+        b.chunks(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect()
+    };
+    let at = |x: u32| (x + W * 3) as usize;
+    let results = run(|host, device| one_plane_read_one_written(host, device, true));
+    if let Some((colour, stencil)) = same("depth read, stencil written", &results) {
+        let depth = dwords(&colour);
+        assert_eq!(
+            f32::from_bits(depth[at(0)]),
+            0.625,
+            "the depth drawn first, read"
+        );
+        assert_eq!(f32::from_bits(depth[at(7)]), 0.0, "the depth cleared, read");
+        assert!(
+            stencil.iter().all(|&s| s == 9),
+            "stencil written everywhere"
+        );
+    }
+    let results = run(|host, device| one_plane_read_one_written(host, device, false));
+    if let Some((colour, depth)) = same("stencil read, depth written", &results) {
+        let stencil = dwords(&colour);
+        assert_eq!(stencil[at(0)], 9, "the stencil drawn first, read");
+        assert_eq!(stencil[at(7)], 0, "not drawn where the stencil test fails");
+        let depth = dwords(&depth);
+        assert_eq!(f32::from_bits(depth[at(0)]), 0.375, "depth written");
+        assert_eq!(f32::from_bits(depth[at(7)]), 0.0, "depth not written");
+    }
+}
+
 #[test]
 fn a_scope_interrupted_by_copies_keeps_every_pixel_drawn_before_and_after() {
     const SIZE: (u32, u32) = (16, 16);
