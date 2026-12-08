@@ -45,7 +45,7 @@ use windows_core::{ComObject, GUID, HRESULT, IUnknownImpl, Interface, implement}
 
 use crate::convert::state::{self as cs, InputElement};
 use crate::d3d12::device::{Device, Device_Impl};
-use crate::d3d12::object::{Base, check_out, device_child, hand_out, hresult};
+use crate::d3d12::object::{Base, device_child, hand_out, hresult, out_nulled};
 use crate::d3d12::root::{self, Kind, RootInfo};
 use crate::pipeline::{
     self as pl, ComputeDesc, Geometry, GraphicsDesc, Pipeline, PrimitiveClass, Shader,
@@ -986,7 +986,11 @@ pub struct PipelineState {
     label: std::sync::OnceLock<Arc<str>>,
 }
 
-crate::d3d12::abi::object!(PipelineState, PipelineState_Impl, interface1_id3d12pipelinestate: ID3D12PipelineState_Vtbl {});
+crate::d3d12::abi::object!(
+    PipelineState,
+    PipelineState_Impl,
+    interface1_id3d12pipelinestate: ID3D12PipelineState_Vtbl { pso_out }
+);
 
 impl PipelineState {
     pub fn pipeline(&self) -> &Pipeline {
@@ -1395,7 +1399,7 @@ impl Device_Impl {
         riid: *const GUID,
         out: *mut *mut core::ffi::c_void,
     ) -> windows_core::Result<()> {
-        check_out(riid, out)?;
+        out_nulled(riid, out)?;
         match d.and_then(|d| self.make(&d)) {
             Ok(pso) => {
                 let pso: ID3D12PipelineState = pso.into_com().into_interface();
@@ -1437,6 +1441,8 @@ impl Device_Impl {
         riid: *const GUID,
         out: *mut *mut core::ffi::c_void,
     ) -> windows_core::Result<()> {
+        // D3D12 nulls the out-pointer before it reads the stream.
+        out_nulled(riid, out)?;
         // SAFETY: as above.
         let desc = unsafe { crate::d3d12::object::arg(desc) }?;
         if desc.pPipelineStateSubobjectStream.is_null() || desc.SizeInBytes == 0 {

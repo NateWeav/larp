@@ -218,7 +218,10 @@ pub struct SwapChain {
     state: Mutex<State>,
 }
 
-crate::d3d12::abi::object!(SwapChain, SwapChain_Impl, interface1_idxgiswapchain4: IDXGISwapChain4_Vtbl {});
+crate::d3d12::abi::object!(SwapChain, SwapChain_Impl, interface1_idxgiswapchain4: IDXGISwapChain4_Vtbl {
+    swapchain_out.base__.base__.base__.base__,
+    swapchain1_out.base__.base__.base__,
+});
 
 struct State {
     desc: DXGI_SWAP_CHAIN_DESC1,
@@ -1223,6 +1226,8 @@ impl SwapChain {
         riid: *const GUID,
         out: *mut *mut core::ffi::c_void,
     ) -> windows_core::Result<()> {
+        // SAFETY: null or a place for a pointer, as the caller passed it.
+        unsafe { crate::d3d12::object::clear(out) };
         let s = self.lock();
         let b = s
             .buffers
@@ -1496,8 +1501,11 @@ impl IDXGISwapChain1_Impl for SwapChain_Impl {
     fn GetCoreWindow(
         &self,
         _refiid: *const GUID,
-        _ppunk: *mut *mut core::ffi::c_void,
+        ppunk: *mut *mut core::ffi::c_void,
     ) -> windows_core::Result<()> {
+        // A swap chain of a window, not of a core window.
+        // SAFETY: null or a place for a pointer, as the caller passed it.
+        unsafe { crate::d3d12::object::clear(ppunk) };
         Err(DXGI_ERROR_INVALID_CALL.into())
     }
     fn Present1(
@@ -1514,6 +1522,8 @@ impl IDXGISwapChain1_Impl for SwapChain_Impl {
         BOOL(0)
     }
     fn GetRestrictToOutput(&self) -> windows_core::Result<IDXGIOutput> {
+        // Not called: the table's slot is `abi::swapchain1_out`'s, which
+        // answers `S_OK` and no output, as DXGI does.
         Err(DXGI_ERROR_NOT_FOUND.into())
     }
     fn SetBackgroundColor(&self, _pcolor: *const DXGI_RGBA) -> windows_core::Result<()> {

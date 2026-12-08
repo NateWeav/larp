@@ -568,8 +568,10 @@ impl ID3D12Heap1_Impl for Heap_Impl {
     fn GetProtectedResourceSession(
         &self,
         _riid: *const windows_core::GUID,
-        _ppprotectedsession: *mut *mut core::ffi::c_void,
+        ppprotectedsession: *mut *mut core::ffi::c_void,
     ) -> windows_core::Result<()> {
+        // SAFETY: null or a place for a pointer, as the caller passed it.
+        unsafe { crate::d3d12::object::clear(ppprotectedsession) };
         stub!("ID3D12Heap1::GetProtectedResourceSession")
     }
 }

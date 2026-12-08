@@ -413,6 +413,31 @@ pub fn check_out(riid: *const GUID, out: *mut *mut core::ffi::c_void) -> windows
     Ok(())
 }
 
+/// [`check_out`], then `out` nulled: what D3D12 does at the start of most
+/// of its `Create*` methods, which leave it null when they fail (the
+/// `out_pointers` test). Those that leave it as it was
+/// (`CreateCommandQueue`, `CreateCommandAllocator`, `CreateCommandList1`,
+/// `CreateFence`, `CreateQueryHeap`, `CreateCommandSignature`) call
+/// [`check_out`].
+pub fn out_nulled(riid: *const GUID, out: *mut *mut core::ffi::c_void) -> windows_core::Result<()> {
+    check_out(riid, out)?;
+    // SAFETY: `out` is not null ([`check_out`]) and takes a pointer.
+    unsafe { *out = std::ptr::null_mut() };
+    Ok(())
+}
+
+/// `out` nulled where it is not null: what a method of D3D12's or DXGI's
+/// that fails leaves in it (the `out_pointers` test).
+///
+/// # Safety
+/// `out` is null or takes a pointer.
+pub unsafe fn clear<T>(out: *mut *mut T) {
+    if !out.is_null() {
+        // SAFETY: as the caller promises.
+        unsafe { *out = std::ptr::null_mut() };
+    }
+}
+
 /// The value behind `p`, `E_INVALIDARG` where it is null.
 ///
 /// # Safety

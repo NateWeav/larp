@@ -65,6 +65,9 @@ use core::ffi::c_void;
 use windows::Win32::Foundation::{E_NOINTERFACE, LUID};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+use windows::Win32::Graphics::Dxgi::{
+    IDXGISwapChain_Impl, IDXGISwapChain_Vtbl, IDXGISwapChain1_Impl, IDXGISwapChain1_Vtbl,
+};
 
 /// The trampolines of the methods named, a `patch` per interface that
 /// puts them in its table, and [`METHODS`].
@@ -183,6 +186,78 @@ methods! {
         GetDesc(D3D12_DESCRIPTOR_HEAP_DESC);
         GetCPUDescriptorHandleForHeapStart(D3D12_CPU_DESCRIPTOR_HANDLE);
         GetGPUDescriptorHandleForHeapStart(D3D12_GPU_DESCRIPTOR_HANDLE);
+    }
+}
+
+/// The slots of the methods whose one argument after `this` is an
+/// out-pointer to an interface, which the `windows` crate's method writes
+/// only where it succeeds: each nulls the out-pointer first, then is the
+/// `windows` crate's, so a failure leaves it null as D3D12's and DXGI's
+/// do (the `out_pointers` and `swapchain` tests). A `patch` per interface
+/// puts them in its table, as [`methods!`]'s do.
+macro_rules! nulled {
+    ($(
+        $module:ident: $vtbl:ident, $impl:ident { $($method:ident),+ $(,)? }
+    )+) => {
+        $(
+            #[doc = concat!("`", stringify!($vtbl), "`'s methods that null their out-pointer first.")]
+            pub(crate) mod $module {
+                use super::*;
+
+                $(
+                    #[allow(non_snake_case)]
+                    unsafe extern "system" fn $method<Identity: $impl, const OFFSET: isize>(
+                        this: *mut c_void,
+                        out: *mut *mut c_void,
+                    ) -> windows_core::HRESULT {
+                        let method = const { $vtbl::new::<Identity, OFFSET>().$method };
+                        // SAFETY: `out` is null or takes a pointer, as the
+                        // caller passed it; the rest is the caller's call.
+                        unsafe {
+                            crate::d3d12::object::clear(out);
+                            method(this, out)
+                        }
+                    }
+                )+
+
+                #[doc = concat!("Puts the methods in a `", stringify!($vtbl), "` of `Identity` at `OFFSET`.")]
+                pub(crate) const fn patch<Identity: $impl, const OFFSET: isize>(table: &mut $vtbl) {
+                    $(table.$method = $method::<Identity, OFFSET>;)+
+                }
+            }
+        )+
+    };
+}
+
+nulled! {
+    pso_out: ID3D12PipelineState_Vtbl, ID3D12PipelineState_Impl { GetCachedBlob }
+    swapchain_out: IDXGISwapChain_Vtbl, IDXGISwapChain_Impl { GetContainingOutput }
+}
+
+/// `IDXGISwapChain1::GetRestrictToOutput`'s slot: a swap chain made here
+/// is never restricted to an output, of which DXGI's answer is `S_OK` and
+/// a null output (the `swapchain` test). The `windows` crate's method
+/// cannot hand out null with `S_OK`, so the slot is this.
+pub(crate) mod swapchain1_out {
+    use super::*;
+
+    unsafe extern "system" fn restrict_to_output(
+        _this: *mut c_void,
+        out: *mut *mut c_void,
+    ) -> windows_core::HRESULT {
+        if out.is_null() {
+            return windows::Win32::Foundation::E_INVALIDARG;
+        }
+        // SAFETY: not null, and takes a pointer as the caller passed it.
+        unsafe { *out = core::ptr::null_mut() };
+        windows_core::HRESULT(0)
+    }
+
+    /// Puts the slot in an `IDXGISwapChain1_Vtbl`.
+    pub(crate) const fn patch<Identity: IDXGISwapChain1_Impl, const OFFSET: isize>(
+        table: &mut IDXGISwapChain1_Vtbl,
+    ) {
+        table.GetRestrictToOutput = restrict_to_output;
     }
 }
 
