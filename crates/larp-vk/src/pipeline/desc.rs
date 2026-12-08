@@ -75,6 +75,19 @@ impl Shader {
     pub fn new(stage: Stage, code: impl Into<Arc<[u32]>>, block: Block) -> Self {
         let code: Arc<[u32]> = code.into();
         let hash = hash_words(&code);
+        Self::with_hash(stage, code, block, hash)
+    }
+
+    /// [`Shader::new`] with the module's hash already known (BLAKE3 of its
+    /// bytes, [`hash_words`]'s).
+    pub fn with_hash(
+        stage: Stage,
+        code: impl Into<Arc<[u32]>>,
+        block: Block,
+        hash: [u8; 32],
+    ) -> Self {
+        let code: Arc<[u32]> = code.into();
+        debug_assert_eq!(hash, hash_words(&code));
         let subgroup_size = larp_bind::Notes::read(&code).and_then(|n| n.wave);
         let held = Arc::new(Held::new(code.len() as u64 * 4));
         Self {

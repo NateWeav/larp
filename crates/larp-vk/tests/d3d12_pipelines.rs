@@ -1361,3 +1361,24 @@ fn a_mesh_pipeline_is_made_from_a_stream() {
         }
     });
 }
+
+/// Pipeline states made from the same stage bytes with the same root
+/// signature share one parsed stage (and its SPIR-V) while one holds it:
+/// two graphics states, each keeping its own description, add the stages
+/// of one.
+#[test]
+fn pipeline_states_of_one_stage_share_its_parsed_shader() {
+    let (vs, red) = (vertex(), pixel([1.0, 0.0, 0.0]));
+    on_vulkan_alone(|device| {
+        let rs = graphics_root(&device);
+        // The first may find its stages held already (another test's
+        // states still let go of): what the second adds is what counts.
+        let a = graphics_pso(&device, Host::Vulkan, &rs, &vs, &red).expect("a pipeline");
+        let one = larp_vk::pipeline::spirv_held();
+        let b = graphics_pso(&device, Host::Vulkan, &rs, &vs, &red).expect("a pipeline");
+        let two = larp_vk::pipeline::spirv_held();
+        assert!(one.1 > 0, "stages are held");
+        assert_eq!(two, one, "the second state shares the first's stages");
+        drop((a, b));
+    });
+}

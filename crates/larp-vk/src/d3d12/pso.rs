@@ -541,15 +541,73 @@ pub fn entry_stage(words: &[u32]) -> Result<Stage> {
     found.context("no entry point")
 }
 
+/// What a stage's [`Shader`] is made of: its module's bytes (their
+/// BLAKE3), its slot, the root signature (its hash), the pipeline's kind
+/// and the sampler limits its immediate samplers are made within.
+type StageKey = ([u8; 32], Stage, Kind, [u8; 32], u32, u32);
+
+/// The stages made, by what they are made of, while a pipeline state holds
+/// them: the title makes thousands of pipeline states over far fewer
+/// stages, and each was parsed (entry point, notes twice), copied and
+/// hashed again for every one.
+#[derive(Default)]
+struct Stages {
+    made: std::collections::HashMap<StageKey, (std::sync::Weak<Shader>, Notes)>,
+    /// The entries at the last sweep of those let go.
+    swept: usize,
+}
+
+static STAGES: std::sync::Mutex<Option<Stages>> = std::sync::Mutex::new(None);
+
 /// A stage's [`Shader`], from its bytecode in the slot of `slot`, laid out
 /// with the root signature's block and immediate samplers for `kind`, and
-/// its notes.
+/// its notes: the one made already for the same bytes, slot, root
+/// signature and kind while it is held ([`Stages`]).
 fn shader(
     slot: Stage,
     bytes: &[u8],
     root: &RootInfo,
     kind: Kind,
     limits: (f32, f32),
+) -> Result<(Arc<Shader>, Notes)> {
+    let hash = *blake3::hash(bytes).as_bytes();
+    let key = (
+        hash,
+        slot,
+        kind,
+        root.hash,
+        limits.0.to_bits(),
+        limits.1.to_bits(),
+    );
+    {
+        let stages = STAGES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((made, notes)) = stages.as_ref().and_then(|s| s.made.get(&key))
+            && let Some(shader) = made.upgrade()
+        {
+            return Ok((shader, notes.clone()));
+        }
+    }
+    let (shader, notes) = make_shader(slot, bytes, root, kind, limits, hash)?;
+    let mut stages = STAGES.lock().unwrap_or_else(|e| e.into_inner());
+    let stages = stages.get_or_insert_with(Stages::default);
+    stages
+        .made
+        .insert(key, (Arc::downgrade(&shader), notes.clone()));
+    if stages.made.len() >= 2 * stages.swept.max(1024) {
+        stages.made.retain(|_, (made, _)| made.strong_count() > 0);
+        stages.swept = stages.made.len();
+    }
+    Ok((shader, notes))
+}
+
+/// [`shader`]'s making, the bytes' hash known.
+fn make_shader(
+    slot: Stage,
+    bytes: &[u8],
+    root: &RootInfo,
+    kind: Kind,
+    limits: (f32, f32),
+    hash: [u8; 32],
 ) -> Result<(Arc<Shader>, Notes)> {
     let name = format!("{slot:?}");
     let words = spirv_words(&name, bytes)?;
@@ -563,7 +621,10 @@ fn shader(
             "the geometry shader reads root arguments, which that stage does not have"
         );
         let block = larp_bind::block(Stage::Geometry, &[]);
-        return Ok((Arc::new(Shader::new(stage, words, block)), notes));
+        return Ok((
+            Arc::new(Shader::with_hash(stage, words, block, hash)),
+            notes,
+        ));
     }
     let layout = root.stage(kind, stage)?;
     if !layout.agrees(&notes) {
@@ -589,7 +650,8 @@ fn shader(
         );
     }
     let samplers = root::static_samplers(layout, limits)?;
-    let shader = Shader::new(stage, words, layout.block.clone()).with_static_samplers(samplers);
+    let shader =
+        Shader::with_hash(stage, words, layout.block.clone(), hash).with_static_samplers(samplers);
     Ok((Arc::new(shader), notes))
 }
 

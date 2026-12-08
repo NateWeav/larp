@@ -26,7 +26,7 @@ pub mod store;
 pub use desc::{
     AttachmentBlend, Blend, ComputeDesc, DepthBias, DepthStencil, Geometry, GraphicsDesc, LineMode,
     Multisample, PrimitiveClass, Raster, Shader, StaticSampler, StencilFace, Targets,
-    VertexAttribute, VertexBinding, VertexInput,
+    VertexAttribute, VertexBinding, VertexInput, spirv_held,
 };
 pub use dynamic::{DrawValues, VertexBuffer};
 pub use engine::{Count, Counts, Engine, EngineOptions, Made, Origin, Pipeline, check};
