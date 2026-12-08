@@ -84,8 +84,13 @@ impl Handle {
 pub(super) enum Words {
     /// A `PhysicalStorageBuffer` pointer to the words.
     Address(Id),
-    /// The heap's storage buffer at this index.
-    Heap { index: Id, nonuniform: bool },
+    /// The heap's storage buffer at this index; `read_only` for a view
+    /// the program cannot write (a shader resource view).
+    Heap {
+        index: Id,
+        nonuniform: bool,
+        read_only: bool,
+    },
 }
 
 pub(super) struct Resources {
@@ -101,7 +106,7 @@ pub(super) struct Resources {
     /// The push constant variable and the type of the block it holds (or
     /// of the block in memory, where indirect).
     push: Option<(Id, Id)>,
-    vars: HashMap<(u32, Id), Id>,
+    vars: HashMap<(u32, Id, bool), Id>,
 }
 
 impl Resources {
@@ -355,7 +360,17 @@ impl Writer<'_> {
     /// The variable of heap set `set` showing elements of type `elem` in
     /// `class`, declared once.
     pub(super) fn heap_var(&mut self, set: u32, elem: Id, class: StorageClass) -> Id {
-        if let Some(&v) = self.res.vars.get(&(set, elem)) {
+        self.heap_var_of(set, elem, class, false)
+    }
+
+    /// [`Self::heap_var`]; with `read_only` a second variable of the same
+    /// set and binding, `NonWritable`, through which the program only
+    /// reads (its shader resource views, which D3D12 cannot write
+    /// either): the driver may then read through the scalar cache where
+    /// all lanes read one address, as it does for DXIL's read-only views.
+    /// The two alias one binding, as Vulkan allows.
+    pub(super) fn heap_var_of(&mut self, set: u32, elem: Id, class: StorageClass, read_only: bool) -> Id {
+        if let Some(&v) = self.res.vars.get(&(set, elem, read_only)) {
             return v;
         }
         self.b.capability(Capability::RuntimeDescriptorArray);
@@ -365,7 +380,10 @@ impl Writer<'_> {
         self.b.decorate(v, Decoration::DescriptorSet, &[set]);
         self.b
             .decorate(v, Decoration::Binding, &[larp_bind::HEAP_BINDING]);
-        self.res.vars.insert((set, elem), v);
+        if read_only {
+            self.b.decorate(v, Decoration::NonWritable, &[]);
+        }
+        self.res.vars.insert((set, elem, read_only), v);
         v
     }
 
@@ -383,6 +401,7 @@ impl Writer<'_> {
                     Ok(Words::Heap {
                         index,
                         nonuniform: false,
+                        read_only: !h.uav(),
                     })
                 } else {
                     let key = (self.cur, hv, 2);
@@ -404,7 +423,11 @@ impl Writer<'_> {
                 nonuniform,
             } => {
                 let index = self.val(index)?;
-                Ok(Words::Heap { index, nonuniform })
+                Ok(Words::Heap {
+                    index,
+                    nonuniform,
+                    read_only: !h.uav(),
+                })
             }
             _ => Err(refuse("a raw buffer of no Vulkan form")),
         }
@@ -430,16 +453,21 @@ impl Writer<'_> {
                 let pt = self.b.pointer(StorageClass::PhysicalStorageBuffer, elem);
                 self.emit(SpvOp::AccessChain, pt, &[base, zero, dword])
             }
-            Words::Heap { index, nonuniform } => {
+            Words::Heap {
+                index,
+                nonuniform,
+                read_only,
+            } => {
                 let st = if wide {
                     self.words64_struct()
                 } else {
                     self.words_struct()
                 };
-                let var = self.heap_var(
+                let var = self.heap_var_of(
                     larp_bind::HeapKind::StorageBuffer.set(),
                     st,
                     StorageClass::StorageBuffer,
+                    read_only,
                 );
                 let pt = self.b.pointer(StorageClass::StorageBuffer, elem);
                 let p = self.emit(SpvOp::AccessChain, pt, &[var, index, zero, dword]);
@@ -713,14 +741,14 @@ impl Writer<'_> {
             }
             Bound::StaticSampler(n) => {
                 let set = self.res.stage.static_sampler_set();
-                let var = match self.res.vars.get(&(set, n)) {
+                let var = match self.res.vars.get(&(set, n, false)) {
                     Some(&v) => v,
                     None => {
                         let pt = self.b.pointer(StorageClass::UniformConstant, st);
                         let v = self.b.variable(pt, StorageClass::UniformConstant, None);
                         self.b.decorate(v, Decoration::DescriptorSet, &[set]);
                         self.b.decorate(v, Decoration::Binding, &[n]);
-                        self.res.vars.insert((set, n), v);
+                        self.res.vars.insert((set, n, false), v);
                         v
                     }
                 };

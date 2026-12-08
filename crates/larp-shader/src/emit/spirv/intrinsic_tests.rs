@@ -998,3 +998,49 @@ fn integer_operations_keep_their_llvm_results_and_shift_by_the_low_bits() {
         }
     }
 }
+
+/// A raw view read through a shader resource view of the heap is read
+/// through a `NonWritable` variable of the heap's storage buffers (DXIL's
+/// read-only views, which the driver may read through the scalar cache); a
+/// raw view the program writes goes through the plain variable, the two at
+/// the same binding.
+#[test]
+fn heap_raw_views_read_only_through_a_non_writable_variable() {
+    let mut s = compute();
+    let b = s.entry;
+    let t = thread(&mut s);
+    let x = load(&mut s, b, t);
+    let (i32t, void) = (s.t.i32, s.t.void);
+    let iu = s.m.undef(i32t);
+    let four = s.m.i32(4);
+    let mask1 = s.m.i8(1);
+    let byte = s.m.bin(b, Bin::Mul, t, four);
+    let zero = s.m.i32(0);
+    // ByteAddressBuffer (shape 11), read only.
+    let srv = s.heap_handle(b, zero, false, false, (11, 0));
+    let r = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[srv, byte, iu, mask1, four]);
+    let r = s.m.extract(b, r, 0);
+    let r = as_i32(&mut s, b, r);
+    let sum = s.m.bin(b, Bin::Add, x, r);
+    // RWByteAddressBuffer, written.
+    let one = s.m.i32(1);
+    let uav = s.heap_handle(b, one, false, false, (11 | 0x1000, 0));
+    s.op(b, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[uav, byte, iu, sum, iu, iu, iu, mask1, four]);
+    store(&mut s, b, t, sum);
+    s.m.terminate(b, Term::Ret);
+    let text = super::tests::disassemble(&spirv(s));
+    let set = larp_bind::HeapKind::StorageBuffer.set();
+    let vars: Vec<&str> = text
+        .lines()
+        .filter(|l| l.contains("OpDecorate") && l.contains(&format!("DescriptorSet {set}")))
+        .filter_map(|l| l.split_whitespace().nth(1))
+        .collect();
+    assert_eq!(vars.len(), 2, "two variables of the storage buffer set:\n{text}");
+    let non_writable: Vec<&&str> =
+        vars.iter().filter(|v| text.contains(&format!("OpDecorate {v} NonWritable"))).collect();
+    assert_eq!(non_writable.len(), 1, "one of them NonWritable:\n{text}");
+    let ro = non_writable[0];
+    // The load goes through the read-only one, the store through the other.
+    let chains: Vec<&str> = text.lines().filter(|l| l.contains("OpAccessChain") && l.contains(&format!(" {ro} "))).collect();
+    assert_eq!(chains.len(), 1, "one access through the read-only variable:\n{text}");
+}

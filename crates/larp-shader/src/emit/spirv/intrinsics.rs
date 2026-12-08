@@ -746,11 +746,21 @@ fn dimensions(w: &mut Writer, a: &[V], ty: Ty, t: Id) -> R<Id> {
     if matches!(h.shape(), 11 | 12) {
         // A raw buffer's bytes.
         let words = w.words(a[0])?;
-        let super::resources::Words::Heap { index, nonuniform } = words else {
+        let super::resources::Words::Heap {
+            index,
+            nonuniform,
+            read_only,
+        } = words
+        else {
             return Err(refuse("the size of a root view"));
         };
         let st = w.words_struct();
-        let var = w.heap_words_var(st);
+        let var = w.heap_var_of(
+            larp_bind::HeapKind::StorageBuffer.set(),
+            st,
+            StorageClass::StorageBuffer,
+            read_only,
+        );
         let pt = w.b.pointer(StorageClass::StorageBuffer, st);
         let p = w.emit(SpvOp::AccessChain, pt, &[var, index]);
         if nonuniform {
@@ -1149,15 +1159,6 @@ fn ray_query(w: &mut Writer, code: i64, a: &[V]) -> R<Option<Id>> {
 }
 
 impl Writer<'_> {
-    /// The variable of the heap's storage buffers of words.
-    pub(super) fn heap_words_var(&mut self, st: Id) -> Id {
-        self.heap_var(
-            larp_bind::HeapKind::StorageBuffer.set(),
-            st,
-            StorageClass::StorageBuffer,
-        )
-    }
-
     /// `attributeAtVertex`: column `col` of input `id` at vertex `vertex`.
     pub(super) fn load_at_vertex(&mut self, id: usize, col: u32, vertex: V, ty: Id) -> R<Id> {
         let e = self
