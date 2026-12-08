@@ -1597,3 +1597,39 @@ fn ray_tracing_is_tier_1_1_on_ours_where_the_device_has_ray_queries() {
         );
     });
 }
+
+/// A top level of no instances (its instance array at address 0, as the
+/// layer builds the empty one it binds to programs whose structure was
+/// never built) traces as a miss for every ray, by root address and
+/// through the heap, and keeps the device.
+#[test]
+fn rays_through_a_top_level_of_no_instances_miss_everything() {
+    for form in [Form::Root, Form::Heap] {
+        let results = each(|gpu| {
+            let flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
+            let inputs = top_inputs(flags, 0, 0);
+            let info = gpu.prebuild(&inputs);
+            let holder = structures(&gpu.device, info.ResultDataMaxSizeInBytes.max(256));
+            let scratch = gpu.scratch(info.ScratchDataSizeInBytes);
+            let top = address(&holder);
+            gpu.run(|l| {
+                let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+                    DestAccelerationStructureData: top,
+                    Inputs: inputs,
+                    SourceAccelerationStructureData: 0,
+                    ScratchAccelerationStructureData: address(&scratch),
+                };
+                // SAFETY: an open list; the buffers hold what the
+                // prebuild information asks.
+                unsafe { l.BuildRaytracingAccelerationStructure(&desc, None) };
+            });
+            gpu.trace(form, top, 0xff)
+        });
+        if let Some(out) = same_hits(&format!("{form:?}, no instances"), &results) {
+            assert!(
+                out.iter().all(|&d| d == 0),
+                "{form:?}: a hit in an empty scene"
+            );
+        }
+    }
+}
