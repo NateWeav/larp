@@ -17435,33 +17435,63 @@ impl Host {
     }
 }
 
-/// A visible top-level window of this process: the one the title made, if
-/// it made one.
 /// Whether `hwnd` still names a window (`IsWindow`).
 fn window_alive(hwnd: HWND) -> bool {
     // SAFETY: `IsWindow` takes any handle and only asks whether it is a window.
     unsafe { IsWindow(Some(hwnd)) }.as_bool()
 }
 
+/// The window the title made: the first visible top-level window of this
+/// process, in the system's order, that has an area and is not the
+/// process's console window ([`shown_in_of`]).
 fn title_window() -> Option<HWND> {
     extern "system" fn visit(hwnd: HWND, found: LPARAM) -> windows::core::BOOL {
         let mut process = 0;
         // SAFETY: a window handle from the enumeration; `found` is ours.
         unsafe {
             GetWindowThreadProcessId(hwnd, Some(&mut process));
-            if process == windows::Win32::System::Threading::GetCurrentProcessId()
-                && IsWindowVisible(hwnd).as_bool()
-            {
-                *(found.0 as *mut Option<HWND>) = Some(hwnd);
-                return false.into();
+            if process == windows::Win32::System::Threading::GetCurrentProcessId() {
+                (*(found.0 as *mut Vec<HWND>)).push(hwnd);
             }
         }
         true.into()
     }
-    let mut found: Option<HWND> = None;
-    // SAFETY: the callback only writes `found`, which outlives the call.
-    let _ = unsafe { EnumWindows(Some(visit), LPARAM(&raw mut found as isize)) };
-    found
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetConsoleWindow() -> *mut std::ffi::c_void;
+    }
+    let mut ours: Vec<HWND> = Vec::new();
+    // SAFETY: the callback only writes `ours`, which outlives the call.
+    let _ = unsafe { EnumWindows(Some(visit), LPARAM(&raw mut ours as isize)) };
+    // SAFETY: a plain query; null where the process has no console.
+    let console = HWND(unsafe { GetConsoleWindow() });
+    shown_in_of(&ours, console)
+}
+
+/// Of `windows` (top-level windows of this process, in the system's
+/// order), the one a swap chain shows the title in: the first visible one
+/// with an area that is not `console`.
+///
+/// A process attached to a pseudo console (started from Windows Terminal,
+/// or from a console that hosts it through one) has a console window of
+/// its own: visible, of no area, and owned by the process
+/// (`PseudoConsoleWindow`). Where it came before the title's in the
+/// system's order, the swap chain was made for it: every present
+/// succeeded into a window of no area, the frame counter went to its
+/// caption, and the title's window showed its class's white background
+/// for the whole run, on either host.
+fn shown_in_of(windows: &[HWND], console: HWND) -> Option<HWND> {
+    windows.iter().copied().find(|&hwnd| {
+        let mut rect = RECT::default();
+        // SAFETY: plain queries of a window handle.
+        unsafe {
+            hwnd != console
+                && IsWindowVisible(hwnd).as_bool()
+                && GetWindowRect(hwnd, &mut rect).is_ok()
+                && rect.right > rect.left
+                && rect.bottom > rect.top
+        }
+    })
 }
 
 /// The window the swap chain shows the picture in; 0 before there is one.
@@ -18634,6 +18664,60 @@ mod alt_enter_tests {
         assert_eq!(to_windowed, 1);
         assert_eq!(after_failure, 1, "a failed switch reports the unchanged (windowed) mode");
         assert_eq!(unregistered, 0);
+    }
+}
+
+#[cfg(test)]
+mod shown_in_tests {
+    use super::*;
+
+    /// A visible pop-up window of this thread `w` by `h`, never activated.
+    fn window(w: i32, h: i32) -> HWND {
+        // SAFETY: plain window creation of a system class on this thread.
+        unsafe {
+            let made = CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                w!("larp shown-in test"),
+                WS_POPUP,
+                -4000,
+                -4000,
+                w,
+                h,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("a window");
+            let _ = ShowWindow(made, SW_SHOWNOACTIVATE);
+            made
+        }
+    }
+
+    /// The swap chain goes to the title's window, not to the process's
+    /// console window (a pseudo console's: visible, no area) nor to any
+    /// other visible window of no area, wherever those come in the
+    /// system's order.
+    #[test]
+    fn the_picture_goes_to_the_titles_window_not_a_console_or_empty_one() {
+        let pseudo_console = window(0, 0);
+        let console = window(32, 32);
+        let hidden = window(32, 32);
+        // SAFETY: our own window.
+        unsafe {
+            let _ = ShowWindow(hidden, SW_HIDE);
+        }
+        let title = window(64, 48);
+        assert_eq!(shown_in_of(&[pseudo_console, console, hidden, title], console), Some(title));
+        assert_eq!(shown_in_of(&[pseudo_console, console, hidden], console), None);
+        assert_eq!(shown_in_of(&[title, pseudo_console], HWND::default()), Some(title));
+        for w in [pseudo_console, console, hidden, title] {
+            // SAFETY: our own windows, on the thread that made them.
+            unsafe {
+                let _ = DestroyWindow(w);
+            }
+        }
     }
 }
 
