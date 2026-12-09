@@ -792,7 +792,7 @@ impl List {
         sunits: &[u32],
         regions: &[vk::ImageCopy],
     ) {
-        if dst.is_depth() != src.is_depth() {
+        if through_buffer(dst, src) {
             return self.copy_images_through_buffer(dst, dunits, src, sunits, regions);
         }
         let same = Arc::ptr_eq(dst, src);
@@ -820,7 +820,8 @@ impl List {
         });
     }
 
-    /// [`Textures::copy_images`] between a depth and a colour texture: each
+    /// [`Textures::copy_images`] between a depth and a colour texture, or
+    /// two depth textures of two formats ([`through_buffer`]): each
     /// region from the source into a scratch buffer, packed, then from
     /// there into the destination. The aspects' texels must be of one size
     /// (a depth plane of 2 or 4 bytes and colour of as many), and the
@@ -1549,6 +1550,19 @@ impl List {
             t.tracker.wrote(&d, &[du], &da);
         });
     }
+}
+
+/// Whether a copy between `src` and `dst` goes through a buffer
+/// ([`Textures::copy_images_through_buffer`]): Vulkan copies images of
+/// one aspect kind only, and depth images of one format only
+/// (VUID-vkCmdCopyImage-srcImage-01548), where D3D12 copies the depth
+/// plane of a `D32_FLOAT_S8X24_UINT` texture into an `R32_TYPELESS` one
+/// made for depth (`D32_SFLOAT_S8_UINT` and `D32_SFLOAT` here). A `D24`
+/// stand-in keeps the direct copy: its depth is floats in the image and
+/// 24-bit integers in D3D12's bytes.
+fn through_buffer(dst: &Image, src: &Image) -> bool {
+    dst.is_depth() != src.is_depth()
+        || (dst.is_depth() && dst.format != src.format && !dst.stand_in && !src.stand_in)
 }
 
 /// The whole of a target's area.

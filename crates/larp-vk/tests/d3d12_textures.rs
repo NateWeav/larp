@@ -1562,3 +1562,44 @@ fn copies_between_depth_and_colour_textures_of_one_format_keep_every_texel() {
         same_bytes(&format!("format {} through depth", format.0), &results);
     }
 }
+
+/// D3D12 copies the depth plane of a `D32_FLOAT_S8X24_UINT` texture into
+/// an `R32_TYPELESS` texture made for depth (the title copies its depth
+/// buffer that way every frame). Here they are `D32_SFLOAT_S8_UINT` and
+/// `D32_SFLOAT`, depth images of two formats, which Vulkan does not copy
+/// between (VUID-vkCmdCopyImage-srcImage-01548): the copy goes through a
+/// buffer, and every depth value must come out as it went in.
+#[test]
+fn the_depth_plane_of_a_d32s8_texture_copies_into_an_r32_depth_texture() {
+    let (width, height) = (40, 24);
+    let source = tex(T2, width, height, 1, 1, DXGI_FORMAT_R32G8X24_TYPELESS, DS);
+    let target = tex(T2, width, height, 1, 1, DXGI_FORMAT_R32_TYPELESS, DS);
+    let results = run(|_, device| {
+        let src = texture(device, &source, D3D12_RESOURCE_STATE_COPY_DEST, None);
+        // The depth plane's rows come first, then the stencil plane's.
+        let sent = round_trip(device, &src, &source);
+        let got = rgba_after(
+            device,
+            &target,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            None,
+            |l, d| {
+                copy_region(l, at_sub(d, 0), (0, 0, 0), at_sub(&src, 0), None);
+                transition(
+                    l,
+                    d,
+                    D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                );
+            },
+        );
+        assert_eq!(got.len(), width as usize * height as usize * 4);
+        assert!(
+            got[..] == sent[..got.len()],
+            "the depth plane changed on its way into the R32 texture"
+        );
+        got
+    });
+    same_bytes("depth plane into R32", &results);
+}
