@@ -227,6 +227,11 @@ pub struct Caps {
     /// sized ones) and `maintenance6`.
     pub maintenance5: bool,
     pub maintenance6: bool,
+    /// `VK_EXT_shader_module_identifier`: a pipeline whose compiled data
+    /// is in its pipeline cache is made from its shaders' identifiers, the
+    /// SPIR-V never handed to the driver
+    /// (`crate::pipeline::Engine`'s loads from the store).
+    pub shader_module_identifier: bool,
     /// `VK_FORMAT_A8_UNORM_KHR` (`maintenance5`) sampled, stored, drawn
     /// and blended to, and copied: DXGI's `A8_UNORM` exactly
     /// ([`crate::convert::format::use_alpha8`]).

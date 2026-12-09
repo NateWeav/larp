@@ -38,6 +38,19 @@
 //! Each library, optimised link, whole pipeline and compute pipeline is
 //! made with a `VkPipelineCache` of its own, filled from [`super::store`],
 //! and its cache data is kept when the driver had to compile ([`Origin`]).
+//!
+//! Where the store has an entry and the device has
+//! `VK_EXT_shader_module_identifier`, a compute or whole pipeline is first
+//! made from its shaders' identifiers alone, with
+//! `FAIL_ON_PIPELINE_COMPILE_REQUIRED`: the driver finds it in the cache
+//! without the SPIR-V. A driver keeps something of every module it is
+//! handed for the rest of the run (the AMD one this was written on about
+//! the module's size again, destroyed or not), and the store's loads are
+//! nearly every pipeline of a run. Where the driver would have to compile,
+//! it is made again from the modules. Libraries are made from modules: a
+//! library made by identifier links only with
+//! `FAIL_ON_PIPELINE_COMPILE_REQUIRED` (VUID-VkPipelineLibraryCreateInfoKHR-
+//! pLibraries-06855), so its optimised link could never be compiled.
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::CStr;
@@ -328,6 +341,8 @@ struct Counters {
     shared_computes: AtomicU64,
     optimise_dropped: AtomicU64,
     optimise_failed: AtomicU64,
+    /// Made from their shaders' identifiers ([`Shared::cached`]).
+    by_identifier: AtomicU64,
     refused: AtomicU64,
     /// Draws recorded through fast links, and through final pipelines.
     draws: [AtomicU64; 2],
@@ -356,6 +371,9 @@ pub struct Counts {
     pub optimise_dropped: u64,
     /// Optimised links that failed (each tried up to three times).
     pub optimise_failed: u64,
+    /// Compute and whole pipelines made from the store by their shaders'
+    /// identifiers, no SPIR-V handed to the driver.
+    pub by_identifier: u64,
     /// Optimised links on the calling thread (`Libraries`).
     pub inline_links: Made,
     /// Whole graphics pipelines (`Whole`).
@@ -420,6 +438,9 @@ struct Shared {
     dbuf: Option<ash::ext::descriptor_buffer::Device>,
     eds3: Option<ash::ext::extended_dynamic_state3::Device>,
     vertex_input: Option<ash::ext::vertex_input_dynamic_state::Device>,
+    /// `VK_EXT_shader_module_identifier`'s functions where the device has
+    /// it: loads from the store by identifier ([`Shared::cached`]).
+    identifiers: Option<ash::ext::shader_module_identifier::Device>,
     /// `minSubgroupSize`, `maxSubgroupSize`, `requiredSubgroupSizeStages`.
     subgroups: (u32, u32, vk::ShaderStageFlags),
     static_sets: Slots<StaticSet>,
@@ -487,6 +508,9 @@ impl Engine {
         let vertex_input = caps
             .vertex_input_dynamic_state
             .then(|| ash::ext::vertex_input_dynamic_state::Device::new(instance, raw));
+        let identifiers = caps
+            .shader_module_identifier
+            .then(|| ash::ext::shader_module_identifier::Device::new(instance, raw));
         let subgroups = {
             let mut v13 = vk::PhysicalDeviceVulkan13Properties::default();
             let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut v13);
@@ -553,6 +577,7 @@ impl Engine {
             dbuf,
             eds3,
             vertex_input,
+            identifiers,
             subgroups,
             static_sets: Slots::default(),
             layouts: Slots::default(),
@@ -735,7 +760,9 @@ impl Engine {
         let key = h.finish();
         let make = || {
             let began = Instant::now();
-            let (raw, origin) = s.cached(key, |cache| s.create_compute(shader, &layout, cache))?;
+            let (raw, origin) = s.cached(key, true, |cache, by_id| {
+                s.create_compute(shader, &layout, cache, by_id)
+            })?;
             s.counts.compute.add(origin, began);
             Ok(Owned {
                 raw,
@@ -990,6 +1017,7 @@ impl Engine {
             shared_computes: c.shared_computes.load(Relaxed),
             optimise_dropped: c.optimise_dropped.load(Relaxed),
             optimise_failed: c.optimise_failed.load(Relaxed),
+            by_identifier: c.by_identifier.load(Relaxed),
             refused: c.refused.load(Relaxed),
             draws_fast: c.draws[0].load(Relaxed),
             draws_final: c.draws[1].load(Relaxed),
@@ -1059,6 +1087,7 @@ impl Engine {
             compute = c.compute.n(),
             compute_ms = format_args!("{:.0}", c.compute.ms()),
             shared_computes = c.shared_computes,
+            by_identifier = c.by_identifier,
             refused = c.refused,
             optimise_dropped = c.optimise_dropped,
             optimise_failed = c.optimise_failed,
@@ -1234,8 +1263,8 @@ impl Shared {
         let began = Instant::now();
         let mut origin = Origin::Compiled;
         let (library, reused) = share(&self.libraries, key, || {
-            let (raw, o) = self.cached(key, |cache| {
-                self.create_graphics(desc, layout, Some(part), cache)
+            let (raw, o) = self.cached(key, false, |cache, by_id| {
+                self.create_graphics(desc, layout, Some(part), cache, by_id)
             })?;
             origin = o;
             Ok(Library {
@@ -1271,8 +1300,8 @@ impl Shared {
         let began = Instant::now();
         let mut libraries = Vec::new();
         let raw = if self.mode == LinkMode::Whole {
-            let (raw, origin) = self.cached(parts.pipeline("whole"), |cache| {
-                self.create_graphics(desc, &layout, None, cache)
+            let (raw, origin) = self.cached(parts.pipeline("whole"), true, |cache, by_id| {
+                self.create_graphics(desc, &layout, None, cache, by_id)
             })?;
             self.counts.whole.add(origin, began);
             raw
@@ -1290,9 +1319,10 @@ impl Shared {
                 self.counts.fast_links.add(began);
                 raw
             } else {
-                let (raw, origin) = self.cached(parts.pipeline("optimised"), |cache| {
-                    self.link(&handles, &layout, true, cache)
-                })?;
+                let (raw, origin) =
+                    self.cached(parts.pipeline("optimised"), false, |cache, _| {
+                        self.link(&handles, &layout, true, cache)
+                    })?;
                 self.counts.inline_links.add(origin, began);
                 raw
             }
@@ -1316,10 +1346,16 @@ impl Shared {
     /// store entry of `key`: `create` makes it with that cache and says
     /// whether the driver said it hit. Returns the pipeline and where it
     /// came from; what the driver compiled is kept.
+    ///
+    /// Of something with `shaders`, an entry is first made from by the
+    /// shaders' identifiers (`create`'s second argument), which fails where
+    /// the driver would have to compile; then, or where the device has no
+    /// identifiers, from the modules.
     fn cached(
         &self,
         key: Key,
-        create: impl FnOnce(vk::PipelineCache) -> Result<(vk::Pipeline, bool)>,
+        shaders: bool,
+        mut create: impl FnMut(vk::PipelineCache, bool) -> Result<(vk::Pipeline, bool)>,
     ) -> Result<(vk::Pipeline, Origin)> {
         let raw = self.device.raw();
         let name = key.name();
@@ -1336,10 +1372,25 @@ impl Shared {
             unsafe { raw.create_pipeline_cache(&info, None) }
         };
         let cache = match data.as_deref().map(make_cache) {
-            Some(Ok(c)) => c,
-            _ => make_cache(&[]).context("vkCreatePipelineCache failed")?,
+            Some(Ok(c)) => (c, true),
+            _ => (
+                make_cache(&[]).context("vkCreatePipelineCache failed")?,
+                false,
+            ),
         };
-        let made = create(cache).map(|(pipeline, hit)| {
+        let (cache, filled) = cache;
+        if shaders
+            && filled
+            && self.identifiers.is_some()
+            && let Ok((pipeline, _)) = create(cache, true)
+        {
+            // Made without compiling: from the entry.
+            self.counts.by_identifier.fetch_add(1, Relaxed);
+            // SAFETY: the creation has returned; nothing else uses the cache.
+            unsafe { raw.destroy_pipeline_cache(cache, None) };
+            return Ok((pipeline, Origin::Loaded));
+        }
+        let made = create(cache, false).map(|(pipeline, hit)| {
             // The driver says it took what the store gave: nothing new to
             // keep, and the cache's data (as large as the entry) is not
             // read back to find that out. A driver that never says so (the
@@ -1373,17 +1424,20 @@ impl Shared {
         made
     }
 
-    fn stage_info<'a>(
+    fn stage_info<'a, 'b: 'a>(
         &self,
         shader: &Shader,
-        module: vk::ShaderModule,
+        module: StageModule<'a, 'b>,
         subgroup: &'a mut vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo<'static>,
     ) -> Result<vk::PipelineShaderStageCreateInfo<'a>> {
         let stage = stage_flag(shader.stage);
         let mut info = vk::PipelineShaderStageCreateInfo::default()
             .stage(stage)
-            .module(module)
             .name(MAIN);
+        info = match module {
+            StageModule::Module(m) => info.module(m),
+            StageModule::Identifier(id) => info.push_next(id),
+        };
         if let Some(size) = shader.subgroup_size {
             let (min, max, stages) = self.subgroups;
             // VUID-VkPipelineShaderStageRequiredSubgroupSizeCreateInfo-
@@ -1413,6 +1467,7 @@ impl Shared {
         layout: &PipelineLayout,
         part: Option<Part>,
         cache: vk::PipelineCache,
+        by_id: bool,
     ) -> Result<(vk::Pipeline, bool)> {
         let raw = self.device.raw();
         let d = &self.dynamics;
@@ -1438,11 +1493,16 @@ impl Shared {
                 (None, false) => {}
             }
         }
-        let modules = Modules::new(&self.device, &shaders)?;
+        let sources = Sources::new(self, &shaders, by_id)?;
+        let mut ids = sources.identifier_infos();
         let mut subgroups =
             vec![vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default(); shaders.len()];
         let mut stages = Vec::with_capacity(shaders.len());
-        for ((shader, &module), sg) in shaders.iter().zip(&modules.0).zip(subgroups.iter_mut()) {
+        for ((shader, module), sg) in shaders
+            .iter()
+            .zip(sources.stage_modules(&mut ids))
+            .zip(subgroups.iter_mut())
+        {
             stages.push(self.stage_info(shader, module, sg)?);
         }
 
@@ -1646,6 +1706,10 @@ impl Shared {
         let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&states);
 
         let mut flags = vk::PipelineCreateFlags::empty();
+        if by_id {
+            // VUID-VkPipelineShaderStageCreateInfo-stage-06844.
+            flags |= vk::PipelineCreateFlags::FAIL_ON_PIPELINE_COMPILE_REQUIRED_EXT;
+        }
         if library {
             flags |= vk::PipelineCreateFlags::LIBRARY_KHR;
             if self.flavour.retain {
@@ -1700,9 +1764,10 @@ impl Shared {
         // SAFETY: `info` and all it points to live across the call; the
         // layout, modules and cache are live.
         let made = unsafe { raw.create_graphics_pipelines(cache, &[info], None) };
-        drop(modules);
+        drop(stages);
+        drop(sources);
         let pipeline = made
-            .map_err(|(_, e)| e)
+            .map_err(|(made, e)| self.failed(made, e))
             .with_context(|| format!("vkCreateGraphicsPipelines failed ({part:?})"))?[0];
         Ok((pipeline, hit(&feedback)))
     }
@@ -1755,11 +1820,21 @@ impl Shared {
         shader: &Shader,
         layout: &PipelineLayout,
         cache: vk::PipelineCache,
+        by_id: bool,
     ) -> Result<(vk::Pipeline, bool)> {
-        let modules = Modules::new(&self.device, &[shader])?;
+        let sources = Sources::new(self, &[shader], by_id)?;
+        let mut ids = sources.identifier_infos();
         let mut subgroup = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default();
-        let stage = self.stage_info(shader, modules.0[0], &mut subgroup)?;
+        let module = sources
+            .stage_modules(&mut ids)
+            .into_iter()
+            .next()
+            .context("a compute shader's module")?;
+        let stage = self.stage_info(shader, module, &mut subgroup)?;
         let mut flags = vk::PipelineCreateFlags::empty();
+        if by_id {
+            flags |= vk::PipelineCreateFlags::FAIL_ON_PIPELINE_COMPILE_REQUIRED_EXT;
+        }
         if self.flavour.descriptor_buffer {
             flags |= vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT;
         }
@@ -1777,20 +1852,31 @@ impl Shared {
                 .raw()
                 .create_compute_pipelines(cache, &[info], None)
         };
-        drop(modules);
+        drop(sources);
         let pipeline = made
-            .map_err(|(_, e)| e)
+            .map_err(|(made, e)| self.failed(made, e))
             .context("vkCreateComputePipelines failed")?[0];
         Ok((pipeline, hit(&feedback)))
+    }
+
+    /// A creation's result: whatever it made despite it destroyed
+    /// (nothing, from a single creation that failed).
+    fn failed(&self, made: Vec<vk::Pipeline>, e: vk::Result) -> vk::Result {
+        for p in made.into_iter().filter(|p| *p != vk::Pipeline::null()) {
+            // SAFETY: made just now and handed to no one.
+            unsafe { self.device.raw().destroy_pipeline(p, None) };
+        }
+        e
     }
 
     /// Makes the optimised link of `linked` and swaps it in.
     fn optimise(&self, linked: &Linked) -> Result<()> {
         let handles: Vec<vk::Pipeline> = linked.libraries.iter().map(|l| l.raw).collect();
         let began = Instant::now();
-        let (raw, origin) = self.cached(linked.parts.pipeline("optimised"), |cache| {
-            self.link(&handles, &linked.layout, true, cache)
-        })?;
+        let (raw, origin) =
+            self.cached(linked.parts.pipeline("optimised"), false, |cache, _| {
+                self.link(&handles, &linked.layout, true, cache)
+            })?;
         self.counts.optimised.add(origin, began);
         let mut optimised = linked.optimised.lock().unwrap_or_else(|e| e.into_inner());
         *optimised = raw;
@@ -1817,6 +1903,73 @@ pub(crate) fn stage_flag(stage: Stage) -> vk::ShaderStageFlags {
         Stage::Pixel => vk::ShaderStageFlags::FRAGMENT,
         Stage::Compute => vk::ShaderStageFlags::COMPUTE,
         Stage::Geometry => vk::ShaderStageFlags::GEOMETRY,
+    }
+}
+
+/// What a stage of a creation names its shader by.
+enum StageModule<'a, 'b> {
+    Module(vk::ShaderModule),
+    Identifier(&'a mut vk::PipelineShaderStageModuleIdentifierCreateInfoEXT<'b>),
+}
+
+/// The shaders of one creation: modules made for it (and destroyed
+/// after), or their identifiers.
+enum Sources<'a> {
+    Modules(Modules<'a>),
+    Identifiers(Vec<vk::ShaderModuleIdentifierEXT<'static>>),
+}
+
+impl<'a> Sources<'a> {
+    fn new(shared: &'a Shared, shaders: &[&Shader], by_id: bool) -> Result<Self> {
+        let Some(ids) = shared.identifiers.as_ref().filter(|_| by_id) else {
+            return Ok(Self::Modules(Modules::new(&shared.device, shaders)?));
+        };
+        Ok(Self::Identifiers(
+            shaders
+                .iter()
+                .map(|s| {
+                    let mut id = vk::ShaderModuleIdentifierEXT::default();
+                    let info = vk::ShaderModuleCreateInfo::default().code(&s.code);
+                    // SAFETY: a live device with the extension; `info` and
+                    // `id` live across the call.
+                    unsafe {
+                        (ids.fp().get_shader_module_create_info_identifier_ext)(
+                            ids.device(),
+                            &info,
+                            &mut id,
+                        )
+                    };
+                    id
+                })
+                .collect(),
+        ))
+    }
+
+    /// The structures naming each shader by its identifier (none for
+    /// modules).
+    fn identifier_infos(&self) -> Vec<vk::PipelineShaderStageModuleIdentifierCreateInfoEXT<'_>> {
+        match self {
+            Self::Modules(_) => Vec::new(),
+            Self::Identifiers(ids) => ids
+                .iter()
+                .map(|id| {
+                    let n = (id.identifier_size as usize).min(id.identifier.len());
+                    vk::PipelineShaderStageModuleIdentifierCreateInfoEXT::default()
+                        .identifier(&id.identifier[..n])
+                })
+                .collect(),
+        }
+    }
+
+    /// Each shader's module or identifier, in order.
+    fn stage_modules<'b, 'c>(
+        &self,
+        ids: &'b mut [vk::PipelineShaderStageModuleIdentifierCreateInfoEXT<'c>],
+    ) -> Vec<StageModule<'b, 'c>> {
+        match self {
+            Self::Modules(m) => m.0.iter().map(|&m| StageModule::Module(m)).collect(),
+            Self::Identifiers(_) => ids.iter_mut().map(StageModule::Identifier).collect(),
+        }
     }
 }
 

@@ -442,6 +442,7 @@ impl Instance {
         let mut sliced = vk::PhysicalDeviceImageSlicedViewOf3DFeaturesEXT::default();
         let mut m5 = vk::PhysicalDeviceMaintenance5FeaturesKHR::default();
         let mut m6 = vk::PhysicalDeviceMaintenance6FeaturesKHR::default();
+        let mut smi = vk::PhysicalDeviceShaderModuleIdentifierFeaturesEXT::default();
         let mut unused = vk::PhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT::default();
         let mut bary = vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR::default();
         let mut interlock = vk::PhysicalDeviceFragmentShaderInterlockFeaturesEXT::default();
@@ -480,6 +481,7 @@ impl Instance {
             has(ash::ext::image_sliced_view_of_3d::NAME) => &mut sliced,
             has(ash::khr::maintenance5::NAME) => &mut m5,
             has(ash::khr::maintenance6::NAME) => &mut m6,
+            has(ash::ext::shader_module_identifier::NAME) => &mut smi,
             has(ash::ext::dynamic_rendering_unused_attachments::NAME) => &mut unused,
             has(ash::khr::fragment_shader_barycentric::NAME) => &mut bary,
             has(ash::ext::fragment_shader_interlock::NAME) => &mut interlock,
@@ -637,6 +639,10 @@ impl Instance {
             variable_pointers: t(v11.variable_pointers),
             storage_buffer_16bit_access: t(v11.storage_buffer16_bit_access),
             maintenance5: on(ash::khr::maintenance5::NAME, m5.maintenance5),
+            shader_module_identifier: on(
+                ash::ext::shader_module_identifier::NAME,
+                smi.shader_module_identifier,
+            ),
             alpha8: on(ash::khr::maintenance5::NAME, m5.maintenance5) && {
                 let want = vk::FormatFeatureFlags::SAMPLED_IMAGE
                     | vk::FormatFeatureFlags::STORAGE_IMAGE

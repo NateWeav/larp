@@ -247,7 +247,10 @@ impl Device {
             // written for 64 lanes and a pipeline asks for them
             // (`pipeline`, `requiredSubgroupSize`).
             .subgroup_size_control(true)
-            .compute_full_subgroups(true);
+            .compute_full_subgroups(true)
+            // Required of every 1.3 device; a creation by identifier fails
+            // rather than compiles (`pipeline::Engine`).
+            .pipeline_creation_cache_control(c.shader_module_identifier);
         let mut gpl = vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT::default()
             .graphics_pipeline_library(true);
         let mut eds2 = vk::PhysicalDeviceExtendedDynamicState2FeaturesEXT::default()
@@ -320,6 +323,8 @@ impl Device {
             .image_sliced_view_of3_d(true);
         let mut m5 = vk::PhysicalDeviceMaintenance5FeaturesKHR::default().maintenance5(true);
         let mut m6 = vk::PhysicalDeviceMaintenance6FeaturesKHR::default().maintenance6(true);
+        let mut smi = vk::PhysicalDeviceShaderModuleIdentifierFeaturesEXT::default()
+            .shader_module_identifier(true);
         let mut unused = vk::PhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT::default()
             .dynamic_rendering_unused_attachments(true);
         let mut bary = vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR::default()
@@ -395,6 +400,7 @@ impl Device {
             c.image_sliced_view_of_3d => &mut sliced,
             c.maintenance5 => &mut m5,
             c.maintenance6 => &mut m6,
+            c.shader_module_identifier => &mut smi,
             c.dynamic_rendering_unused_attachments => &mut unused,
             c.fragment_shader_barycentric => &mut bary,
             c.fragment_shader_interlock => &mut interlock,
@@ -942,6 +948,10 @@ pub fn extensions(c: &Caps) -> Vec<&'static CStr> {
     add(c.maintenance5, &[ash::khr::maintenance5::NAME]);
     add(c.maintenance6, &[ash::khr::maintenance6::NAME]);
     add(
+        c.shader_module_identifier,
+        &[ash::ext::shader_module_identifier::NAME],
+    );
+    add(
         c.dynamic_rendering_unused_attachments,
         &[ash::ext::dynamic_rendering_unused_attachments::NAME],
     );
@@ -1299,6 +1309,7 @@ mod tests {
             null_descriptor: true,
             maintenance5: true,
             maintenance6: true,
+            shader_module_identifier: true,
             dynamic_rendering_unused_attachments: true,
             depth_bias_control: true,
             fragment_shader_barycentric: true,
@@ -1316,6 +1327,7 @@ mod tests {
             ash::ext::robustness2::NAME,
             ash::khr::maintenance5::NAME,
             ash::khr::maintenance6::NAME,
+            ash::ext::shader_module_identifier::NAME,
             ash::ext::dynamic_rendering_unused_attachments::NAME,
             ash::ext::depth_bias_control::NAME,
             ash::khr::fragment_shader_barycentric::NAME,

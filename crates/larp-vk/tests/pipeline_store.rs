@@ -323,9 +323,16 @@ fn compute_pipelines_are_shared_made_at_once_on_many_threads_and_loaded_by_the_n
         })
         .collect();
     let c = second.counts();
-    eprintln!("second engine: {:?}", c.compute);
+    eprintln!(
+        "second engine: {:?}, by identifier {}",
+        c.compute, c.by_identifier
+    );
     assert_eq!(c.compute.compiled.n, 0, "the second engine compiled");
     assert_eq!(c.compute.loaded.n, compiled, "everything kept is loaded");
+    if gpu.device.caps().shader_module_identifier {
+        // Without handing the driver a module: by the shaders' identifiers.
+        assert_eq!(c.by_identifier, compiled, "loaded by identifier");
+    }
     drop(again);
     gpu.device.wait_idle().unwrap();
     gpu.assert_valid();
