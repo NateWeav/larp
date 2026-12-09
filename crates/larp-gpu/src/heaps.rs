@@ -46,10 +46,19 @@
 //! The driver call that makes a heap is made with no lock held; the heap is
 //! installed under the lock afterwards, its number looked for again there
 //! ([`take`]). A heap is released after the lock is let go ([`put_back`]).
+//!
+//! **One heap made at a time.** A kind's heap is made by one thread at a
+//! time: the others short of room meanwhile wait for it and look again, as
+//! one heap holds the pieces of several. Threads short of room at once (the
+//! DirectStorage workers at a scene change, a dozen of them) each made a
+//! heap of their own: a dozen heaps of 128 MiB where one or two were
+//! needed, which the driver makes one after another while every other
+//! allocation of the process waits behind them, and which were released
+//! again once their few pieces came back.
 
 use std::collections::BTreeMap;
 use std::ffi::c_void;
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -105,23 +114,38 @@ struct Pool {
     heaps: Vec<Option<Heap>>,
     /// Said once: no more heaps of this kind can be made.
     refused: bool,
+    /// A thread is making a heap of this kind (module comment, "One heap
+    /// made at a time").
+    making: bool,
 }
 // SAFETY: D3D12 heaps are free-threaded.
 unsafe impl Send for Pool {}
 
-static POOLS: Mutex<[Pool; 4]> = Mutex::new([
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-]);
+/// Every kind's pool, and the signal that a heap was made (or refused).
+struct Pools {
+    table: Mutex<[Pool; 4]>,
+    made: Condvar,
+}
+
+impl Pools {
+    const fn new() -> Self {
+        const EMPTY: Pool = Pool { heaps: Vec::new(), refused: false, making: false };
+        Self { table: Mutex::new([EMPTY; 4]), made: Condvar::new() }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, [Pool; 4]> {
+        self.table.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+static POOLS: Pools = Pools::new();
 
 /// Buffers placed, buffers given back, pieces lost (a buffer that took no
 /// private data), heaps released.
 static COUNT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
-    POOLS.lock().unwrap_or_else(|e| e.into_inner())
+    POOLS.lock()
 }
 
 /// A piece of `len` bytes of a heap of `kind`: the heap, its number and the
@@ -135,37 +159,109 @@ fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
 /// heap is then installed under the lock, in a free number looked for again
 /// (one may have been released meanwhile), with its first piece cut from it.
 /// A heap is in `POOLS` only once installed, so nothing cuts from it or
-/// releases it before. Two takes short of room at once make a heap each; one
-/// that empties goes by the rule for empty heaps, as any other.
+/// releases it before. Takes short of room while a heap of the kind is being
+/// made wait for it and look again ([`take_in`]).
 #[track_caller]
 fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
-    {
-        let mut pools = pools();
-        let pool = &mut pools[kind as usize];
-        let fullest = pool
-            .heaps
-            .iter()
-            .enumerate()
-            .filter_map(|(i, h)| {
-                let h = h.as_ref()?;
-                let (&at, &n) = h.free.iter().find(|&(_, &n)| n >= len)?;
-                Some((h.free_bytes, i, at, n))
-            })
-            .min_by_key(|&(free, ..)| free);
-        if let Some((_, i, at, n)) = fullest
-            && let Some(h) = pool.heaps[i].as_mut()
-        {
-            h.free.remove(&at);
-            if n > len {
-                h.free.insert(at + len, n - len);
-            }
-            h.free_bytes -= len;
-            return Some((h.heap.clone(), i, at));
+    take_in(&POOLS, kind, len, || make_heap(device, kind))
+}
+
+/// A piece cut from the fullest heap of `pool` with room for `len` bytes,
+/// first fit within it.
+fn cut(pool: &mut Pool, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
+    let (_, i, at, n) = pool
+        .heaps
+        .iter()
+        .enumerate()
+        .filter_map(|(i, h)| {
+            let h = h.as_ref()?;
+            let (&at, &n) = h.free.iter().find(|&(_, &n)| n >= len)?;
+            Some((h.free_bytes, i, at, n))
+        })
+        .min_by_key(|&(free, ..)| free)?;
+    let h = pool.heaps[i].as_mut()?;
+    h.free.remove(&at);
+    if n > len {
+        h.free.insert(at + len, n - len);
+    }
+    h.free_bytes -= len;
+    Some((h.heap.clone(), i, at))
+}
+
+/// [`take`] in `pools`, a heap made by `make` where none has room: by one
+/// thread at a time, the others short of room meanwhile waiting for it and
+/// looking again (module comment, "One heap made at a time"). The heap is
+/// made with no lock held, and installed under it in a free number looked
+/// for again then (one may have been released meanwhile), its first piece
+/// cut from it; a heap is in the table only once installed, so nothing
+/// cuts from it or releases it before.
+fn take_in(
+    pools: &Pools,
+    kind: Kind,
+    len: u64,
+    make: impl FnOnce() -> Option<ID3D12Heap>,
+) -> Option<(ID3D12Heap, usize, u64)> {
+    let mut table = pools.lock();
+    loop {
+        let pool = &mut table[kind as usize];
+        if let Some(found) = cut(pool, len) {
+            return Some(found);
         }
         if pool.refused {
             return None;
         }
+        if !pool.making {
+            pool.making = true;
+            break;
+        }
+        table = pools.made.wait(table).unwrap_or_else(|e| e.into_inner());
     }
+    drop(table);
+    /// Ends the making however the maker leaves: the waiting look again.
+    struct Making<'a>(&'a Pools, Kind);
+    impl Drop for Making<'_> {
+        fn drop(&mut self) {
+            self.0.lock()[self.1 as usize].making = false;
+            self.0.made.notify_all();
+        }
+    }
+    let making = Making(pools, kind);
+    let Some(heap) = make() else {
+        let mut table = pools.lock();
+        let pool = &mut table[kind as usize];
+        if !pool.refused {
+            pool.refused = true;
+            tracing::warn!(kind = kind as usize, "no heap for placed buffers: buffers of this kind are committed from now on");
+        }
+        drop(table);
+        drop(making);
+        return None;
+    };
+    let mut free = BTreeMap::new();
+    if HEAP > len {
+        free.insert(len, HEAP - len);
+    }
+    let installed = Heap { heap: heap.clone(), free, free_bytes: HEAP - len };
+    let mut table = pools.lock();
+    let pool = &mut table[kind as usize];
+    let number = match pool.heaps.iter().position(Option::is_none) {
+        Some(i) => {
+            pool.heaps[i] = Some(installed);
+            i
+        }
+        None => {
+            pool.heaps.push(Some(installed));
+            pool.heaps.len() - 1
+        }
+    };
+    drop(table);
+    drop(making);
+    Some((heap, number, 0))
+}
+
+/// A heap of `kind` for pieces, made, counted, named and given its
+/// residency priority; `None` where the host refuses it.
+fn make_heap(device: &ID3D12Device, kind: Kind) -> Option<ID3D12Heap> {
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: HEAP,
         Properties: match kind {
@@ -185,15 +281,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     let mut heap: Option<ID3D12Heap> = None;
     // SAFETY: plain creation.
     let made = unsafe { device.CreateHeap(&desc, &mut heap) };
-    let Some(heap) = made.ok().and(heap) else {
-        let mut pools = pools();
-        let pool = &mut pools[kind as usize];
-        if !pool.refused {
-            pool.refused = true;
-            tracing::warn!(kind = kind as usize, "no heap for placed buffers: buffers of this kind are committed from now on");
-        }
-        return None;
-    };
+    let heap = made.ok().and(heap)?;
     crate::made::at("heap of placed buffers", HEAP);
     crate::hostmem::heap_of_pieces(kind.place(), HEAP);
     crate::residency::set_heap(
@@ -202,24 +290,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         if kind == Kind::Card { crate::residency::Priority::Critical } else { crate::residency::Priority::Low },
     );
     crate::host::name(&heap, || "a heap of placed buffers".into());
-    let mut free = BTreeMap::new();
-    if HEAP > len {
-        free.insert(len, HEAP - len);
-    }
-    let made = Heap { heap: heap.clone(), free, free_bytes: HEAP - len };
-    let mut pools = pools();
-    let pool = &mut pools[kind as usize];
-    let number = match pool.heaps.iter().position(Option::is_none) {
-        Some(i) => {
-            pool.heaps[i] = Some(made);
-            i
-        }
-        None => {
-            pool.heaps.push(Some(made));
-            pool.heaps.len() - 1
-        }
-    };
-    Some((heap, number, 0))
+    Some(heap)
 }
 
 /// Gives a placed buffer's piece back ([`put_back`]), counted.
@@ -463,4 +534,57 @@ pub(crate) fn counts() -> [u64; 5] {
         heaps,
         COUNT[3].load(Ordering::Relaxed),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+    use windows::Win32::Graphics::Direct3D12::D3D12CreateDevice;
+
+    /// Threads short of room at once (a dozen DirectStorage workers taking
+    /// pieces together) make as many heaps as their pieces fill, one at a
+    /// time, not a heap each; and no two pieces overlap.
+    #[test]
+    fn takes_short_of_room_at_once_make_only_the_heaps_their_pieces_fill() {
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: plain creation.
+        if let Err(e) = unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) } {
+            return eprintln!("skipped: no D3D12 device: {e}");
+        }
+        let device = device.expect("a device");
+        for (piece, heaps) in [(8 << 20, 1), (MOST, 3)] {
+            let pools = Pools::new();
+            let made = AtomicUsize::new(0);
+            let start = std::sync::Barrier::new(12);
+            let mut taken: Vec<(usize, u64)> = std::thread::scope(|s| {
+                let workers: Vec<_> = (0..12)
+                    .map(|_| {
+                        s.spawn(|| {
+                            start.wait();
+                            let (_, number, at) = take_in(&pools, Kind::Upload, piece, || {
+                                made.fetch_add(1, Ordering::Relaxed);
+                                // As slow as the driver is in play, so that the others
+                                // are short of room meanwhile.
+                                std::thread::sleep(std::time::Duration::from_millis(50));
+                                make_heap(&device, Kind::Upload)
+                            })
+                            .expect("a piece");
+                            (number, at)
+                        })
+                    })
+                    .collect();
+                workers.into_iter().map(|w| w.join().unwrap()).collect()
+            });
+            assert_eq!(made.load(Ordering::Relaxed), heaps, "pieces of {} MiB", piece >> 20);
+            taken.sort();
+            for w in taken.windows(2) {
+                assert!(w[0].0 != w[1].0 || w[0].1 + piece <= w[1].1, "pieces overlap: {w:?}");
+            }
+            let table = pools.lock();
+            assert!(!table[Kind::Upload as usize].making);
+            assert_eq!(table[Kind::Upload as usize].heaps.iter().flatten().count(), heaps);
+        }
+    }
 }
