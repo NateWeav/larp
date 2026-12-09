@@ -34,6 +34,7 @@
 use std::ffi::{CStr, c_void};
 use std::marker::PhantomData;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 
 use ash::vk;
 
@@ -263,12 +264,20 @@ pub fn frame_generation_format(device: &Device) -> bool {
 /// the frame's input is read, [`AntiLag::present`] before it is
 /// presented, with the same frame number (AMD's guide to the extension:
 /// the input call is where the driver waits to cut latency).
+///
+/// Its calls take no lock: `vkAntiLagUpdateAMD` has no parameter the API
+/// asks to be externally synchronized (the registry marks none), so the
+/// present stage of one frame may be given on one thread while the input
+/// stage of the next waits in the driver on another, as a title's render
+/// and update threads give them. The mode and the cap are read at each
+/// call and may be set from any thread ([`AntiLag::set`]).
 pub struct AntiLag {
     device: Arc<Device>,
     update: PfnAntiLagUpdateAMD,
-    pub mode: AntiLagMode,
+    /// [`AntiLagMode`] as its value.
+    mode: AtomicI32,
     /// A frame rate cap the driver keeps, 0 for none.
-    pub max_fps: u32,
+    max_fps: AtomicU32,
 }
 
 impl AntiLag {
@@ -297,9 +306,30 @@ impl AntiLag {
             update: unsafe {
                 std::mem::transmute::<unsafe extern "system" fn(), PfnAntiLagUpdateAMD>(f)
             },
-            mode,
-            max_fps: 0,
+            mode: AtomicI32::new(mode as i32),
+            max_fps: AtomicU32::new(0),
         })
+    }
+
+    /// The mode and the frame rate cap (0 none) the calls from here on
+    /// pass.
+    pub fn set(&self, mode: AntiLagMode, max_fps: u32) {
+        self.mode.store(mode as i32, Ordering::Relaxed);
+        self.max_fps.store(max_fps, Ordering::Relaxed);
+    }
+
+    /// The mode the calls pass.
+    pub fn mode(&self) -> AntiLagMode {
+        match self.mode.load(Ordering::Relaxed) {
+            0 => AntiLagMode::DriverControl,
+            1 => AntiLagMode::On,
+            _ => AntiLagMode::Off,
+        }
+    }
+
+    /// The frame rate cap the calls pass, 0 for none.
+    pub fn max_fps(&self) -> u32 {
+        self.max_fps.load(Ordering::Relaxed)
     }
 
     /// Frame `frame`'s input is about to be read: the driver may wait here.
@@ -322,8 +352,8 @@ impl AntiLag {
         let data = AntiLagDataAMD {
             s_type: STRUCTURE_TYPE_ANTI_LAG_DATA_AMD,
             p_next: std::ptr::null(),
-            mode: self.mode,
-            max_fps: self.max_fps,
+            mode: self.mode(),
+            max_fps: self.max_fps(),
             p_presentation_info: &info,
         };
         // SAFETY: a live device with the feature; both structures live

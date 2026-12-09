@@ -100,12 +100,13 @@ fn amds_requirements_are_granted_where_offered_and_nowhere_else() {
         eprintln!("{name}: loads R16G16B16A16_UNORM storage images: {fg}");
         // Anti-Lag where it was granted: a few frames of it.
         match amd::AntiLag::new(&device, amd::AntiLagMode::On) {
-            Some(mut anti_lag) => {
+            Some(anti_lag) => {
                 for frame in 1..=3 {
                     anti_lag.input(frame);
                     anti_lag.present(frame);
                 }
-                anti_lag.mode = amd::AntiLagMode::Off;
+                anti_lag.set(amd::AntiLagMode::Off, 0);
+                assert_eq!(anti_lag.mode(), amd::AntiLagMode::Off);
                 anti_lag.input(4);
                 anti_lag.present(4);
                 eprintln!("{name}: Anti-Lag 2 called");

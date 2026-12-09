@@ -67,9 +67,12 @@
 //! points a frame, each with the frame's number: its input stage, where the
 //! driver may wait, is the tick's start, where the sleep is ([`tick_begin`]);
 //! its present stage is the present's start ([`present_begin`]), which
-//! carries the tick's number as the markers do. The other markers have no
-//! Anti-Lag equivalent. Off is `VK_ANTI_LAG_MODE_OFF_AMD`; on and boost are
-//! `VK_ANTI_LAG_MODE_ON_AMD` (Anti-Lag has no clock boost); the frame rate
+//! carries the tick's number as the markers do. The two are given without
+//! a lock between them (the API asks for none): a present on the render
+//! thread never waits behind the update thread's sleep in the driver. The
+//! other markers have no Anti-Lag equivalent. Off is
+//! `VK_ANTI_LAG_MODE_OFF_AMD`; on and boost are `VK_ANTI_LAG_MODE_ON_AMD`
+//! (Anti-Lag has no clock boost); the frame rate
 //! limit is the driver's `maxFPS`, from the same shortest frame NVAPI's mode
 //! is given (none today: 0). `LARP_REFLEX_SLEEP=0` leaves the input stage
 //! out, so the driver does not wait. On a D3D12 host nothing of this is
@@ -137,9 +140,10 @@ struct Api {
     /// Reflex): the NVAPI fields are not used.
     streamline: bool,
     /// Through AMD's Anti-Lag 2 on the Vulkan host (module comment): the
-    /// NVAPI fields are not used. Its mode and limit are set by [`give`],
-    /// one caller at a time.
-    anti_lag: Option<Mutex<AntiLag>>,
+    /// NVAPI fields are not used. Its mode and limit are set by [`give`].
+    /// No lock: the present stage is never held up behind the input
+    /// stage's wait in another thread ([`AntiLag`]).
+    anti_lag: Option<AntiLag>,
     /// The host device (it lives as long as the process), as NVAPI takes it.
     device: usize,
     set_sleep_mode: unsafe extern "C" fn(*mut c_void, *mut SleepMode) -> i32,
@@ -272,10 +276,8 @@ fn give(wanted: u8) {
 
 /// Gives Anti-Lag the mode (on or off) and the shortest frame (0 none) its
 /// next calls pass.
-fn give_anti_lag(anti_lag: &Mutex<AntiLag>, on: bool, minimum_interval_us: u32) {
-    let mut a = anti_lag.lock().unwrap_or_else(PoisonError::into_inner);
-    a.mode = anti_lag_mode(on);
-    a.max_fps = max_fps(minimum_interval_us);
+fn give_anti_lag(anti_lag: &AntiLag, on: bool, minimum_interval_us: u32) {
+    anti_lag.set(anti_lag_mode(on), max_fps(minimum_interval_us));
 }
 
 /// Anti-Lag's mode for the low latency mode on or off.
@@ -314,7 +316,7 @@ fn anti_lag_api(device: &std::sync::Arc<larp_vk::Device>) -> Result<Api, String>
     )?;
     Ok(Api {
         streamline: false,
-        anti_lag: Some(Mutex::new(anti_lag)),
+        anti_lag: Some(anti_lag),
         device: 0,
         set_sleep_mode: unused::mode,
         sleep: unused::sleep,
@@ -439,7 +441,7 @@ fn mark(api: &Api, frame: u64, kind: Kind) {
         // Its present stage at the present's start; the other markers have
         // no Anti-Lag equivalent.
         if matches!(kind, Kind::PresentStart) {
-            anti_lag.lock().unwrap_or_else(PoisonError::into_inner).present(frame);
+            anti_lag.present(frame);
         }
         return;
     }
@@ -505,7 +507,7 @@ fn driver_sleep(api: &Api, frame: u64) {
 fn sleep_call(api: &Api, frame: u64) -> bool {
     if let Some(anti_lag) = &api.anti_lag {
         // The input stage: where the driver waits.
-        anti_lag.lock().unwrap_or_else(PoisonError::into_inner).input(frame);
+        anti_lag.input(frame);
         true
     } else if api.streamline {
         crate::slfg::reflex_sleep(frame) == 0
@@ -745,6 +747,22 @@ mod anti_lag_tests {
                 eprintln!("{what}: frame {frame} (on {on}, limit {} fps): the input stage waited {waited:?}", max_fps(interval));
             }
         }
+        // The input stage of each frame on one thread while the present
+        // stage of the frame before is given on another, as the update and
+        // render threads give them: no lock between the two, nothing the
+        // validation layer refuses.
+        give_anti_lag(anti_lag, true, 0);
+        std::thread::scope(|s| {
+            let api = &api;
+            s.spawn(move || {
+                for frame in 12..=20u64 {
+                    assert!(sleep_call(api, frame));
+                }
+            });
+            for frame in 11..=19u64 {
+                mark(api, frame, Kind::PresentStart);
+            }
+        });
         assert_eq!(
             larp_vk::instance::validation_errors(),
             before,
