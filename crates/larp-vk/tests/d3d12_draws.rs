@@ -3165,6 +3165,56 @@ fn indirect_dispatches_run_each_argument_up_to_the_count() {
     assert_eq!(bands(&outs[2]), [2, 1, 0, 0]);
 }
 
+/// One list passed twice in one `ExecuteCommandLists`, between two others.
+/// D3D12's debug layer refuses that (a list may not run again before its
+/// last run is done: the caller's error), so this runs on Vulkan alone.
+/// Its command buffer, not for simultaneous use, may not go twice into one
+/// submission nor be submitted while pending: the call is split before
+/// the repeat, which waits for the first run, and the lists run in order,
+/// each as often as passed, with no validation error.
+#[test]
+fn a_list_passed_twice_in_one_execution_runs_twice_on_vulkan() {
+    let cs = count_cs();
+    on_vulkan_alone(|device| {
+        let device = &device;
+        let rs = count_root(device);
+        let pso =
+            compute_pso(device, &rs, cs.on(Host::Vulkan), &[]).expect("a compute pipeline");
+        let out = output(device, 256);
+        let lists: Vec<_> = [1u32, 2]
+            .iter()
+            .map(|&groups| {
+                let (alloc, list) = list(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+                // SAFETY: live objects.
+                unsafe {
+                    list.SetComputeRootSignature(&rs);
+                    list.SetPipelineState(&pso);
+                    list.SetComputeRootUnorderedAccessView(0, address(&out));
+                    list.Dispatch(groups, 1, 1);
+                    list.Close().expect("closed");
+                }
+                (alloc, list)
+            })
+            .collect();
+        let (one, two) = (&lists[0].1, &lists[1].1);
+        let q = queue(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+        let f = fence(device, 0);
+        let as_list =
+            |l: &ID3D12GraphicsCommandList| Some(l.cast::<ID3D12CommandList>().expect("a list"));
+        // SAFETY: closed lists of the queue's type, on live objects.
+        unsafe {
+            q.ExecuteCommandLists(&[as_list(two), as_list(one), as_list(one), as_list(two)]);
+            q.Signal(&f, 1).expect("signalled");
+        }
+        wait(&f, 1);
+        let back = drawn(device, |list| read_buffer(device, list, &out, 256));
+        let out = dwords(&back, 256);
+        // Group 0: four runs; group 1: the two runs of the list of two
+        // groups.
+        assert_eq!([out[0], out[64], out[128]], [4, 2, 0]);
+    });
+}
+
 #[test]
 fn occlusion_queries_count_exact_samples_and_binary_ones_say_whether_any() {
     const SIZE: (u32, u32) = (16, 16);

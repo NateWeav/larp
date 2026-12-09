@@ -21,6 +21,23 @@ use crate::d3d12::memory::Heap;
 use crate::d3d12::object::{Base, device_child, stub};
 use crate::d3d12::resource::{Resource, TILE, To, tile_binds};
 
+/// `buffers` cut into runs in which none is twice, in order: each run is
+/// one submission ([`Queue::execute_command_lists`]).
+pub fn once_each(buffers: &[vk::CommandBuffer]) -> Vec<std::ops::Range<usize>> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    for i in 0..buffers.len() {
+        if buffers[start..i].contains(&buffers[i]) {
+            out.push(start..i);
+            start = i;
+        }
+    }
+    if start < buffers.len() {
+        out.push(start..buffers.len());
+    }
+    out
+}
+
 /// `ID3D12CommandQueue`.
 #[implement(ID3D12CommandQueue, Agile = false)]
 pub struct Queue {
@@ -58,7 +75,12 @@ impl Queue {
 
     /// The lists, closed and of this queue's family, in one submission.
     /// A list that is open, of another type or not ours drops the whole
-    /// call, said at error level (D3D12 removes the device for it).
+    /// call, said at error level (D3D12 removes the device for it). A list
+    /// passed twice (D3D12 runs it twice, in order) splits the submission
+    /// before its second time, which waits for the first to have run: its
+    /// command buffer is not for simultaneous use, so it may be pending
+    /// once (VUID-vkQueueSubmit2-commandBuffer-03874), and Vulkan forbids
+    /// it twice in one submission.
     fn execute_command_lists(&self, count: u32, lists: *const Option<ID3D12CommandList>) {
         if count == 0 || lists.is_null() {
             return;
@@ -104,31 +126,44 @@ impl Queue {
         // A list executed again while an earlier run of it may be pending:
         // its command buffer is not for simultaneous use.
         core.wait_runs(&pending);
-        // The lists with the moves their textures need ahead of each,
-        // submitted before another thread's submission to this queue can
-        // read the layouts these leave (and the preambles stamped with
-        // this submission's value, not another's).
-        let _order = core.slots[self.slot]
-            .order
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let commands = match self.preambles.interleave(&commands) {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::error!(error = ?e, "d3d12 on vulkan: a submission failed");
-                return;
+        let buffers: Vec<vk::CommandBuffer> = commands.iter().map(|c| c.0).collect();
+        for part in once_each(&buffers) {
+            if part.start > 0 {
+                // After the submission before, which runs a list of this
+                // one's: wait for that run (it was submitted last).
+                let again: Vec<_> = ours[part.clone()]
+                    .iter()
+                    .flat_map(|l| l.runs_pending(core))
+                    .collect();
+                core.wait_runs(&again);
             }
-        };
-        match core.submit(self.slot, &[], &commands, &[]) {
-            Ok(value) => {
-                self.preambles.submitted(Some(value));
-                for l in &ours {
-                    l.ran_at(self.slot, value);
+            // The lists with the moves their textures need ahead of each,
+            // submitted before another thread's submission to this queue
+            // can read the layouts these leave (and the preambles stamped
+            // with this submission's value, not another's).
+            let _order = core.slots[self.slot]
+                .order
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let commands = match self.preambles.interleave(&commands[part.clone()]) {
+                Ok(c) => c,
+                Err(e) => {
+                    tracing::error!(error = ?e, "d3d12 on vulkan: a submission failed");
+                    return;
                 }
-            }
-            Err(e) => {
-                self.preambles.submitted(None);
-                tracing::error!(error = ?e, "d3d12 on vulkan: a submission failed");
+            };
+            match core.submit(self.slot, &[], &commands, &[]) {
+                Ok(value) => {
+                    self.preambles.submitted(Some(value));
+                    for l in &ours[part] {
+                        l.ran_at(self.slot, value);
+                    }
+                }
+                Err(e) => {
+                    self.preambles.submitted(None);
+                    tracing::error!(error = ?e, "d3d12 on vulkan: a submission failed");
+                    return;
+                }
             }
         }
     }
@@ -459,5 +494,28 @@ impl ID3D12CommandQueue_Impl for Queue_Impl {
     }
     fn GetDesc(&self) -> D3D12_COMMAND_QUEUE_DESC {
         self.get_desc()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ash::vk::Handle;
+
+    #[test]
+    fn a_list_passed_twice_starts_a_new_submission() {
+        let b = |n: u64| vk::CommandBuffer::from_raw(n);
+        assert_eq!(once_each(&[]), Vec::<std::ops::Range<usize>>::new());
+        assert_eq!(
+            once_each(&[b(1), b(2), b(3)]),
+            std::iter::once(0..3).collect::<Vec<_>>()
+        );
+        assert_eq!(once_each(&[b(1), b(1)]), [0..1, 1..2]);
+        assert_eq!(once_each(&[b(1), b(2), b(1), b(3), b(2)]), [0..2, 2..5]);
+        assert_eq!(
+            once_each(&[b(1), b(2), b(1), b(2), b(1)]),
+            [0..2, 2..4, 4..5]
+        );
+        assert_eq!(once_each(&[b(1), b(2), b(3), b(2), b(1)]), [0..3, 3..5]);
     }
 }
