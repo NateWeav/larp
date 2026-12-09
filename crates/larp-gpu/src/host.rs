@@ -14742,6 +14742,14 @@ impl Headline {
     }
 }
 
+/// Of times between presents (µs), those over 50 ms and those over 100 ms:
+/// the hitches a person sees, which a line's percentiles and longest do not
+/// count when there are several.
+fn long_frames(times_us: &[u32]) -> (usize, usize) {
+    let over = |ms: u32| times_us.iter().filter(|&&t| t > ms * 1000).count();
+    (over(50), over(100))
+}
+
 /// The frame rate, shown in the window's caption every second and logged
 /// every few seconds.
 struct Meter {
@@ -14797,9 +14805,11 @@ impl Meter {
             let at = |sorted: &[u32], share: f64| {
                 f64::from(sorted[((sorted.len() - 1) as f64 * share).round() as usize]) / 1e3
             };
+            let (over_50, over_100) = long_frames(&times);
             tracing::info!(
                 "times between presents over {} frames: shortest {:.1} ms, median {:.1}, 95th percentile {:.1}, 99th \
-                 {:.1}, longest {:.1}; change from one to the next: median {:.1} ms, 95th percentile {:.1}, largest {:.1}",
+                 {:.1}, longest {:.1}; change from one to the next: median {:.1} ms, 95th percentile {:.1}, largest \
+                 {:.1}; over 50 ms {over_50}, over 100 ms {over_100}",
                 times.len(),
                 at(&times, 0.0),
                 at(&times, 0.5),
@@ -15208,6 +15218,15 @@ pub fn build_name() -> &'static str {
 #[cfg(test)]
 mod headline_tests {
     use super::*;
+
+    #[test]
+    fn frames_over_50_and_100_ms_are_counted_exactly() {
+        // 33.3 ms frames, one of exactly 50 ms (not over), 51, 99, 100 (not
+        // over 100) and 216.
+        let times = [33_333, 50_000, 51_000, 33_333, 99_000, 100_000, 216_000];
+        assert_eq!(long_frames(&times), (4, 1));
+        assert_eq!(long_frames(&[]), (0, 0));
+    }
 
     #[test]
     fn the_build_name_is_never_empty() {
