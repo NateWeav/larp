@@ -348,6 +348,9 @@ extern "system" fn window_proc(
     if message == wm::WM_SETCURSOR {
         arrow_where_the_class_has_none(hwnd, lparam);
     }
+    if message == wm::WM_ERASEBKGND && erase_black(hwnd, wparam) {
+        return 1;
+    }
     let title = {
         let mut procs = TITLE_PROCS.lock().unwrap_or_else(|e| e.into_inner());
         if message == wm::WM_NCDESTROY {
@@ -387,6 +390,29 @@ fn arrow_where_the_class_has_none(hwnd: HWND, lparam: LPARAM) {
         if wm::GetClassLongPtrW(hwnd, wm::GCLP_HCURSOR) == 0 {
             wm::SetCursor(wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW));
         }
+    }
+}
+
+/// Erases a top-level title window's client area to black, as a console's
+/// screen is before the title's first frame, in place of its class's
+/// background. The title's class names the system's window colour
+/// (`COLOR_WINDOW + 1`, white), which a console never shows; here it was
+/// what the window showed wherever no frame had been presented to it: for
+/// a moment at every start, and for seconds where the first present waits
+/// for the driver. Child windows keep their class's background.
+fn erase_black(hwnd: HWND, dc: WPARAM) -> bool {
+    use windows_sys::Win32::Graphics::Gdi::{BLACK_BRUSH, FillRect, GetStockObject, HDC};
+    // SAFETY: a window of this thread and the device context the system
+    // handed with WM_ERASEBKGND; a stock brush needs no release.
+    unsafe {
+        if !wm::GetParent(hwnd).is_null() || dc == 0 {
+            return false;
+        }
+        let mut client = RECT::default();
+        if wm::GetClientRect(hwnd, &mut client) == 0 {
+            return false;
+        }
+        FillRect(dc as HDC, &client, GetStockObject(BLACK_BRUSH)) != 0
     }
 }
 
@@ -665,6 +691,70 @@ mod wndproc_tests {
             wm::SetCursor(wait);
             set_cursor(wm::HTCLIENT);
             assert_eq!(wm::GetCursor(), arrow, "the client area shows the arrow");
+            assert_ne!(wm::DestroyWindow(hwnd), 0);
+            wm::UnregisterClassA(class_name.as_ptr().cast(), instance);
+        }
+    }
+
+    /// A title window whose class's background is the system's (white)
+    /// window colour is erased to black, as a console's screen is before
+    /// the first frame.
+    #[test]
+    fn a_title_windows_background_is_erased_black_not_with_its_class_brush() {
+        use windows_sys::Win32::Graphics::Gdi::{
+            CreateCompatibleDC, CreateDIBSection, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteDC,
+            DeleteObject, GetPixel, SelectObject, SetPixel,
+        };
+        let class_name = CString::new(format!("larp_erase_test_{}", std::process::id())).unwrap();
+        // SAFETY: a temporary window class whose background is the window colour.
+        let instance = unsafe { GetModuleHandleA(std::ptr::null()) };
+        let wc = wm::WNDCLASSA {
+            lpfnWndProc: Some(ansi_title_proc),
+            hInstance: instance,
+            lpszClassName: class_name.as_ptr().cast(),
+            hbrBackground: (windows_sys::Win32::Graphics::Gdi::COLOR_WINDOW + 1) as usize as _,
+            ..Default::default()
+        };
+        assert_ne!(unsafe { wm::RegisterClassA(&wc) }, 0);
+        let hwnd = CreateWindowExA(
+            0,
+            class_name.as_ptr().cast(),
+            c"larp-erase-test".as_ptr().cast(),
+            wm::WS_OVERLAPPEDWINDOW,
+            0,
+            0,
+            64,
+            64,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            instance,
+            std::ptr::null(),
+        );
+        assert!(!hwnd.is_null());
+        // SAFETY: a memory device context with a bitmap of our own, the
+        // erase sent to our own window, everything let go at the end.
+        unsafe {
+            let dc = CreateCompatibleDC(std::ptr::null_mut());
+            let mut info: BITMAPINFO = std::mem::zeroed();
+            info.bmiHeader = BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: 64,
+                biHeight: 64,
+                biPlanes: 1,
+                biBitCount: 32,
+                ..std::mem::zeroed()
+            };
+            let mut bits = std::ptr::null_mut();
+            let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+            assert!(!bitmap.is_null());
+            let old = SelectObject(dc, bitmap);
+            SetPixel(dc, 4, 4, 0x00FF_FFFF);
+            let erased = wm::SendMessageW(hwnd, wm::WM_ERASEBKGND, dc as WPARAM, 0);
+            assert_ne!(erased, 0, "the erase is answered as done");
+            assert_eq!(GetPixel(dc, 4, 4), 0, "erased to black, not the class's white");
+            SelectObject(dc, old);
+            DeleteObject(bitmap);
+            DeleteDC(dc);
             assert_ne!(wm::DestroyWindow(hwnd), 0);
             wm::UnregisterClassA(class_name.as_ptr().cast(), instance);
         }
