@@ -345,6 +345,9 @@ extern "system" fn window_proc(
     if super::gameinput::mouse::handle_window_message(hwnd, message, wparam, lparam) {
         return 0;
     }
+    if message == wm::WM_SETCURSOR {
+        arrow_where_the_class_has_none(hwnd, lparam);
+    }
     let title = {
         let mut procs = TITLE_PROCS.lock().unwrap_or_else(|e| e.into_inner());
         if message == wm::WM_NCDESTROY {
@@ -363,6 +366,26 @@ extern "system" fn window_proc(
                 wm::CallWindowProcW(proc, hwnd, message, wparam, lparam)
             }
             None => wm::DefWindowProcW(hwnd, message, wparam, lparam),
+        }
+    }
+}
+
+/// The arrow over the client area of a window whose class names no cursor
+/// (a console title's: it never needed one). Windows sets no cursor there
+/// for such a class, so the one shown stayed whatever was up before: the
+/// wait cursor Windows puts over a window that has not answered for a while
+/// (the title's window thread is busy for some seconds at its start), for
+/// the whole session. A cursor the mouse code hides is hidden before this
+/// is reached (`gameinput::mouse::handle_window_message`).
+fn arrow_where_the_class_has_none(hwnd: HWND, lparam: LPARAM) {
+    if (lparam & 0xFFFF) as u32 != wm::HTCLIENT {
+        return;
+    }
+    // SAFETY: a window of this thread; plain queries and the system's own
+    // arrow cursor.
+    unsafe {
+        if wm::GetClassLongPtrW(hwnd, wm::GCLP_HCURSOR) == 0 {
+            wm::SetCursor(wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW));
         }
     }
 }
@@ -594,5 +617,56 @@ mod wndproc_tests {
 
         // SAFETY: unregistering our test class after its window is destroyed.
         unsafe { wm::UnregisterClassA(class_name.as_ptr().cast(), instance) };
+    }
+
+    /// Over the client area of a title window whose class names no cursor,
+    /// the cursor becomes the arrow, whatever was up before (the wait
+    /// cursor Windows shows over a window busy at its start).
+    #[test]
+    fn a_title_window_without_a_class_cursor_shows_the_arrow() {
+        let class_name = CString::new(format!("larp_cursor_test_{}", std::process::id())).unwrap();
+        // SAFETY: registering a temporary window class with no cursor.
+        let instance = unsafe { GetModuleHandleA(std::ptr::null()) };
+        let wc = wm::WNDCLASSA {
+            lpfnWndProc: Some(ansi_title_proc),
+            hInstance: instance,
+            lpszClassName: class_name.as_ptr().cast(),
+            ..Default::default()
+        };
+        assert_ne!(unsafe { wm::RegisterClassA(&wc) }, 0);
+        let hwnd = CreateWindowExA(
+            0,
+            class_name.as_ptr().cast(),
+            c"larp-cursor-test".as_ptr().cast(),
+            wm::WS_OVERLAPPEDWINDOW,
+            0,
+            0,
+            64,
+            64,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            instance,
+            std::ptr::null(),
+        );
+        assert!(!hwnd.is_null());
+        // SAFETY: the system's own cursors, set and read on this thread;
+        // messages to our own window.
+        unsafe {
+            let arrow = wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW);
+            let wait = wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_WAIT);
+            let set_cursor = |hit: u32| {
+                wm::SendMessageW(
+                    hwnd,
+                    wm::WM_SETCURSOR,
+                    hwnd as WPARAM,
+                    (hit | (wm::WM_MOUSEMOVE << 16)) as LPARAM,
+                )
+            };
+            wm::SetCursor(wait);
+            set_cursor(wm::HTCLIENT);
+            assert_eq!(wm::GetCursor(), arrow, "the client area shows the arrow");
+            assert_ne!(wm::DestroyWindow(hwnd), 0);
+            wm::UnregisterClassA(class_name.as_ptr().cast(), instance);
+        }
     }
 }
