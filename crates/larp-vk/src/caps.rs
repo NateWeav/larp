@@ -392,7 +392,9 @@ pub struct Caps {
     pub device_fault_vendor_binary: bool,
     /// `VK_EXT_device_address_binding_report`: the debug messenger hears
     /// of every range of addresses bound and unbound, so a faulting
-    /// address can be named.
+    /// address can be named. Left off where the breadcrumbs are
+    /// (`crate::d3d12::Options::breadcrumbs`): it makes binds into memory
+    /// of many resources slow on AMD's driver.
     pub address_binding_report: bool,
     /// `VK_AMD_buffer_marker`: `WriteBufferImmediate`'s markers, written
     /// when the work before starts or ends.

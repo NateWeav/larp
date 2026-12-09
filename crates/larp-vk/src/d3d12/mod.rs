@@ -123,7 +123,10 @@ pub struct Options {
     pub requirements: crate::vendor::Requirements,
     /// How much the breadcrumbs keep of what the lists did, for the
     /// report of a lost device ([`crumbs`]); on by default where the
-    /// device has `VK_AMD_buffer_marker`.
+    /// device has `VK_AMD_buffer_marker`. Off, the device is also made
+    /// without `VK_EXT_device_address_binding_report`
+    /// ([`crate::Caps::address_binding_report`]), and the report names no
+    /// resource at a faulting address.
     pub breadcrumbs: crumbs::Level,
 }
 
@@ -146,7 +149,7 @@ pub fn create_device_with(
         options.validation,
         &options.requirements,
     )?);
-    let adapter = match options.luid {
+    let mut adapter = match options.luid {
         Some(luid) => instance
             .adapters()?
             .into_iter()
@@ -154,6 +157,14 @@ pub fn create_device_with(
             .context("no Vulkan adapter the host runs on has that LUID")?,
         None => instance.default_adapter()?,
     };
+    // The addresses bound are heard only where the breadcrumbs are kept:
+    // both serve the report of a lost device, and with the report on
+    // AMD's driver walks every range bound in a memory object at each
+    // bind into it (a texture placed in a heap of thousands of small
+    // ones took 50-600 us instead of 2).
+    if options.breadcrumbs == crumbs::Level::Off {
+        adapter.caps.address_binding_report = false;
+    }
     let vk = crate::Device::with_requirements(instance, adapter, &options.requirements)?;
     let core = core::Core::new(vk, options, engine)?;
     let device: ID3D12Device14 = device::Device::new(core).into_com().into_interface();
