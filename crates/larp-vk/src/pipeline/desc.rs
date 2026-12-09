@@ -31,9 +31,10 @@ pub struct Shader {
     /// where any size the driver picks will do.
     pub subgroup_size: Option<u32>,
     /// The module's bytes in [`spirv_held`] while a clone of the shader
-    /// holds them (read by nothing: dropped with the last clone).
+    /// holds them (read by nothing: dropped with the last clone); `None`
+    /// for a shader without its module ([`Shader::without_code`]).
     #[allow(dead_code)]
-    held: Arc<Held>,
+    held: Option<Arc<Held>>,
 }
 
 /// The bytes of SPIR-V the shaders made with [`Shader::new`] hold, and
@@ -89,7 +90,7 @@ impl Shader {
         let code: Arc<[u32]> = code.into();
         debug_assert_eq!(hash, hash_words(&code));
         let subgroup_size = larp_bind::Notes::read(&code).and_then(|n| n.wave);
-        let held = Arc::new(Held::new(code.len() as u64 * 4));
+        let held = Some(Arc::new(Held::new(code.len() as u64 * 4)));
         Self {
             stage,
             code,
@@ -109,6 +110,18 @@ impl Shader {
     pub fn with_subgroup_size(mut self, size: Option<u32>) -> Self {
         self.subgroup_size = size;
         self
+    }
+
+    /// The shader without its module: everything else, the hash
+    /// included. What a pipeline keeps of its shaders once it is made
+    /// (`Engine::graphics`): its libraries are compiled, and recording
+    /// reads the rest.
+    pub fn without_code(&self) -> Self {
+        Self {
+            code: Arc::from(&[][..]),
+            held: None,
+            ..self.clone()
+        }
     }
 }
 
@@ -449,6 +462,32 @@ impl GraphicsDesc {
     /// Whether the stages before the rasteriser are a mesh shader.
     pub fn is_mesh(&self) -> bool {
         matches!(self.geometry, Geometry::Mesh { .. })
+    }
+
+    /// The description with every shader [`Shader::without_code`].
+    pub fn without_code(&self) -> Self {
+        let bare = |s: &Arc<Shader>| Arc::new(s.without_code());
+        let geometry = match &self.geometry {
+            Geometry::Vertex {
+                shader,
+                input,
+                primitive,
+                geometry,
+            } => Geometry::Vertex {
+                shader: bare(shader),
+                input: input.clone(),
+                primitive: *primitive,
+                geometry: geometry.as_ref().map(bare),
+            },
+            Geometry::Mesh { shader } => Geometry::Mesh {
+                shader: bare(shader),
+            },
+        };
+        Self {
+            geometry,
+            pixel: self.pixel.as_ref().map(bare),
+            ..self.clone()
+        }
     }
 }
 

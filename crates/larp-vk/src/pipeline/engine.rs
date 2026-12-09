@@ -683,7 +683,9 @@ impl Engine {
                 layout,
                 kind: Kind::Graphics {
                     linked,
-                    desc: Box::new(desc.clone()),
+                    // Its libraries are made: the modules are not needed
+                    // again (a pipeline made later brings its own).
+                    desc: Box::new(desc.without_code()),
                     mask: states_of(&states),
                     states,
                 },

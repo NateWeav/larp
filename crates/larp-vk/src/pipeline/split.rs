@@ -626,6 +626,26 @@ mod tests {
         mesh: true,
     };
 
+    /// What a pipeline keeps of its description once made has no SPIR-V
+    /// and splits into the same parts with the same dynamic states: the
+    /// keys read the shaders' hashes, not their code.
+    #[test]
+    fn a_description_without_its_modules_keeps_its_parts_and_states() {
+        let d = desc();
+        let bare = d.without_code();
+        assert!(bare.geometry.shader().code.is_empty());
+        assert!(bare.pixel.as_ref().is_some_and(|p| p.code.is_empty()));
+        assert_eq!(bare.geometry.shader().hash, d.geometry.shader().hash);
+        assert!(
+            changed(
+                &split(&bare, &full(), FLAVOUR),
+                &split(&d, &full(), FLAVOUR)
+            )
+            .is_empty()
+        );
+        assert!(all_dynamic_states(&bare, &full()) == all_dynamic_states(&d, &full()));
+    }
+
     /// Which parts differ between two splits.
     fn changed(a: &Parts, b: &Parts) -> Vec<Part> {
         Part::ALL
