@@ -335,6 +335,10 @@ struct Counters {
     shared_links: AtomicU64,
     fast_links: Timed,
     optimised: Outcomes,
+    /// From a fast-linked pipeline's first draw to its optimised link
+    /// taking its place, and the longest such (µs).
+    on_fast_link: Timed,
+    on_fast_link_max_us: AtomicU64,
     inline_links: Outcomes,
     whole: Outcomes,
     compute: Outcomes,
@@ -390,6 +394,11 @@ pub struct Counts {
     /// Graphics draws recorded through a final pipeline (optimised,
     /// whole, linked with optimisation).
     pub draws_final: u64,
+    /// Fast-linked pipelines whose optimised link took their place, and
+    /// the milliseconds from each one's first draw to then, summed.
+    pub on_fast_link: Count,
+    /// The longest of those.
+    pub on_fast_link_max_ms: f64,
     pub store: StoreCounts,
 }
 
@@ -954,6 +963,7 @@ impl Engine {
         {
             return;
         }
+        linked.asked.get_or_init(Instant::now);
         let mut queue = s.queue.lock().unwrap_or_else(|e| e.into_inner());
         if queue.jobs.len() >= QUEUED
             && let Some(least) = take_job(&mut queue.jobs, false)
@@ -1021,6 +1031,8 @@ impl Engine {
             refused: c.refused.load(Relaxed),
             draws_fast: c.draws[0].load(Relaxed),
             draws_final: c.draws[1].load(Relaxed),
+            on_fast_link: c.on_fast_link.get(),
+            on_fast_link_max_ms: c.on_fast_link_max_us.load(Relaxed) as f64 / 1e3,
             store: self.shared.store.counts(),
         }
     }
@@ -1078,10 +1090,13 @@ impl Engine {
             libraries_uncached = ?c.libraries.map(|m| m.uncached.n),
             libraries_reused = ?c.libraries_reused,
             library_ms = format_args!("{:.0}", c.libraries.iter().map(Made::ms).sum::<f64>()),
+            library_compiled_ms = format_args!("{:.0}", c.libraries.iter().map(|m| m.compiled.ms).sum::<f64>()),
             fast_links = c.fast_links.n,
             fast_link_ms = format_args!("{:.0}", c.fast_links.ms),
             optimised = c.optimised.n(),
             optimised_ms = format_args!("{:.0}", c.optimised.ms()),
+            optimised_compiled = c.optimised.compiled.n,
+            optimised_compiled_ms = format_args!("{:.0}", c.optimised.compiled.ms),
             inline_links = c.inline_links.n(),
             whole = c.whole.n(),
             compute = c.compute.n(),
@@ -1093,6 +1108,8 @@ impl Engine {
             optimise_failed = c.optimise_failed,
             draws_fast = c.draws_fast,
             draws_final = c.draws_final,
+            on_fast_link_mean_ms = format_args!("{:.0}", c.on_fast_link.ms / c.on_fast_link.n.max(1) as f64),
+            on_fast_link_max_ms = format_args!("{:.0}", c.on_fast_link_max_ms),
             written = c.store.written,
             "vulkan pipelines since the engine was made"
         );
@@ -1332,6 +1349,7 @@ impl Shared {
             first: raw,
             optimised: Mutex::new(vk::Pipeline::null()),
             queued: AtomicBool::new(false),
+            asked: std::sync::OnceLock::new(),
             drawn: AtomicU64::new(0),
             attempts: std::sync::atomic::AtomicU8::new(0),
             parts,
@@ -1881,6 +1899,11 @@ impl Shared {
         let mut optimised = linked.optimised.lock().unwrap_or_else(|e| e.into_inner());
         *optimised = raw;
         linked.current.store(raw.as_raw(), Relaxed);
+        if let Some(asked) = linked.asked.get() {
+            self.counts.on_fast_link.add(*asked);
+            let us = asked.elapsed().as_micros() as u64;
+            self.counts.on_fast_link_max_us.fetch_max(us, Relaxed);
+        }
         Ok(())
     }
 }
@@ -2025,6 +2048,8 @@ struct Linked {
     optimised: Mutex<vk::Pipeline>,
     /// Its optimised link was asked for ([`Engine::wanted`]).
     queued: AtomicBool,
+    /// When its optimised link was first asked for: its first draw.
+    asked: std::sync::OnceLock<Instant>,
     /// The draws recorded with it, by lists let go of
     /// ([`Engine::drawn`]): what orders the optimisation queue.
     drawn: AtomicU64,

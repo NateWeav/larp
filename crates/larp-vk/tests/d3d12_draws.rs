@@ -4327,6 +4327,9 @@ fn a_draw_after_the_optimised_link_lands_binds_it_when_only_the_viewport_changed
             1,
             "the draw asked for one optimised link"
         );
+        // How long the pipeline was drawn on its fast link is counted.
+        assert_eq!(counts().on_fast_link.n - before.on_fast_link.n, 1);
+        assert!(counts().on_fast_link_max_ms >= 0.0);
         // SAFETY: live objects.
         unsafe {
             list.RSSetViewports(&[viewport(0.0, 0.0, 8.0, 8.0)]);
