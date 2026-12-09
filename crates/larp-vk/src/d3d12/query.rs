@@ -11,38 +11,55 @@
 //! **Reset before use.** Vulkan wants a query reset before each use
 //! (`vkCmdBeginQuery`: VUID-vkCmdBeginQuery-None-00807, the query must be
 //! unavailable), and D3D12 has no such step: a list may end the same
-//! timestamp query every frame. So each `BeginQuery` (occlusion) and each
-//! `EndQuery` (timestamp) records `vkCmdResetQueryPool` of its one query
-//! just before it. A reset, like the copy `ResolveQueryData` records, may
-//! not be inside a render pass instance (VUID-vkCmdResetQueryPool-renderpass,
+//! timestamp query every frame. A reset, like a copy of results, may not
+//! be inside a render pass instance (VUID-vkCmdResetQueryPool-renderpass,
 //! VUID-vkCmdCopyQueryPoolResults-renderpass; so for `vkCmdUpdateBuffer`,
-//! VUID-vkCmdUpdateBuffer-renderpass): **the graphics part, which begins
-//! and ends rendering instances behind D3D12's back, must end the one it
-//! has open before these record** (each method here records through
-//! `List::record_open`, which ends it; markers and events alone are
-//! recorded inside it, labels having no render-pass rule). The one
-//! exception is a time stamp a list writes for the first time in its
-//! recording while a scope is open: it is written inside the scope, and
-//! its reset goes in the command buffer the submission runs just before the
-//! list ([`QueryReset`], `crate::d3d12::layout::Preambles`), so time stamps
-//! between draws (a profiler's) split nothing. Written again in the same
-//! recording, it needs a reset between the writes, and ends the scope.
+//! VUID-vkCmdUpdateBuffer-renderpass), and the graphics part begins and
+//! ends rendering instances (scopes) behind D3D12's back. So the first use
+//! of a query in a list's recording is reset in the command buffer the
+//! submission runs just before the list ([`QueryReset`],
+//! `crate::d3d12::layout::Preambles`), and the query is used where the
+//! list is, inside a scope or not: a time stamp between draws (a
+//! profiler's) or an occlusion query around a draw splits nothing. A query
+//! used again in the same recording needs a reset between the two uses:
+//! that one is reset just before it, outside any scope, and ends the one
+//! open. Everything else here (resolves, `WriteBufferImmediate`) records
+//! through `List::record_open`, which ends the scope; markers and events
+//! are recorded inside it, labels having no render-pass rule.
+//!
+//! **Occlusion queries.** Vulkan wants a query begun inside a render pass
+//! instance ended in the same one (VUID-vkCmdEndQuery-None-07007,
+//! VUID-vkCmdEndRendering-None-06999), and one begun outside ended outside.
+//! A query a list uses for the first time is begun at the first draw after
+//! `BeginQuery`, inside that draw's scope ([`ListQueryState`]), so a draw
+//! that ends the scope it found (other targets) does not end the query.
+//! Where a scope must end while such a query is active (a barrier or a
+//! copy between `BeginQuery` and `EndQuery`), the query ends with the
+//! scope, and what the list draws after that, up to `EndQuery`, is counted
+//! by a second query of the heap's (its *continuation*, begun outside any
+//! scope; a query used again in the recording is begun outside the same
+//! way, and ends the scope at `EndQuery`). The counts are gathered into a
+//! buffer of the heap's (its values) outside any scope after `EndQuery`,
+//! the continuation's added by a small compute pass, and
+//! `ResolveQueryData` copies from there: one D3D12 query is one value
+//! there however many Vulkan queries counted it.
 //!
 //! **Resolving.** `ResolveQueryData` writes 64-bit values: sample counts,
-//! 0 or 1 for binary occlusion, ticks for time stamps
-//! (`vkCmdCopyQueryPoolResults` with `VK_QUERY_RESULT_64_BIT` and
-//! `VK_QUERY_RESULT_WAIT_BIT`). Vulkan forbids copying a query that no
-//! executed command made available (VUID-vkCmdCopyQueryPoolResults-None-08752),
-//! and with the wait bit such a copy would wait forever; D3D12 leaves
-//! resolving a query never ended undefined, and here it reads 0: a query
-//! no list has ended since the heap was made is written as zeros. A query
-//! ended in a list that is never executed and then resolved is the
-//! title's error on D3D12 too; here the copy would wait for it.
-//! Binary occlusion counts are made 0 or 1 by a small compute pass over
-//! the resolved values (Vulkan's count is any nonzero number without
-//! `occlusionQueryPrecise`, and a count with it), which leaves the list's
-//! compute pipeline and push constants to be bound again
-//! ([`crate::d3d12::bind::Binder::disturbed`]).
+//! 0 or 1 for binary occlusion, ticks for time stamps (time stamps by
+//! `vkCmdCopyQueryPoolResults` with `VK_QUERY_RESULT_64_BIT` and
+//! `VK_QUERY_RESULT_WAIT_BIT`, occlusion counts by a copy of the heap's
+//! values). D3D12 leaves resolving a query never ended undefined, and here
+//! it reads 0: the values start at zeros, and a time stamp no list has
+//! ended since the heap was made is written as zeros (Vulkan forbids
+//! copying a query that no executed command made available,
+//! VUID-vkCmdCopyQueryPoolResults-None-08752, and with the wait bit such a
+//! copy would wait forever). A time stamp ended in a list that is never
+//! executed and then resolved is the title's error on D3D12 too; here the
+//! copy would wait for it. Binary occlusion counts are made 0 or 1 by a
+//! small compute pass over the resolved values (Vulkan's count is any
+//! nonzero number without `occlusionQueryPrecise`, and a count with it).
+//! Either pass leaves the list's compute pipeline and push constants to be
+//! bound again ([`crate::d3d12::bind::Binder::disturbed`]).
 //!
 //! **Markers.** `SetMarker`, `BeginEvent` and `EndEvent` on lists and
 //! queues are `VK_EXT_debug_utils` labels, where the instance has it. An
@@ -67,11 +84,25 @@ use crate::d3d12::object::{Base, arg, check_out, device_child, hand_out, stub};
 use crate::d3d12::queue::Queue;
 use crate::d3d12::resource::Resource;
 
-/// The compute pass that makes resolved counts 0 or 1, made the first
-/// time a heap resolves binary occlusion.
-struct Binary {
+/// A compute pass of the heap's: the one that makes resolved counts 0 or
+/// 1 ([`binary_shader`]), made the first time a heap resolves binary
+/// occlusion, or the one that adds a continuation's count ([`add_shader`]),
+/// made the first time a query of the heap needs one.
+struct Pass {
     layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
+}
+
+/// What an occlusion heap has beside its pool ([`QueryHeap`]).
+struct Occlusion {
+    /// The continuations of its queries, one per query (the module's
+    /// notes).
+    continued: vk::QueryPool,
+    /// The values `ResolveQueryData` copies, one 64-bit count per query,
+    /// then as many of the continuations' counts; zeros when made.
+    values: vk::Buffer,
+    address: u64,
+    memory: Option<crate::d3d12::memory::Memory>,
 }
 
 /// `ID3D12QueryHeap`.
@@ -81,10 +112,13 @@ pub struct QueryHeap {
     pub device: ComObject<Device>,
     pub desc: D3D12_QUERY_HEAP_DESC,
     pub pool: vk::QueryPool,
-    /// Per query: ended by a list recorded since the heap was made, so a
-    /// copy of it waits for something that comes ([`resolve_runs`]).
+    /// Per time stamp: ended by a list recorded since the heap was made,
+    /// so a copy of it waits for something that comes ([`resolve_runs`]).
     ended: Box<[AtomicBool]>,
-    binary: OnceLock<Result<Binary, vk::Result>>,
+    /// An occlusion heap's continuations and values.
+    occlusion: Option<Occlusion>,
+    binary: OnceLock<Result<Pass, vk::Result>>,
+    add: OnceLock<Result<Pass, vk::Result>>,
 }
 
 crate::d3d12::abi::object!(QueryHeap, QueryHeap_Impl, interface1_id3d12queryheap: ID3D12QueryHeap_Vtbl {});
@@ -115,6 +149,18 @@ impl QueryHeap {
         // SAFETY: a new pool no command uses; `hostQueryReset` is enabled
         // (required, [`crate::Caps::missing`]).
         unsafe { raw.reset_query_pool(pool, 0, desc.Count) };
+        let occlusion = if kind == vk::QueryType::OCCLUSION {
+            match Self::make_occlusion(core, desc.Count) {
+                Ok(o) => Some(o),
+                Err(e) => {
+                    // SAFETY: just made, never used.
+                    unsafe { raw.destroy_query_pool(pool, None) };
+                    return Err(e.into());
+                }
+            }
+        } else {
+            None
+        };
         let heap = Self {
             base: Base::default(),
             device: device.clone(),
@@ -124,7 +170,9 @@ impl QueryHeap {
             },
             pool,
             ended: (0..desc.Count).map(|_| AtomicBool::new(false)).collect(),
+            occlusion,
             binary: OnceLock::new(),
+            add: OnceLock::new(),
         };
         heap.base.show_as(
             &core.vk,
@@ -134,14 +182,83 @@ impl QueryHeap {
         Ok(heap)
     }
 
+    /// An occlusion heap's continuation pool (reset, as a new heap's
+    /// queries) and its values (zeros by the next submission).
+    fn make_occlusion(
+        core: &crate::d3d12::core::Core,
+        count: u32,
+    ) -> Result<Occlusion, windows_core::HRESULT> {
+        let raw = core.vk.raw();
+        let info = vk::QueryPoolCreateInfo::default()
+            .query_type(vk::QueryType::OCCLUSION)
+            .query_count(count);
+        // SAFETY: a live device and a plain creation.
+        let continued =
+            unsafe { raw.create_query_pool(&info, None) }.map_err(|r| core.failed(r))?;
+        // SAFETY: as the heap's own pool.
+        unsafe { raw.reset_query_pool(continued, 0, count) };
+        let made = core
+            .make_buffer(u64::from(count) * 16, false)
+            .and_then(|(buffer, needs)| {
+                let bound = core
+                    .allocate(
+                        needs.size,
+                        crate::d3d12::memory::Kind::Card,
+                        needs.memory_type_bits,
+                        true,
+                    )
+                    .map(|m| m.tagged(crate::d3d12::memory::live::What::Buffers))
+                    .and_then(|memory| {
+                        // SAFETY: memory of a type the buffer takes, at 0.
+                        unsafe { raw.bind_buffer_memory(buffer, memory.raw, 0) }
+                            .map(|()| memory)
+                            .map_err(|r| core.failed(r))
+                    });
+                match bound {
+                    Ok(memory) => Ok((buffer, memory)),
+                    Err(e) => {
+                        // SAFETY: just made, never used.
+                        unsafe { raw.destroy_buffer(buffer, None) };
+                        Err(e)
+                    }
+                }
+            });
+        let (values, memory) = match made {
+            Ok(v) => v,
+            Err(e) => {
+                // SAFETY: just made, never used.
+                unsafe { raw.destroy_query_pool(continued, None) };
+                return Err(e);
+            }
+        };
+        // SAFETY: a buffer made for device addresses, bound to memory.
+        let address = unsafe {
+            raw.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(values))
+        };
+        Ok(Occlusion {
+            continued,
+            values,
+            address,
+            memory: Some(memory),
+        })
+    }
+
     fn occlusion(&self) -> bool {
         self.desc.Type == D3D12_QUERY_HEAP_TYPE_OCCLUSION
     }
 
     /// The binary occlusion pass, made on first use.
-    fn binary(&self) -> Result<&Binary, vk::Result> {
+    fn binary(&self) -> Result<&Pass, vk::Result> {
         self.binary
-            .get_or_init(|| make_binary(self.device.core.vk.raw()))
+            .get_or_init(|| make_pass(self.device.core.vk.raw(), &binary_shader()))
+            .as_ref()
+            .map_err(|&r| r)
+    }
+
+    /// The continuations' pass, made on first use.
+    fn add(&self) -> Result<&Pass, vk::Result> {
+        self.add
+            .get_or_init(|| make_pass(self.device.core.vk.raw(), &add_shader()))
             .as_ref()
             .map_err(|&r| r)
     }
@@ -151,14 +268,31 @@ impl Drop for QueryHeap {
     fn drop(&mut self) {
         let private = self.base.take();
         let pool = self.pool;
-        let binary = self.binary.take().and_then(Result::ok);
-        self.device.core.retire(move |device| {
+        let passes: Vec<Pass> = [self.binary.take(), self.add.take()]
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .collect();
+        let core = &self.device.core;
+        let continued = match self.occlusion.as_mut() {
+            Some(o) => {
+                if let Some(memory) = o.memory.take() {
+                    core.free_buffer(o.values, memory);
+                }
+                o.continued
+            }
+            None => vk::QueryPool::null(),
+        };
+        core.retire(move |device| {
             // SAFETY: nothing submitted uses them any more.
             unsafe {
                 device.destroy_query_pool(pool, None);
-                if let Some(b) = binary {
-                    device.destroy_pipeline(b.pipeline, None);
-                    device.destroy_pipeline_layout(b.layout, None);
+                if continued != vk::QueryPool::null() {
+                    device.destroy_query_pool(continued, None);
+                }
+                for p in passes {
+                    device.destroy_pipeline(p.pipeline, None);
+                    device.destroy_pipeline_layout(p.layout, None);
                 }
             }
             drop(private);
@@ -216,31 +350,71 @@ pub fn resolve_runs(ended: impl Fn(u32) -> bool, first: u32, n: u32) -> Vec<Run>
     runs
 }
 
+/// Where the occlusion query a list began stands in Vulkan (the module's
+/// notes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Counting {
+    /// Not begun yet: it begins at the next draw, inside that draw's
+    /// scope, or at `EndQuery` where no draw came (its first use in the
+    /// recording, reset ahead of the list).
+    Waiting,
+    /// Active inside the scope open.
+    Inside,
+    /// Its query ended with the scope it was begun in: the continuation
+    /// begins at the next draw, before that draw's scope.
+    Split,
+    /// The heap's query active, begun outside any scope (used before in
+    /// the recording, so reset just before).
+    Outside,
+    /// The continuation active, begun outside any scope.
+    Continued,
+}
+
+/// The occlusion query a list began and has not ended: Vulkan has one
+/// active query of a type at a time (VUID-vkCmdBeginQuery-queryPool-01922),
+/// and none at the end of a command buffer.
+struct Begun {
+    heap: ComObject<QueryHeap>,
+    index: u32,
+    flags: vk::QueryControlFlags,
+    at: Counting,
+}
+
+/// An occlusion query ended, whose count (and its continuation's) goes
+/// into the heap's values once the list is outside any scope.
+struct Gather {
+    heap: ComObject<QueryHeap>,
+    index: u32,
+    continued: bool,
+}
+
 /// What a list keeps of its queries and labels while recording (in the
 /// list's recording state, [`crate::d3d12::list`]).
 #[derive(Default)]
 pub struct ListQueryState {
-    /// The occlusion query begun and not ended: Vulkan has one active
-    /// query of a type at a time (VUID-vkCmdBeginQuery-queryPool-01922),
-    /// and none at the end of a command buffer.
-    open: Option<(vk::QueryPool, u32)>,
+    occlusion: Option<Begun>,
     /// Labels begun and not ended in this recording.
     labels: u32,
     /// The time stamp queries this recording wrote, by pool and index.
     stamped: std::collections::HashSet<(vk::QueryPool, u32)>,
-    /// Those of them written inside a rendering scope, without a reset of
-    /// their own: reset ahead of the list where it is submitted
-    /// ([`QueryReset`]).
+    /// The occlusion queries this recording began, by pool and index.
+    occluded: std::collections::HashSet<(vk::QueryPool, u32)>,
+    /// The queries of the two used first in the recording: reset ahead of
+    /// the list where it is submitted ([`QueryReset`]).
     resets: Vec<QueryReset>,
+    /// Occlusion queries ended whose counts are not gathered yet.
+    gathers: Vec<Gather>,
 }
 
-/// A time stamp query a list writes inside a rendering scope, where no
-/// reset may be recorded (VUID-vkCmdResetQueryPool-renderpass): the
-/// submission resets it in the command buffer it runs just before the
-/// list (`crate::d3d12::layout::Preambles`). A reset orders itself after
-/// every earlier command of the queue on that query and before every later
-/// one (`vkCmdResetQueryPool`'s synchronization scopes), so a list run
-/// again resets it again, after the copies of the earlier run.
+/// A query a list uses for the first time in its recording, maybe inside
+/// a rendering scope, where no reset may be recorded
+/// (VUID-vkCmdResetQueryPool-renderpass): the submission resets it in the
+/// command buffer it runs just before the list
+/// (`crate::d3d12::layout::Preambles`). Query commands on one query run in
+/// submission order on a queue (*Queries*: an implicit execution
+/// dependency from each to those submitted before it, a copy of results
+/// with the wait bit included), so a list run again resets it again, after
+/// the copies of the earlier run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct QueryReset {
     pub pool: vk::QueryPool,
@@ -290,22 +464,213 @@ impl ListQueryState {
         self.resets.as_slice().into()
     }
 
-    /// Before the recording ends (`Close`): the occlusion query left open
-    /// ended (D3D12 calls it an error; Vulkan forbids it outright), the
-    /// labels left open ended.
-    pub fn close(&mut self, vk: &crate::Device, command: vk::CommandBuffer) {
-        let s = self;
-        if let Some((pool, index)) = s.open.take() {
-            tracing::error!("d3d12 on vulkan: a list closed with an occlusion query begun; ended");
-            // SAFETY: recording; the query is active in this buffer.
-            unsafe { vk.raw().cmd_end_query(command, pool, index) };
+    /// Where the occlusion query begun stands, if one is.
+    pub fn counting(&self) -> Option<Counting> {
+        self.occlusion.as_ref().map(|b| b.at)
+    }
+
+    /// At a draw, inside the scope it draws in, before it is recorded: a
+    /// query waiting for it begins there.
+    #[inline]
+    pub(crate) fn at_draw(&mut self, device: &ash::Device, command: vk::CommandBuffer) {
+        if let Some(b) = self.occlusion.as_mut()
+            && b.at == Counting::Waiting
+        {
+            // SAFETY: recording inside a rendering scope; the query was
+            // reset ahead of the list (its first use in the recording) and
+            // none of its type is active.
+            unsafe { device.cmd_begin_query(command, b.heap.pool, b.index, b.flags) };
+            b.at = Counting::Inside;
         }
+    }
+
+    /// Before a draw begins a scope, outside any: the continuation of a
+    /// query whose own ended with the last scope begins.
+    #[inline]
+    pub(crate) fn before_scope(&mut self, device: &ash::Device, command: vk::CommandBuffer) {
+        if let Some(b) = self.occlusion.as_mut()
+            && b.at == Counting::Split
+        {
+            let pool = b.heap.continued();
+            // SAFETY: recording outside any rendering scope; the pool is
+            // the heap's, alive while the list may run (the title's word).
+            unsafe {
+                device.cmd_reset_query_pool(command, pool, b.index, 1);
+                device.cmd_begin_query(command, pool, b.index, b.flags);
+            }
+            b.at = Counting::Continued;
+        }
+    }
+
+    /// The open scope is about to end: a query active inside it ends with
+    /// it (VUID-vkCmdEndRendering-None-06999).
+    #[inline]
+    pub(crate) fn scope_ends(&mut self, device: &ash::Device, command: vk::CommandBuffer) {
+        if let Some(b) = self.occlusion.as_mut()
+            && b.at == Counting::Inside
+        {
+            // SAFETY: recording inside the scope the query was begun in.
+            unsafe { device.cmd_end_query(command, b.heap.pool, b.index) };
+            b.at = Counting::Split;
+        }
+    }
+
+    /// Ends the occlusion query begun, for `EndQuery` or `Close`: inside
+    /// the scope where it is active there (or waiting while one is open),
+    /// else outside any (the caller ended the scope for one begun
+    /// outside). Its counts are gathered later ([`ListQueryState::gather`]).
+    fn end_occlusion(&mut self, device: &ash::Device, command: vk::CommandBuffer) {
+        let Some(b) = self.occlusion.take() else {
+            return;
+        };
+        // SAFETY: recording; each query ended is active in this buffer,
+        // inside the scope it was begun in or outside any; one begun here
+        // was reset ahead of the list.
+        unsafe {
+            match b.at {
+                Counting::Waiting => {
+                    device.cmd_begin_query(command, b.heap.pool, b.index, b.flags);
+                    device.cmd_end_query(command, b.heap.pool, b.index);
+                }
+                Counting::Inside | Counting::Outside => {
+                    device.cmd_end_query(command, b.heap.pool, b.index)
+                }
+                Counting::Split => {}
+                Counting::Continued => device.cmd_end_query(command, b.heap.continued(), b.index),
+            }
+        }
+        self.gathers.push(Gather {
+            continued: b.at == Counting::Continued,
+            heap: b.heap,
+            index: b.index,
+        });
+    }
+
+    /// Records the gathers waiting, outside any scope: each query's count
+    /// copied into its heap's values, a continuation's added to it. After
+    /// earlier copies out of the values and writes to them, and before any
+    /// later copy, pass or gather. `binder` is told where the pass bound
+    /// its own pipeline.
+    pub(crate) fn gather(
+        &mut self,
+        device: &ash::Device,
+        command: vk::CommandBuffer,
+        binder: &mut crate::d3d12::bind::Binder,
+    ) -> Result<(), vk::Result> {
+        if self.gathers.is_empty() {
+            return Ok(());
+        }
+        let gathers = std::mem::take(&mut self.gathers);
+        use vk::{AccessFlags2 as A, PipelineStageFlags2 as S};
+        let barrier = |device: &ash::Device, src: (S, A), dst: (S, A)| {
+            let b = [vk::MemoryBarrier2::default()
+                .src_stage_mask(src.0)
+                .src_access_mask(src.1)
+                .dst_stage_mask(dst.0)
+                .dst_access_mask(dst.1)];
+            // SAFETY: recording outside a rendering scope.
+            unsafe {
+                device.cmd_pipeline_barrier2(
+                    command,
+                    &vk::DependencyInfo::default().memory_barriers(&b),
+                )
+            };
+        };
+        let users = (
+            S::ALL_TRANSFER | S::COMPUTE_SHADER,
+            A::TRANSFER_READ | A::TRANSFER_WRITE | A::SHADER_STORAGE_READ | A::SHADER_STORAGE_WRITE,
+        );
+        barrier(
+            device,
+            (users.0, A::TRANSFER_WRITE | A::SHADER_STORAGE_WRITE),
+            (S::COPY, A::TRANSFER_WRITE),
+        );
+        let mut adds = Vec::new();
+        for g in &gathers {
+            let o = g.heap.occlusion.as_ref().expect("an occlusion heap");
+            let count = u64::from(g.heap.desc.Count);
+            let at = u64::from(g.index) * 8;
+            let flags = vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT;
+            // SAFETY: recording outside a rendering scope; each query was
+            // ended in this buffer; the values hold two counts a query.
+            unsafe {
+                device.cmd_copy_query_pool_results(
+                    command,
+                    g.heap.pool,
+                    g.index,
+                    1,
+                    o.values,
+                    at,
+                    8,
+                    flags,
+                );
+                if g.continued {
+                    device.cmd_copy_query_pool_results(
+                        command,
+                        o.continued,
+                        g.index,
+                        1,
+                        o.values,
+                        count * 8 + at,
+                        8,
+                        flags,
+                    );
+                }
+            }
+            if g.continued {
+                adds.push((&g.heap, o.address + at, o.address + count * 8 + at));
+            }
+        }
+        if !adds.is_empty() {
+            barrier(
+                device,
+                (S::COPY, A::TRANSFER_WRITE),
+                (
+                    S::COMPUTE_SHADER,
+                    A::SHADER_STORAGE_READ | A::SHADER_STORAGE_WRITE,
+                ),
+            );
+            binder.disturbed();
+            for (heap, into, from) in adds {
+                let pass = heap.add()?;
+                // SAFETY: recording outside a rendering scope; both values
+                // are the heap's, alive while the list may run.
+                unsafe { add_into(device, command, pass, into, from) };
+            }
+        }
+        barrier(
+            device,
+            (
+                S::COPY | S::COMPUTE_SHADER,
+                A::TRANSFER_WRITE | A::SHADER_STORAGE_WRITE,
+            ),
+            users,
+        );
+        Ok(())
+    }
+
+    /// Before the recording ends (`Close`, the scope ended): the occlusion
+    /// query left open ended (D3D12 calls it an error; Vulkan forbids it
+    /// outright) and every count gathered, the labels left open ended.
+    pub fn close(
+        &mut self,
+        vk: &crate::Device,
+        command: vk::CommandBuffer,
+        binder: &mut crate::d3d12::bind::Binder,
+    ) -> Result<(), vk::Result> {
+        let s = self;
+        if s.occlusion.is_some() {
+            tracing::error!("d3d12 on vulkan: a list closed with an occlusion query begun; ended");
+            s.end_occlusion(vk.raw(), command);
+        }
+        let gathered = s.gather(vk.raw(), command, binder);
         if let Some(utils) = vk.debug_utils() {
             for _ in 0..std::mem::take(&mut s.labels) {
                 // SAFETY: recording; a label this buffer began.
                 unsafe { utils.cmd_end_debug_utils_label(command) };
             }
         }
+        gathered
     }
 }
 
@@ -349,16 +714,26 @@ fn heap_of<'a>(heap: &'a Ref<'_, ID3D12QueryHeap>) -> Option<&'a QueryHeap> {
     Some(&**h)
 }
 
+impl QueryHeap {
+    /// An occlusion heap's continuation pool.
+    fn continued(&self) -> vk::QueryPool {
+        self.occlusion
+            .as_ref()
+            .expect("an occlusion heap")
+            .continued
+    }
+}
+
 impl List {
     /// `BeginQuery`: an occlusion query of a direct list; any other is
     /// refused, as on D3D12 (time stamps are only ended).
     pub(crate) fn begin_query(
         &self,
-        heap: Ref<ID3D12QueryHeap>,
+        heap_ref: Ref<ID3D12QueryHeap>,
         kind: D3D12_QUERY_TYPE,
         index: u32,
     ) {
-        let Some(heap) = heap_of(&heap) else {
+        let Some(heap) = heap_of(&heap_ref) else {
             return self.fail(E_INVALIDARG);
         };
         let binary = match kind {
@@ -372,27 +747,59 @@ impl List {
         {
             return self.fail(E_INVALIDARG);
         }
+        let Some(object) = heap_ref
+            .as_ref()
+            .and_then(|h| h.cast_object::<QueryHeap>().ok())
+        else {
+            return self.fail(E_INVALIDARG);
+        };
         let vk = &self.device.core.vk;
         let precise = !binary && vk.caps().occlusion_query_precise;
+        let flags = if precise {
+            vk::QueryControlFlags::PRECISE
+        } else {
+            vk::QueryControlFlags::empty()
+        };
         let mut refused = false;
-        self.record_open(End::Query, |o| {
-            let (device, command, s) = (o.device, o.command, &mut *o.queries);
-            if s.open.is_some() {
+        self.with_open(|o| {
+            if o.queries.occlusion.is_some() {
                 refused = true;
                 return;
             }
-            let flags = if precise {
-                vk::QueryControlFlags::PRECISE
+            let at = if o.queries.occluded.insert((heap.pool, index)) {
+                // Its first use: reset ahead of the list, begun at the next
+                // draw inside its scope (the module's notes).
+                o.queries.resets.push(QueryReset {
+                    pool: heap.pool,
+                    index,
+                });
+                o.scopes.kept(End::Query);
+                Counting::Waiting
             } else {
-                vk::QueryControlFlags::empty()
+                // Used before: reset between the two, outside any scope,
+                // after the earlier use's count is gathered.
+                o.end_scope(End::Query);
+                if o.crumbs.is_some()
+                    && let Some(what) = crate::d3d12::list::crumb_name(End::Query)
+                {
+                    o.mark(what, None);
+                }
+                o.gather();
+                // SAFETY: recording outside a rendering instance; the
+                // query is this heap's.
+                unsafe {
+                    o.device
+                        .cmd_reset_query_pool(o.command, heap.pool, index, 1);
+                    o.device.cmd_begin_query(o.command, heap.pool, index, flags);
+                }
+                Counting::Outside
             };
-            // SAFETY: recording outside a rendering instance (the module's
-            // notes); the query is this heap's.
-            unsafe {
-                device.cmd_reset_query_pool(command, heap.pool, index, 1);
-                device.cmd_begin_query(command, heap.pool, index, flags);
-            }
-            s.open = Some((heap.pool, index));
+            o.queries.occlusion = Some(Begun {
+                heap: object,
+                index,
+                flags,
+                at,
+            });
         });
         if refused {
             tracing::error!(
@@ -415,15 +822,26 @@ impl List {
         let mut ok = true;
         match kind {
             D3D12_QUERY_TYPE_OCCLUSION | D3D12_QUERY_TYPE_BINARY_OCCLUSION if heap.occlusion() => {
-                self.record_open(End::Query, |o| {
-                    let (device, command, s) = (o.device, o.command, &mut *o.queries);
-                    if s.open != Some((heap.pool, index)) {
-                        ok = false;
-                        return;
+                self.with_open(|o| {
+                    let at = match &o.queries.occlusion {
+                        Some(b) if b.heap.pool == heap.pool && b.index == index => b.at,
+                        _ => {
+                            ok = false;
+                            return;
+                        }
+                    };
+                    if matches!(at, Counting::Outside | Counting::Continued) {
+                        // Begun outside: ended outside.
+                        o.end_scope(End::Query);
+                        if o.crumbs.is_some()
+                            && let Some(what) = crate::d3d12::list::crumb_name(End::Query)
+                        {
+                            o.mark(what, None);
+                        }
+                    } else {
+                        o.scopes.kept(End::Query);
                     }
-                    s.open = None;
-                    // SAFETY: recording; the query is active in this buffer.
-                    unsafe { device.cmd_end_query(command, heap.pool, index) };
+                    o.queries.end_occlusion(o.device, o.command);
                 });
             }
             D3D12_QUERY_TYPE_TIMESTAMP if !heap.occlusion() => {
@@ -550,7 +968,19 @@ impl List {
                 refused = true;
                 return;
             }
-            for r in &runs {
+            if let Some(v) = heap.occlusion.as_ref() {
+                // The counts gathered (by this list's gathers, which
+                // `record_open` recorded first, or those of lists before).
+                let region = [vk::BufferCopy {
+                    src_offset: u64::from(start) * 8,
+                    dst_offset: offset,
+                    size: bytes,
+                }];
+                // SAFETY: recording outside a rendering instance; the
+                // range is inside both buffers (checked above).
+                unsafe { device.cmd_copy_buffer(command, v.values, dst.buffer, &region) };
+            }
+            for r in runs.iter().filter(|_| heap.occlusion.is_none()) {
                 let at = offset + u64::from(r.first - start) * 8;
                 let size = u64::from(r.n) * 8;
                 // SAFETY: recording outside a rendering instance; the
@@ -985,9 +1415,8 @@ pub mod addresses {
 // ---------------------------------------------------------------------
 // The binary occlusion pass.
 
-/// The push constants of [`binary_shader`]: the address of the values,
-/// then how many.
-const BINARY_PUSH: u32 = 16;
+// The push constants of [`binary_shader`]: the address of the values,
+// then how many ([`PASS_PUSH`] bytes).
 /// Its work group: 64 values.
 const BINARY_GROUP: u32 = 64;
 
@@ -1085,12 +1514,82 @@ pub fn binary_shader() -> Vec<u32> {
     w
 }
 
-fn make_binary(device: &ash::Device) -> Result<Binary, vk::Result> {
-    let words = binary_shader();
+/// A compute shader adding the 64-bit value at `from` to the one at
+/// `into`, one invocation, SPIR-V 1.6 (as glslang makes of):
+///
+/// ```glsl
+/// #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+/// layout(local_size_x = 1) in;
+/// layout(buffer_reference, std430, buffer_reference_align = 8)
+///     buffer Word { uint64_t v; };
+/// layout(push_constant) uniform P { Word into; Word from; } p;
+/// void main() { p.into.v = p.into.v + p.from.v; }
+/// ```
+pub fn add_shader() -> Vec<u32> {
+    let mut w = vec![larp_bind::SPIRV_MAGIC, 0x0001_0600, 0, 25, 0];
+    let mut op = |code: u32, operands: &[u32]| {
+        w.push(((operands.len() as u32 + 1) << 16) | code);
+        w.extend_from_slice(operands);
+    };
+    // Capabilities: Shader, Int64, PhysicalStorageBufferAddresses.
+    op(17, &[1]);
+    op(17, &[11]);
+    op(17, &[5347]);
+    // OpMemoryModel PhysicalStorageBuffer64 GLSL450.
+    op(14, &[5348, 1]);
+    // OpEntryPoint GLCompute %1 "main" %9.
+    op(15, &[5, 1, 0x6e69_616d, 0, 9]);
+    // OpExecutionMode %1 LocalSize 1 1 1.
+    op(16, &[1, 17, 1, 1, 1]);
+    // Decorations: %5 (Word) Block, member at 0; %7 (P) Block, members at
+    // 0 and 8.
+    op(71, &[5, 2]);
+    op(72, &[5, 0, 35, 0]);
+    op(71, &[7, 2]);
+    op(72, &[7, 0, 35, 0]);
+    op(72, &[7, 1, 35, 8]);
+    // Types, constants and variables.
+    op(19, &[2]); // %2 void
+    op(33, &[3, 2]); // %3 fn void
+    op(21, &[4, 64, 0]); // %4 uint64
+    op(30, &[5, 4]); // %5 Word { uint64 }
+    op(32, &[6, 5349, 5]); // %6 PhysicalStorageBuffer Word*
+    op(30, &[7, 6, 6]); // %7 P { Word*, Word* }
+    op(32, &[8, 9, 7]); // %8 PushConstant P*
+    op(59, &[8, 9, 9]); // %9 p
+    op(21, &[10, 32, 1]); // %10 int
+    op(43, &[10, 11, 0]); // %11 0
+    op(43, &[10, 12, 1]); // %12 1
+    op(32, &[13, 9, 6]); // %13 PushConstant Word**
+    op(32, &[14, 5349, 4]); // %14 PhysicalStorageBuffer uint64*
+    // main.
+    op(54, &[2, 1, 0, 3]);
+    op(248, &[15]);
+    op(65, &[13, 16, 9, 11]); // &p.into
+    op(61, &[6, 17, 16]);
+    op(65, &[13, 18, 9, 12]); // &p.from
+    op(61, &[6, 19, 18]);
+    op(65, &[14, 20, 17, 11]); // &into.v
+    op(61, &[4, 21, 20, 2, 8]); // Aligned 8
+    op(65, &[14, 22, 19, 11]); // &from.v
+    op(61, &[4, 23, 22, 2, 8]);
+    op(128, &[4, 24, 21, 23]); // into.v + from.v
+    op(62, &[20, 24, 2, 8]); // store, Aligned 8
+    op(253, &[]);
+    op(56, &[]);
+    w
+}
+
+/// The push constants of either pass: two 64-bit words.
+const PASS_PUSH: u32 = 16;
+
+/// A compute pass of `words` (one entry point, `main`, and push constants
+/// of [`PASS_PUSH`] bytes).
+fn make_pass(device: &ash::Device, words: &[u32]) -> Result<Pass, vk::Result> {
     let range = [vk::PushConstantRange {
         stage_flags: vk::ShaderStageFlags::COMPUTE,
         offset: 0,
-        size: BINARY_PUSH,
+        size: PASS_PUSH,
     }];
     // SAFETY: a live device; each object made here is destroyed on the
     // way out where a later step fails, and the module once used.
@@ -1100,7 +1599,7 @@ fn make_binary(device: &ash::Device) -> Result<Binary, vk::Result> {
             None,
         )?;
         let module = match device
-            .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)
+            .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(words), None)
         {
             Ok(m) => m,
             Err(r) => {
@@ -1118,7 +1617,7 @@ fn make_binary(device: &ash::Device) -> Result<Binary, vk::Result> {
         let made = device.create_compute_pipelines(vk::PipelineCache::null(), &[info], None);
         device.destroy_shader_module(module, None);
         match made {
-            Ok(p) => Ok(Binary {
+            Ok(p) => Ok(Pass {
                 layout,
                 pipeline: p[0],
             }),
@@ -1140,7 +1639,7 @@ fn make_binary(device: &ash::Device) -> Result<Binary, vk::Result> {
 unsafe fn binary_to_bits(
     device: &ash::Device,
     command: vk::CommandBuffer,
-    b: &Binary,
+    b: &Pass,
     address: u64,
     count: u32,
 ) {
@@ -1156,7 +1655,7 @@ unsafe fn binary_to_bits(
         .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
         .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
         .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)];
-    let mut push = [0u8; BINARY_PUSH as usize];
+    let mut push = [0u8; PASS_PUSH as usize];
     push[..8].copy_from_slice(&address.to_le_bytes());
     push[8..12].copy_from_slice(&count.to_le_bytes());
     // SAFETY: the caller's word; the pipeline and layout are the heap's,
@@ -1173,6 +1672,36 @@ unsafe fn binary_to_bits(
             command,
             &vk::DependencyInfo::default().memory_barriers(&after),
         );
+    }
+}
+
+/// Records the add pass: the value at `from` added to the one at `into`.
+///
+/// # Safety
+/// `command` is recording outside a rendering instance on a queue of
+/// compute, ordered after the writes of both values; both are of a buffer
+/// alive until the work runs.
+unsafe fn add_into(
+    device: &ash::Device,
+    command: vk::CommandBuffer,
+    pass: &Pass,
+    into: u64,
+    from: u64,
+) {
+    let mut push = [0u8; PASS_PUSH as usize];
+    push[..8].copy_from_slice(&into.to_le_bytes());
+    push[8..].copy_from_slice(&from.to_le_bytes());
+    // SAFETY: the caller's word; the pipeline and layout are the heap's.
+    unsafe {
+        device.cmd_bind_pipeline(command, vk::PipelineBindPoint::COMPUTE, pass.pipeline);
+        device.cmd_push_constants(
+            command,
+            pass.layout,
+            vk::ShaderStageFlags::COMPUTE,
+            0,
+            &push,
+        );
+        device.cmd_dispatch(command, 1, 1, 1);
     }
 }
 
@@ -1225,12 +1754,15 @@ mod tests {
         assert_eq!(marker_text(0, &[]), "");
     }
 
-    /// The pass on real values: each nonzero count becomes 1, zero stays
-    /// 0, and nothing past `count` is touched. Run on this machine's card
-    /// with validation where installed (the layer checks the module too);
-    /// skipped without a device.
-    #[test]
-    fn the_binary_pass_makes_each_count_zero_or_one() {
+    /// `values` in a buffer of this machine's card, `pass` recorded over
+    /// them (given the pass made of `words` and the buffer's address), and
+    /// what the values are after; with validation where installed (the
+    /// layer checks the module too); `None` without a device.
+    fn on_values(
+        values: &[u64],
+        words: &[u32],
+        pass: impl FnOnce(&ash::Device, vk::CommandBuffer, &Pass, u64),
+    ) -> Option<Vec<u64>> {
         let validation = crate::Instance::new(true).is_ok();
         let options = crate::d3d12::Options {
             validation,
@@ -1238,16 +1770,18 @@ mod tests {
         };
         let device = match crate::d3d12::create_device(&options) {
             Ok(d) => d,
-            Err(e) => return eprintln!("skipped: {e:#}"),
+            Err(e) => {
+                eprintln!("skipped: {e:#}");
+                return None;
+            }
         };
-        let values: [u64; 6] = [0, 1, 5, 1 << 40, u64::MAX, 9];
         let props = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_UPLOAD,
             ..Default::default()
         };
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-            Width: 48,
+            Width: values.len() as u64 * 8,
             Height: 1,
             DepthOrArraySize: 1,
             MipLevels: 1,
@@ -1261,7 +1795,7 @@ mod tests {
         let before = crate::instance::validation_errors();
         // SAFETY: plain D3D12 calls on live objects; the buffer is mapped
         // for its life and read once the work has run.
-        unsafe {
+        let got = unsafe {
             let mut buffer: Option<ID3D12Resource> = None;
             device
                 .CreateCommittedResource(
@@ -1289,11 +1823,10 @@ mod tests {
                 .unwrap();
             let ours = list.cast_object_ref::<List>().unwrap();
             let vk = ours.device.core.vk.clone();
-            let binary = make_binary(vk.raw()).unwrap();
+            let made = make_pass(vk.raw(), words).unwrap();
             let address = buffer.GetGPUVirtualAddress();
-            // The first five; the sixth is left as it is.
             ours.record(End::Foreign, |d, command, _| {
-                binary_to_bits(d, command, &binary, address, 5)
+                pass(d, command, &made, address)
             });
             list.Close().unwrap();
             let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
@@ -1303,23 +1836,70 @@ mod tests {
                 std::thread::yield_now();
             }
             let got = std::slice::from_raw_parts(p, values.len()).to_vec();
-            assert_eq!(got, [0, 1, 1, 1, 1, 9]);
-            vk.raw().destroy_pipeline(binary.pipeline, None);
-            vk.raw().destroy_pipeline_layout(binary.layout, None);
-        }
+            vk.raw().destroy_pipeline(made.pipeline, None);
+            vk.raw().destroy_pipeline_layout(made.layout, None);
+            got
+        };
         assert_eq!(
             crate::instance::validation_errors(),
             before,
             "{:?}",
             crate::instance::validation_messages()
         );
+        Some(got)
+    }
+
+    /// The pass on real values: each nonzero count becomes 1, zero stays
+    /// 0, and nothing past `count` is touched.
+    #[test]
+    fn the_binary_pass_makes_each_count_zero_or_one() {
+        let values = [0, 1, 5, 1 << 40, u64::MAX, 9];
+        // The first five; the sixth is left as it is.
+        let Some(got) = on_values(
+            &values,
+            &binary_shader(),
+            |d, command, pass, address| unsafe { binary_to_bits(d, command, pass, address, 5) },
+        ) else {
+            return;
+        };
+        assert_eq!(got, [0, 1, 1, 1, 1, 9]);
+    }
+
+    /// The continuations' pass adds one 64-bit count to another, carrying
+    /// past 32 bits, and touches nothing else.
+    #[test]
+    fn the_add_pass_adds_one_count_to_another() {
+        let values = [0xffff_ffff, 1, 7, 1 << 40, 3];
+        let Some(got) = on_values(&values, &add_shader(), |d, command, pass, address| unsafe {
+            add_into(d, command, pass, address, address + 8);
+            // Ordered after the first (both may touch the same value).
+            full_barrier_for_tests(d, command);
+            add_into(d, command, pass, address + 24, address + 32);
+        }) else {
+            return;
+        };
+        assert_eq!(got, [1 << 32, 1, 7, (1 << 40) + 3, 3]);
+    }
+
+    /// A barrier from all work to all work.
+    fn full_barrier_for_tests(d: &ash::Device, command: vk::CommandBuffer) {
+        crate::d3d12::list::full_barrier(d, command, false);
+    }
+
+    #[test]
+    fn the_add_shader_is_a_whole_module() {
+        whole_module(&add_shader(), 25);
     }
 
     #[test]
     fn the_binary_shader_is_a_whole_module() {
-        let words = binary_shader();
+        whole_module(&binary_shader(), 43);
+    }
+
+    /// `words` is a sequence of whole instructions from a capability to
+    /// the function's end, its bound `bound`.
+    fn whole_module(words: &[u32], bound: u32) {
         assert_eq!(words[0], larp_bind::SPIRV_MAGIC);
-        let bound = words[3];
         let mut at = 5;
         let mut ops = Vec::new();
         while at < words.len() {
@@ -1332,6 +1912,6 @@ mod tests {
         assert_eq!(ops.first(), Some(&17));
         assert_eq!(ops.last(), Some(&56));
         // Every id below the bound.
-        assert_eq!(bound, 43);
+        assert_eq!(words[3], bound);
     }
 }

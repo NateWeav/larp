@@ -10,10 +10,10 @@
 //! draws after it, until a command Vulkan does not allow inside one
 //! ([`End`] names each cause, [`ScopeCounts`] counts them):
 //! * copies, buffer writes and fills, resolves, dispatches, ray tracing
-//!   work, queries (Vulkan resets a query before each use, outside
-//!   rendering, and a query begun outside ends outside:
-//!   VUID-vkCmdEndQuery-None-07007), foreign commands, `ClearState`,
-//!   `Close`: these reach the command buffer through
+//!   work, a query used a second time in the recording (Vulkan resets a
+//!   query between two uses, outside rendering, and a query begun outside
+//!   ends outside: VUID-vkCmdEndQuery-None-07007), foreign commands,
+//!   `ClearState`, `Close`: these reach the command buffer through
 //!   [`List::record_open`], which ends the scope first;
 //! * barriers Vulkan needs: a pipeline barrier inside dynamic rendering
 //!   takes only attachment accesses in framebuffer-space stages, with
@@ -27,7 +27,9 @@
 //! What records nothing in Vulkan, or may be recorded inside a scope,
 //! leaves it open (counted in [`ScopeCounts::kept`]): the binding state's
 //! setters; `OMSetRenderTargets`, compared with the scope's views at the
-//! next draw; markers and events (labels have no render-pass rule); a
+//! next draw; markers and events (labels have no render-pass rule); time
+//! stamps and occlusion queries a list uses for the first time in its
+//! recording (reset ahead of the list, [`crate::d3d12::query`]); a
 //! barrier Vulkan needs none of (reads to reads keeping every layout, the
 //! begin half of a split barrier: `List::needless_transitions`); a clear
 //! of a view the scope draws to (`vkCmdClearAttachments`, in
@@ -97,6 +99,7 @@ use crate::d3d12::bind::{Binder, Draw, Held};
 use crate::d3d12::core::Core;
 use crate::d3d12::layout::{self, Move, Use};
 use crate::d3d12::list::{List, Pool};
+use crate::d3d12::query::ListQueryState;
 use crate::d3d12::root::Kind;
 use crate::d3d12::texture::Image;
 use crate::d3d12::texwork::{Targets, Textures};
@@ -320,9 +323,9 @@ pub enum End {
     /// A clear of a view not drawn to in the scope.
     Clear,
     Resolve,
-    /// A query begun, ended or resolved (Vulkan resets a query before its
-    /// use, outside rendering; a query begun outside ends outside:
-    /// VUID-vkCmdEndQuery-None-07007).
+    /// A query resolved, or used again in the recording (Vulkan resets a
+    /// query between two uses, outside rendering; a query begun outside
+    /// ends outside: VUID-vkCmdEndQuery-None-07007).
     Query,
     Dispatch,
     /// Render targets set that differ from the scope's.
@@ -477,19 +480,21 @@ pub fn scope_counts_line(before: &ScopeCounts, now: &ScopeCounts) -> String {
     )
 }
 
-/// Ends the scope open in `scopes`, if any, for `why`: the end of
-/// rendering, the moves back, and the writes noted for the commands after
-/// it.
+/// Ends the scope open in `scopes`, if any, for `why`: an occlusion query
+/// active in it ([`ListQueryState::scope_ends`]), the end of rendering, the
+/// moves back, and the writes noted for the commands after it.
 pub fn end_scope(
     device: &ash::Device,
     command: vk::CommandBuffer,
     textures: &mut Textures,
     scopes: &mut Scopes,
+    queries: &mut ListQueryState,
     why: End,
 ) {
     let Some(s) = scopes.open.take() else {
         return;
     };
+    queries.scope_ends(device, command);
     scopes.counts.ended[why as usize] += 1;
     // SAFETY: recording, inside the scope this list began.
     unsafe { device.cmd_end_rendering(command) };
@@ -1241,6 +1246,7 @@ impl Binder {
         pool: &Pool,
         textures: &mut Textures,
         scopes: &mut Scopes,
+        queries: &mut ListQueryState,
         shape: Shape,
     ) -> Result<bool> {
         let device = core.vk.raw();
@@ -1292,7 +1298,7 @@ impl Binder {
                     }
                 });
                 match verdict {
-                    Some(Some(why)) => end_scope(device, command, textures, scopes, why),
+                    Some(Some(why)) => end_scope(device, command, textures, scopes, queries, why),
                     Some(None) => {
                         let s = scopes.open.as_mut().expect("open");
                         if std::mem::take(&mut s.targets_set) {
@@ -1336,6 +1342,9 @@ impl Binder {
         self.flush(held, core, command, pool, true)?;
 
         if scopes.open.is_none() {
+            // A query split from the scope it began in goes on counting
+            // from here, outside any scope ([`crate::d3d12::query`]).
+            queries.before_scope(device, command);
             match begin_scope(
                 device,
                 command,
@@ -1631,17 +1640,21 @@ impl List {
                 crate::d3d12::list::full_barrier(o.device, o.command, false);
             }
             let b = &mut *o.binder;
+            let queries = &mut *o.queries;
             let drawn = if b.ready & shape.bit() != 0 && o.scopes.is_open() {
                 // Nothing set since a draw of this shape readied the
                 // command buffer, in the scope still open.
                 b.draw_again(o.held, o.device, o.command);
+                queries.at_draw(o.device, o.command);
                 f(o.device, functions, o.command, o.pool, b.gfx.index_limit)
             } else {
                 b.ready_draw(
-                    core, functions, o.held, o.command, o.pool, o.textures, o.scopes, shape,
+                    core, functions, o.held, o.command, o.pool, o.textures, o.scopes, queries,
+                    shape,
                 )
                 .and_then(|go| {
                     if go {
+                        queries.at_draw(o.device, o.command);
                         f(o.device, functions, o.command, o.pool, b.gfx.index_limit)
                     } else {
                         Ok(())

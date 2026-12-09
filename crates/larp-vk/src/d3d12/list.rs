@@ -308,7 +308,24 @@ pub(crate) struct Open<'a> {
 impl Open<'_> {
     /// Ends the rendering scope draws left open, if any, for `why`.
     pub fn end_scope(&mut self, why: End) {
-        crate::d3d12::draw::end_scope(self.device, self.command, self.textures, self.scopes, why);
+        crate::d3d12::draw::end_scope(
+            self.device,
+            self.command,
+            self.textures,
+            self.scopes,
+            self.queries,
+            why,
+        );
+    }
+
+    /// Records the gathers of occlusion queries ended
+    /// ([`ListQueryState::gather`]); outside any scope.
+    pub fn gather(&mut self) {
+        if let Err(r) = self.queries.gather(self.device, self.command, self.binder) {
+            tracing::error!(result = ?r, "d3d12 on vulkan: occlusion counts not gathered");
+            let e = self.core.failed(r);
+            self.fail(e);
+        }
     }
 
     /// Notes `e` for `Close` (the first error stays).
@@ -729,10 +746,13 @@ impl List {
     }
 
     /// [`List::with_open`] outside any rendering scope (an open one is
-    /// ended first, for `why`: [`crate::d3d12::draw`]).
+    /// ended first, for `why`: [`crate::d3d12::draw`]), the counts of the
+    /// occlusion queries ended gathered first
+    /// ([`ListQueryState::gather`]).
     pub(crate) fn record_open<R>(&self, why: End, f: impl FnOnce(&mut Open<'_>) -> R) -> Option<R> {
         self.with_open(|o| {
             o.end_scope(why);
+            o.gather();
             if o.crumbs.is_some()
                 && let Some(what) = crumb_name(why)
             {
@@ -829,6 +849,7 @@ impl List {
             crumbs,
             held,
             builds,
+            binder,
             error,
             ..
         } = &mut *s;
@@ -836,9 +857,12 @@ impl List {
         if !builds.is_empty() {
             self.flush_builds(builds, device, r.command, &r.pool, error);
         }
-        crate::d3d12::draw::end_scope(device, r.command, textures, scopes, End::Close);
+        crate::d3d12::draw::end_scope(device, r.command, textures, scopes, queries, End::Close);
         let summary = textures.close();
-        queries.close(&self.device.core.vk, r.command);
+        if let Err(e) = queries.close(&self.device.core.vk, r.command, binder) {
+            tracing::error!(result = ?e, "d3d12 on vulkan: occlusion counts not gathered");
+            error.get_or_insert(self.device.core.failed(e));
+        }
         full_barrier(device, r.command, true);
         let core = &self.device.core;
         if let (Some(rec), Some(c), Some(marker)) = (

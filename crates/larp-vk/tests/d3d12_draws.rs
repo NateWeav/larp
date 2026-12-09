@@ -3255,6 +3255,170 @@ fn occlusion_queries_count_exact_samples_and_binary_ones_say_whether_any() {
     assert!(out.iter().all(|&x| x == 2), "both dispatches ran: {out:?}");
 }
 
+/// Occlusion queries around draws, each used for the first time in the
+/// recording, are begun and ended inside the draws' scope: four of them
+/// split nothing. A query whose scope ends between its draws (a barrier
+/// Vulkan needs, other render targets) counts the draws on both sides; a
+/// query begun with no draw counts none; a query used a second time in
+/// the recording (resolved between) counts its second use. Resolved in
+/// the list and in a later one, and the list run twice, the counts are
+/// D3D12's each time.
+#[test]
+fn occlusion_queries_around_draws_keep_the_scope_and_count_across_its_ends() {
+    use larp_vk::d3d12::draw::{End, list_scope_counts};
+    const SIZE: (u32, u32) = (16, 16);
+    let (vs, ps) = (colored_vs(), colored_ps());
+    let results = run(|host, device| {
+        let rs = ia_root(device);
+        let pso = Pso {
+            vs: Some(&vs),
+            ps: Some(&ps),
+            input: colored_input(),
+            ..Default::default()
+        }
+        .make(device, host, &rs)
+        .expect("a pipeline");
+        let t = render_target(device, DXGI_FORMAT_R8G8B8A8_UNORM, SIZE, 1);
+        let t2 = render_target(device, DXGI_FORMAT_R8G8B8A8_UNORM, SIZE, 1);
+        let views = rtvs(device, &[&t, &t2]);
+        // Pixels 2 to 5 each way: 16.
+        let (_vb, vb) = vertices(device, &quad(-0.75, 0.75, -0.25, 0.25, 0.5, RED));
+        let mut made: Option<ID3D12QueryHeap> = None;
+        // SAFETY: plain object creation.
+        unsafe {
+            device.CreateQueryHeap(
+                &D3D12_QUERY_HEAP_DESC {
+                    Type: D3D12_QUERY_HEAP_TYPE_OCCLUSION,
+                    Count: 8,
+                    NodeMask: 0,
+                },
+                &mut made,
+            )
+        }
+        .expect("a query heap");
+        let qh = made.expect("a query heap");
+        let results = committed(
+            device,
+            D3D12_HEAP_TYPE_READBACK,
+            128,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        );
+        let later = committed(
+            device,
+            D3D12_HEAP_TYPE_READBACK,
+            16,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        );
+        let occ = D3D12_QUERY_TYPE_OCCLUSION;
+        let (_alloc, list) = list(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+        // SAFETY: live objects, alive until the work has run.
+        unsafe {
+            list.ClearRenderTargetView(views.handles[0], &CLEAR, None);
+            list.ClearRenderTargetView(views.handles[1], &CLEAR, None);
+            list.SetGraphicsRootSignature(&rs);
+            list.SetPipelineState(&pso);
+            whole(&list, SIZE);
+            ia(&list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, &vb);
+            list.OMSetRenderTargets(1, Some(&views.handles[0]), false, None);
+            list.DrawInstanced(6, 1, 0, 0);
+            // Four queries around four draws: one scope.
+            for q in 0..3 {
+                list.BeginQuery(&qh, occ, q);
+                list.DrawInstanced(6, 1, 0, 0);
+                list.EndQuery(&qh, occ, q);
+            }
+            list.BeginQuery(&qh, D3D12_QUERY_TYPE_BINARY_OCCLUSION, 3);
+            list.DrawInstanced(6, 1, 0, 0);
+            list.EndQuery(&qh, D3D12_QUERY_TYPE_BINARY_OCCLUSION, 3);
+            // A barrier Vulkan needs between the draws of one query.
+            list.BeginQuery(&qh, occ, 4);
+            list.DrawInstanced(6, 1, 0, 0);
+            barrier(
+                &list,
+                &t,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            );
+            barrier(
+                &list,
+                &t,
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+            );
+            list.DrawInstanced(6, 1, 0, 0);
+            list.EndQuery(&qh, occ, 4);
+            // Other render targets between the draws of one query.
+            list.BeginQuery(&qh, occ, 5);
+            list.DrawInstanced(6, 1, 0, 0);
+            list.OMSetRenderTargets(1, Some(&views.handles[1]), false, None);
+            list.DrawInstanced(6, 1, 0, 0);
+            list.EndQuery(&qh, occ, 5);
+            // Query 0 resolved, then used again with three draws.
+            list.ResolveQueryData(&qh, occ, 0, 1, &results, 64);
+            list.OMSetRenderTargets(1, Some(&views.handles[0]), false, None);
+            list.BeginQuery(&qh, occ, 0);
+            for _ in 0..3 {
+                list.DrawInstanced(6, 1, 0, 0);
+            }
+            list.EndQuery(&qh, occ, 0);
+            // No draw at all.
+            list.BeginQuery(&qh, occ, 6);
+            list.EndQuery(&qh, occ, 6);
+            list.ResolveQueryData(&qh, occ, 0, 3, &results, 0);
+            list.ResolveQueryData(&qh, D3D12_QUERY_TYPE_BINARY_OCCLUSION, 3, 1, &results, 24);
+            list.ResolveQueryData(&qh, occ, 4, 3, &results, 32);
+        }
+        let counts = || -> Vec<u64> {
+            read(&results, 0, 72)
+                .chunks_exact(8)
+                .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+                .collect()
+        };
+        execute(device, &list);
+        let first = counts();
+        if host == Host::Vulkan {
+            let n = list_scope_counts(&list).expect("a list of ours");
+            // One scope for the first six draws, ended by the barrier; the
+            // queries continued past a scope's end (begun outside) end the
+            // scopes after it, as does query 0's second use; the first
+            // resolve finds none open.
+            assert_eq!(n.begun, 5, "{n:?}");
+            assert_eq!(n.ended_by(End::Barrier), 1, "{n:?}");
+            assert_eq!(n.ended_by(End::Targets), 1, "{n:?}");
+            assert_eq!(n.ended_by(End::Query), 3, "{n:?}");
+            assert_eq!(n.ended(), 5, "{n:?}");
+        }
+        // Run again, closed as it is: reset ahead of it again.
+        let q = queue(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+        let f = fence(device, 0);
+        // SAFETY: a closed list of the queue's type, on live objects.
+        unsafe {
+            q.ExecuteCommandLists(&[Some(list.cast().expect("a command list"))]);
+            q.Signal(&f, 1).expect("signalled");
+        }
+        wait(&f, 1);
+        let second = counts();
+        // A later list resolves what the first ended.
+        let (_alloc2, other) = d3d12_common::list(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+        // SAFETY: live objects.
+        unsafe { other.ResolveQueryData(&qh, occ, 4, 2, &later, 0) };
+        execute(device, &other);
+        let later: Vec<u64> = read(&later, 0, 16)
+            .chunks_exact(8)
+            .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        (first, second, later)
+    });
+    let Some((first, second, later)) = same("occlusion queries around draws", &results) else {
+        return;
+    };
+    // 0: its second use; 3: binary; 4 and 5: both draws; 6: none; then
+    // query 0's first use.
+    assert_eq!(first, [48, 16, 16, 1, 32, 32, 0, 0, 16]);
+    assert_eq!(second, first);
+    assert_eq!(later, [32, 32]);
+}
+
 /// A mesh shader drawing, for each group, the upper left half of a
 /// column a quarter of the target wide (the group's).
 const COLUMNS_MESH: &str = "
