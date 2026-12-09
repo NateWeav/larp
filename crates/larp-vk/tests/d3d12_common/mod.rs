@@ -75,6 +75,34 @@ pub fn on_vulkan_alone(body: impl FnOnce(ID3D12Device)) {
     );
 }
 
+/// [`on_vulkan_alone`] with the validation layer's synchronization
+/// checks on for the device's instance (`validate_sync`, read by the
+/// layer from its environment when an instance is made): a hazard between
+/// commands the body records fails it. Nothing else's device has them:
+/// the setting is taken back once the device is made, while every other
+/// body is held off.
+pub fn on_vulkan_alone_synced(body: impl FnOnce(ID3D12Device)) {
+    const SYNC: &str = "VK_KHRONOS_VALIDATION_VALIDATE_SYNC";
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: on Windows the environment is read and written under the
+    // system's lock and the standard library's, and no code of the test
+    // process keeps a pointer into it; making devices is serialised by
+    // `SERIAL`, held.
+    unsafe { std::env::set_var(SYNC, "true") };
+    let device = vulkan();
+    // SAFETY: as above.
+    unsafe { std::env::remove_var(SYNC) };
+    let Some(device) = device else { return };
+    let before = larp_vk::instance::validation_errors();
+    body(device);
+    assert_eq!(
+        larp_vk::instance::validation_errors(),
+        before,
+        "the vulkan validation layer reported errors:\n{}",
+        larp_vk::instance::validation_messages().join("\n")
+    );
+}
+
 /// The pipeline engine's choices the tests force: with
 /// `LARP_VK_TEST_DESCRIPTORS=classic`, descriptor sets in place of
 /// descriptor buffers (the path of a device without

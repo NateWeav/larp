@@ -1647,3 +1647,174 @@ fn a_texture_copied_onto_itself_keeps_every_texel() {
         assert!(rows == sent, "a copy onto itself changed the texture");
     });
 }
+
+/// Every subresource's rows of `t` (in `state`), read back after it moves
+/// to `COPY_SOURCE`.
+fn rows_of(
+    device: &ID3D12Device,
+    t: &ID3D12Resource,
+    desc: &D3D12_RESOURCE_DESC,
+    state: D3D12_RESOURCE_STATES,
+) -> Vec<u8> {
+    let f = footprints(device, desc);
+    let back = committed(
+        device,
+        D3D12_HEAP_TYPE_READBACK,
+        f.total,
+        D3D12_RESOURCE_STATE_COPY_DEST,
+    );
+    run_list(device, |l| {
+        if state != D3D12_RESOURCE_STATE_COPY_SOURCE {
+            transition(
+                l,
+                t,
+                D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                state,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            );
+        }
+        for i in 0..f.placed.len() {
+            copy_region(
+                l,
+                at_footprint(&back, f.placed[i]),
+                (0, 0, 0),
+                at_sub(t, i as u32),
+                None,
+            );
+        }
+    });
+    let got = read(&back, 0, f.total as usize);
+    let mut out = Vec::new();
+    for i in 0..f.placed.len() {
+        let fp = f.placed[i];
+        for z in 0..fp.Footprint.Depth as usize {
+            for r in 0..f.rows[i] as usize {
+                let at = fp.Offset as usize
+                    + (z * f.rows[i] as usize + r) * fp.Footprint.RowPitch as usize;
+                out.extend_from_slice(&got[at..at + f.row_bytes[i] as usize]);
+            }
+        }
+    }
+    out
+}
+
+/// The sizes of [`copies_through_a_buffer_in_one_list_keep_every_texel`]:
+/// small ones and ones of more bytes than a copy stages at once (a
+/// 1100x1000 plane of 4-byte texels is 4.2 MiB), larger after smaller
+/// and smaller after larger, and an array of six layers whose whole is
+/// larger but each layer not.
+const THROUGH_SIZES: [(u64, u32, u16); 5] = [
+    (24, 16, 1),
+    (1100, 1000, 1),
+    (40, 24, 1),
+    (520, 400, 6),
+    (1280, 1024, 1),
+];
+
+/// Copies through a buffer one after another in one list, as the title
+/// records several a list every frame (colour into depth, depth into
+/// colour, and the depth plane of a `D32_FLOAT_S8X24_UINT` texture into
+/// an `R32_TYPELESS` depth texture): whatever buffer they go through, and
+/// in however many pieces, every texel of each lands where it should.
+fn copies_through_a_buffer_in_one_list(device: &ID3D12Device) -> Vec<u8> {
+    let r32 = DXGI_FORMAT_R32_TYPELESS;
+    let mut sent = Vec::new();
+    let mut colours = Vec::new();
+    let mut stencilled = Vec::new();
+    for (w, h, layers) in THROUGH_SIZES {
+        let d = tex(T2, w, h, layers, 1, r32, NONE);
+        let t = texture(device, &d, D3D12_RESOURCE_STATE_COPY_DEST, None);
+        sent.push(round_trip(device, &t, &d));
+        colours.push((t, d));
+        let d = tex(T2, w, h, 1, 1, DXGI_FORMAT_R32G8X24_TYPELESS, DS);
+        let t = texture(device, &d, D3D12_RESOURCE_STATE_COPY_DEST, None);
+        let rows = round_trip(device, &t, &d);
+        // The depth plane's rows come first.
+        sent.push(rows[..w as usize * h as usize * 4].to_vec());
+        stencilled.push(t);
+    }
+    let made = |flags, layers| {
+        THROUGH_SIZES
+            .iter()
+            .map(|&(w, h, n)| {
+                let d = tex(T2, w, h, if layers { n } else { 1 }, 1, r32, flags);
+                (texture(device, &d, D3D12_RESOURCE_STATE_COPY_DEST, None), d)
+            })
+            .collect::<Vec<_>>()
+    };
+    let depths = made(DS, true);
+    let planes = made(DS, false);
+    let backs = made(NONE, true);
+    run_list(device, |l| {
+        // Colour into depth, and the depth planes into R32 depth, in turns.
+        for i in 0..THROUGH_SIZES.len() {
+            // SAFETY: an open list; both textures live and of one shape.
+            unsafe { l.CopyResource(&depths[i].0, &colours[i].0) };
+            copy_region(
+                l,
+                at_sub(&planes[i].0, 0),
+                (0, 0, 0),
+                at_sub(&stencilled[i], 0),
+                None,
+            );
+        }
+        for (t, _) in &depths {
+            transition(
+                l,
+                t,
+                D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            );
+        }
+        // Depth into colour, the other way round.
+        for i in (0..THROUGH_SIZES.len()).rev() {
+            // SAFETY: as above.
+            unsafe { l.CopyResource(&backs[i].0, &depths[i].0) };
+        }
+    });
+    let mut got = Vec::new();
+    for i in 0..THROUGH_SIZES.len() {
+        let back = rows_of(
+            device,
+            &backs[i].0,
+            &backs[i].1,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        );
+        assert!(
+            back == sent[2 * i],
+            "copy {i}: colour to depth and back changed texels"
+        );
+        let plane = rows_of(
+            device,
+            &planes[i].0,
+            &planes[i].1,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        );
+        assert!(
+            plane == sent[2 * i + 1],
+            "copy {i}: the depth plane changed on its way"
+        );
+        got.extend(back);
+        got.extend(plane);
+    }
+    got
+}
+
+/// [`copies_through_a_buffer_in_one_list`], against D3D12.
+#[test]
+fn copies_through_a_buffer_in_one_list_keep_every_texel() {
+    let results = run(|_, device| copies_through_a_buffer_in_one_list(device));
+    same_bytes("copies through a buffer in one list", &results);
+}
+
+/// [`copies_through_a_buffer_in_one_list`] with the validation layer's
+/// synchronization checks: the list's one scratch buffer, written and
+/// read by band after band and copy after copy, is never written while an
+/// earlier band or copy may still read or write it. On Vulkan alone.
+#[test]
+fn copies_through_a_buffer_in_one_list_have_no_hazard() {
+    on_vulkan_alone_synced(|device| {
+        copies_through_a_buffer_in_one_list(&device);
+    });
+}

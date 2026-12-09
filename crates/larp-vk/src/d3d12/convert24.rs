@@ -99,8 +99,10 @@ impl Converter {
 /// Scratch buffers are made in multiples of this.
 const SCRATCH_STEP: u64 = 64 << 10;
 /// The most bytes of scratch buffers [`ScratchPool`] keeps unused; one
-/// given back past it is freed.
-pub(crate) const SCRATCH_KEPT: u64 = 96 << 20;
+/// given back past it is freed. Copies between textures take at most
+/// [`crate::d3d12::texwork::SCRATCH_BAND`] a list, so this keeps a few
+/// lists' worth: what lists give back as others take.
+pub(crate) const SCRATCH_KEPT: u64 = 8 << 20;
 
 /// A scratch buffer and its memory, bound and addressed.
 pub(crate) struct Kept {
@@ -129,10 +131,10 @@ impl Kept {
 
 /// The scratch buffers no list holds any more and nothing submitted
 /// uses, for the next copy through one: copies between depth and colour
-/// textures come every frame from many lists, and a buffer made and freed
-/// for each costs an allocation of the card's memory on the recording
-/// thread and a free on the watcher (each some hundreds of microseconds,
-/// hundreds of them a second). At most [`SCRATCH_KEPT`] bytes are kept.
+/// textures come every frame from several lists, and a buffer made and
+/// freed for each costs an allocation of the card's memory on the
+/// recording thread and a free on the watcher (each some hundreds of
+/// microseconds). At most [`SCRATCH_KEPT`] bytes are kept.
 #[derive(Default)]
 pub struct ScratchPool {
     idle: std::sync::Mutex<Vec<Kept>>,
@@ -241,6 +243,11 @@ impl Scratch {
 
     pub(crate) fn buffer(&self) -> vk::Buffer {
         self.kept.as_ref().map_or(vk::Buffer::null(), |k| k.buffer)
+    }
+
+    /// The buffer's bytes.
+    pub(crate) fn size(&self) -> u64 {
+        self.kept.as_ref().map_or(0, Kept::size)
     }
 
     fn address(&self) -> u64 {
@@ -580,7 +587,26 @@ impl Words {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::Graphics::Direct3D12::ID3D12Device;
     use windows_core::Interface;
+
+    /// A device of this crate's, idle, or `None` (said) where none can be made.
+    fn idle_device() -> Option<ID3D12Device> {
+        let device = match crate::d3d12::create_device(&crate::d3d12::Options::default()) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("skipped: {e:#}");
+                return None;
+            }
+        };
+        let ours = device
+            .cast_object_ref::<crate::d3d12::device::Device>()
+            .expect("ours");
+        // Whatever the device's creation submitted has run: a buffer given
+        // back goes to the pool at once, not on the watcher.
+        ours.core.vk.wait_idle().expect("idle");
+        Some(device)
+    }
 
     /// A scratch buffer given back is taken again by the next copy of a
     /// size it holds (not more than twice its need), instead of memory
@@ -588,27 +614,18 @@ mod tests {
     /// given back are freed.
     #[test]
     fn scratch_buffers_given_back_are_reused_and_the_pool_is_bounded() {
-        let device = match crate::d3d12::create_device(&crate::d3d12::Options::default()) {
-            Ok(d) => d,
-            Err(e) => {
-                eprintln!("skipped: {e:#}");
-                return;
-            }
-        };
-        let ours = device
+        let Some(device) = idle_device() else { return };
+        let core = &device
             .cast_object_ref::<crate::d3d12::device::Device>()
-            .expect("ours");
-        let core = &ours.core;
-        // Whatever the device's creation submitted has run: a buffer given
-        // back goes to the pool at once, not on the watcher.
-        core.vk.wait_idle().expect("idle");
-        let six = 6 << 20;
-        let first = Scratch::new(core, six).expect("a scratch buffer");
+            .expect("ours")
+            .core;
+        let two = 2 << 20;
+        let first = Scratch::new(core, two).expect("a scratch buffer");
         let buffer = first.buffer();
         assert_ne!(buffer, vk::Buffer::null());
         drop(first);
         assert_eq!(core.scratch.held().1, 1);
-        let again = Scratch::new(core, six - 1000).expect("a scratch buffer");
+        let again = Scratch::new(core, two - 1000).expect("a scratch buffer");
         assert_eq!(
             again.buffer(),
             buffer,
@@ -618,20 +635,63 @@ mod tests {
         // One too small for a request is not taken, nor one more than
         // twice as large as it.
         drop(again);
-        let large = Scratch::new(core, six + 1).expect("a scratch buffer");
+        let large = Scratch::new(core, two + 1).expect("a scratch buffer");
         assert_ne!(large.buffer(), buffer);
-        let small = Scratch::new(core, 1 << 20).expect("a scratch buffer");
+        let small = Scratch::new(core, 512 << 10).expect("a scratch buffer");
         assert_ne!(small.buffer(), buffer);
         assert_eq!(core.scratch.held().1, 1);
         drop((large, small));
         // Past the bound, buffers given back are freed.
-        let many: Vec<Scratch> = (0..=SCRATCH_KEPT / six + 2)
-            .map(|_| Scratch::new(core, six).expect("a scratch buffer"))
+        let many: Vec<Scratch> = (0..=SCRATCH_KEPT / two + 2)
+            .map(|_| Scratch::new(core, two).expect("a scratch buffer"))
             .collect();
         drop(many);
         let (bytes, _) = core.scratch.held();
         assert!(bytes <= SCRATCH_KEPT, "{bytes} bytes kept");
-        assert!(bytes > SCRATCH_KEPT - six - (8 << 20), "{bytes} bytes kept");
+        assert!(bytes > SCRATCH_KEPT - two - (4 << 20), "{bytes} bytes kept");
+    }
+
+    /// A list's copies through a buffer take its one buffer again while it
+    /// is large enough (a smaller copy after a larger one too), a larger
+    /// one when it is not, in sizes of powers of two; the list keeps every
+    /// buffer it took until it is reset, which gives them all back.
+    #[test]
+    fn a_list_s_copies_take_its_one_scratch_buffer_again_while_it_is_large_enough() {
+        let Some(device) = idle_device() else { return };
+        let core = &device
+            .cast_object_ref::<crate::d3d12::device::Device>()
+            .expect("ours")
+            .core;
+        let mut t = crate::d3d12::texwork::Textures::default();
+        let mib: u64 = 1 << 20;
+        let (first, used) = t.scratch_for(core, 3 * mib / 4).expect("a scratch buffer");
+        assert!(!used);
+        let made = t.scratch[0].size();
+        assert!(
+            (mib..mib + mib / 4).contains(&made),
+            "made in a power of two: {made}"
+        );
+        for size in [mib / 2, mib, 1000] {
+            assert_eq!(
+                t.scratch_for(core, size),
+                Some((first, true)),
+                "{size} bytes"
+            );
+        }
+        let (second, used) = t.scratch_for(core, mib + 1).expect("a scratch buffer");
+        assert!(!used);
+        assert_ne!(second, first);
+        // The larger one is taken from now on; the first stays the list's.
+        assert_eq!(t.scratch_for(core, mib / 2), Some((second, true)));
+        assert_eq!(t.scratch.len(), 2);
+        assert_eq!(core.scratch.held(), (0, 0));
+        t.reset();
+        assert!(t.scratch.is_empty());
+        assert_eq!(core.scratch.held().1, 2, "both given back");
+        // The next recording starts afresh, from the pool.
+        let (again, used) = t.scratch_for(core, 3 * mib / 4).expect("a scratch buffer");
+        assert!(!used);
+        assert_eq!(again, first);
     }
 
     #[test]

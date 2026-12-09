@@ -25,8 +25,11 @@
 //!
 //! Copies between a depth and a colour texture of one texel size (D3D12
 //! copies between `R16_TYPELESS` or `R32_TYPELESS` made as depth and as
-//! colour) go through a scratch buffer: Vulkan copies images of one
-//! aspect kind only ([`Textures::scratch`] keeps the buffer).
+//! colour), and between two depth textures of two formats, go through a
+//! scratch buffer: Vulkan copies images of one aspect kind and depth
+//! images of one format only. A list's such copies take its one scratch
+//! buffer again ([`Textures::scratch_for`]), and a copy larger than
+//! [`SCRATCH_BAND`] goes through it in bands.
 //!
 //! What is not done: such copies of the `D24_UNORM_S8_UINT` stand-in or of
 //! texels of two sizes, and resolves of integer formats or of depth to
@@ -63,6 +66,9 @@ pub struct Textures {
     /// Buffers depth conversions go through, kept until the list is reset
     /// (a closed list may run again).
     pub(crate) scratch: Vec<crate::d3d12::convert24::Scratch>,
+    /// The one of `scratch` the next copy through a buffer takes again
+    /// ([`Textures::scratch_for`]).
+    reused: Option<usize>,
 }
 
 impl Textures {
@@ -71,6 +77,31 @@ impl Textures {
         self.tracker.clear();
         self.targets = Targets::default();
         self.scratch.clear();
+        self.reused = None;
+    }
+
+    /// A scratch buffer of at least `size` bytes for a copy through one,
+    /// and whether an earlier copy of this recording used it. The list's
+    /// copies take the one buffer again while it is large enough: its
+    /// commands run in order on one queue, and each copy begins with a
+    /// barrier after what came before in that buffer. Buffers are made in
+    /// sizes of powers of two (at most [`SCRATCH_BAND`] where the copy is
+    /// cut in bands), so that the pool's few sizes serve every list.
+    pub(crate) fn scratch_for(
+        &mut self,
+        core: &Arc<crate::d3d12::core::Core>,
+        size: u64,
+    ) -> Option<(vk::Buffer, bool)> {
+        if let Some(s) = self.reused.and_then(|i| self.scratch.get(i))
+            && s.size() >= size
+        {
+            return Some((s.buffer(), true));
+        }
+        let s = crate::d3d12::convert24::Scratch::new(core, size.next_power_of_two())?;
+        let buffer = s.buffer();
+        self.scratch.push(s);
+        self.reused = Some(self.scratch.len() - 1);
+        Some((buffer, false))
     }
 
     /// The list is closed: its summary for the submissions
@@ -830,7 +861,9 @@ impl List {
     /// [`Textures::copy_images`] between a depth and a colour texture, or
     /// two depth textures of two formats ([`through_buffer`]): each
     /// region from the source into a scratch buffer, packed, then from
-    /// there into the destination. The aspects' texels must be of one size
+    /// there into the destination, a band of at most [`SCRATCH_BAND`]
+    /// bytes at a time, in the list's one scratch buffer
+    /// ([`Textures::scratch_for`]). The aspects' texels must be of one size
     /// (a depth plane of 2 or 4 bytes and colour of as many), and the
     /// `D24_UNORM_S8_UINT` stand-in is refused: its depth is floats in the
     /// image and 24-bit integers in D3D12's bytes.
@@ -849,9 +882,7 @@ impl List {
             let plane = u32::from(aspect == vk::ImageAspectFlags::STENCIL);
             format::plane_bytes(i.dxgi, plane).map(|(bytes, _)| bytes)
         };
-        let mut to_buffer = Vec::with_capacity(regions.len());
-        let mut to_image = Vec::with_capacity(regions.len());
-        let mut size = 0u64;
+        let mut pieces = Vec::with_capacity(regions.len());
         for r in regions {
             let bytes = texel(src, r.src_subresource.aspect_mask);
             if bytes.is_none() || bytes != texel(dst, r.dst_subresource.aspect_mask) {
@@ -859,69 +890,68 @@ impl List {
                     "a copy between a depth and a colour texture of texels of two sizes",
                 );
             }
-            let e = r.extent;
-            let at = size.next_multiple_of(16);
-            size = at
-                + u64::from(e.width)
-                    * u64::from(e.height)
-                    * u64::from(e.depth)
-                    * u64::from(r.src_subresource.layer_count)
-                    * u64::from(bytes.unwrap_or(0));
-            to_buffer.push(
-                vk::BufferImageCopy::default()
-                    .buffer_offset(at)
-                    .image_subresource(r.src_subresource)
-                    .image_offset(r.src_offset)
-                    .image_extent(e),
-            );
-            to_image.push(
-                vk::BufferImageCopy::default()
-                    .buffer_offset(at)
-                    .image_subresource(r.dst_subresource)
-                    .image_offset(r.dst_offset)
-                    .image_extent(e),
-            );
+            split(r, u64::from(bytes.unwrap_or(0)), SCRATCH_BAND, &mut pieces);
         }
-        if size == 0 {
+        let bands = bands(&pieces, SCRATCH_BAND);
+        let Some(size) = bands.iter().flatten().map(|p| p.at + p.bytes).max() else {
             return;
-        }
-        let Some(scratch) = crate::d3d12::convert24::Scratch::new(&self.device.textures.core, size)
-        else {
-            return self
-                .fail_texture("no scratch buffer for a copy between a depth and a colour texture");
         };
-        self.with_textures(End::Copy, |device, command, _, t| {
+        let core = &self.device.textures.core;
+        let made = self.record_open(End::Copy, |o| {
+            let (device, command, t) = (o.device, o.command, &mut *o.textures);
+            let Some((scratch, used)) = t.scratch_for(core, size) else {
+                return false;
+            };
             let (sl, sb, sa) = t.tracker.ensure(src, sunits, Use::CopySource);
-            layout::record_moves(device, command, src, &sb);
-            // SAFETY: recording; the image and the scratch buffer are live,
-            // the regions inside both (clamped by the caller; the buffer
-            // sized for them), the image in `sl`.
-            unsafe {
-                device.cmd_copy_image_to_buffer(command, src.raw, sl, scratch.buffer(), &to_buffer)
-            };
-            layout::record_moves(device, command, src, &sa);
-            let written = [vk::MemoryBarrier2::default()
-                .src_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
-                .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-                .dst_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
-                .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)];
-            // SAFETY: recording.
-            unsafe {
-                device.cmd_pipeline_barrier2(
-                    command,
-                    &vk::DependencyInfo::default().memory_barriers(&written),
-                )
-            };
             let (dl, db, da) = t.tracker.ensure(dst, dunits, Use::CopyDest);
+            layout::record_moves(device, command, src, &sb);
             layout::record_moves(device, command, dst, &db);
-            // SAFETY: as above, from the scratch buffer into `dst` in `dl`.
-            unsafe {
-                device.cmd_copy_buffer_to_image(command, scratch.buffer(), dst.raw, dl, &to_image)
+            let barrier = |dst_access: vk::AccessFlags2| {
+                let b = [vk::MemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
+                    .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
+                    .dst_access_mask(dst_access)];
+                // SAFETY: recording.
+                unsafe {
+                    device.cmd_pipeline_barrier2(
+                        command,
+                        &vk::DependencyInfo::default().memory_barriers(&b),
+                    )
+                };
             };
+            for (i, band) in bands.iter().enumerate() {
+                if i > 0 || used {
+                    // The buffer was written and read by an earlier band or
+                    // copy of this list: those reads and writes are over
+                    // before this band writes it.
+                    barrier(vk::AccessFlags2::TRANSFER_WRITE);
+                }
+                let (to_buffer, to_image): (Vec<_>, Vec<_>) = band
+                    .iter()
+                    .map(|p| (p.region(p.src), p.region(p.dst)))
+                    .unzip();
+                // SAFETY: recording; both images and the scratch buffer are
+                // live, the regions inside the images (clamped by the
+                // caller) and the buffer (sized for the largest band), the
+                // images in `sl` and `dl`.
+                unsafe {
+                    device.cmd_copy_image_to_buffer(command, src.raw, sl, scratch, &to_buffer)
+                };
+                barrier(vk::AccessFlags2::TRANSFER_READ);
+                // SAFETY: as above, from the scratch buffer into `dst`.
+                unsafe {
+                    device.cmd_copy_buffer_to_image(command, scratch, dst.raw, dl, &to_image)
+                };
+            }
+            layout::record_moves(device, command, src, &sa);
             layout::record_moves(device, command, dst, &da);
             t.tracker.wrote(dst, dunits, &da);
-            t.scratch.push(scratch);
+            true
         });
+        if made == Some(false) {
+            self.fail_texture("no scratch buffer for a copy between a depth and a colour texture");
+        }
     }
 
     /// `CopyResource` of two textures: every subresource.
@@ -1572,6 +1602,121 @@ fn through_buffer(dst: &Image, src: &Image) -> bool {
         || (dst.is_depth() && dst.format != src.format && !dst.stand_in && !src.stand_in)
 }
 
+/// The most bytes a copy through a buffer stages at once: a larger one
+/// goes in bands of whole rows through one buffer of at most this size,
+/// so a list holds no more than this for such copies however large they
+/// are (the title copies a 2560x1440 depth plane every frame, 14 MiB).
+/// Lists keep their buffers until they are reset, two or three frames
+/// later, so what a frame's lists hold is held about thrice: with bands of
+/// 2 MiB the title's copies held 24-38 MiB, of 4 MiB 49-67 MiB, with the
+/// same frame times.
+pub(crate) const SCRATCH_BAND: u64 = 2 << 20;
+
+/// One side of a piece of a copy: the subresource and where in it.
+#[derive(Clone, Copy)]
+struct Side {
+    subresource: vk::ImageSubresourceLayers,
+    offset: vk::Offset3D,
+}
+
+/// A piece of a copy through a buffer, at `at` in the buffer.
+#[derive(Clone, Copy)]
+struct Piece {
+    src: Side,
+    dst: Side,
+    extent: vk::Extent3D,
+    bytes: u64,
+    at: u64,
+}
+
+impl Piece {
+    /// Its texels between `side` and the buffer, packed.
+    fn region(&self, side: Side) -> vk::BufferImageCopy {
+        vk::BufferImageCopy::default()
+            .buffer_offset(self.at)
+            .image_subresource(side.subresource)
+            .image_offset(side.offset)
+            .image_extent(self.extent)
+    }
+}
+
+/// Cuts `r`, of texels of `texel` bytes, into pieces of at most `band`
+/// bytes where it is larger: a layer or slice each, or rows of one.
+fn split(r: &vk::ImageCopy, texel: u64, band: u64, out: &mut Vec<Piece>) {
+    let e = r.extent;
+    let layers = r.src_subresource.layer_count;
+    let row = u64::from(e.width) * texel;
+    let slice = row * u64::from(e.height);
+    let whole = slice * u64::from(e.depth) * u64::from(layers);
+    let side = |s: vk::ImageSubresourceLayers, o: vk::Offset3D| Side {
+        subresource: s,
+        offset: o,
+    };
+    if whole <= band {
+        out.push(Piece {
+            src: side(r.src_subresource, r.src_offset),
+            dst: side(r.dst_subresource, r.dst_offset),
+            extent: e,
+            bytes: whole,
+            at: 0,
+        });
+        return;
+    }
+    // At least a row a piece, however wide.
+    let rows = (band / row.max(1)).clamp(1, u64::from(e.height)) as u32;
+    for layer in 0..layers {
+        let one = |mut s: vk::ImageSubresourceLayers| {
+            s.base_array_layer += layer;
+            s.layer_count = 1;
+            s
+        };
+        for z in 0..e.depth {
+            let mut y = 0;
+            while y < e.height {
+                let n = rows.min(e.height - y);
+                let at = |o: vk::Offset3D| vk::Offset3D {
+                    x: o.x,
+                    y: o.y + y as i32,
+                    z: o.z + z as i32,
+                };
+                out.push(Piece {
+                    src: side(one(r.src_subresource), at(r.src_offset)),
+                    dst: side(one(r.dst_subresource), at(r.dst_offset)),
+                    extent: vk::Extent3D {
+                        width: e.width,
+                        height: n,
+                        depth: 1,
+                    },
+                    bytes: row * u64::from(n),
+                    at: 0,
+                });
+                y += n;
+            }
+        }
+    }
+}
+
+/// `pieces` laid out in bands of at most `band` bytes (a piece larger than
+/// that alone in its own), each piece on 16 bytes in its band.
+fn bands(pieces: &[Piece], band: u64) -> Vec<Vec<Piece>> {
+    let mut out: Vec<Vec<Piece>> = Vec::new();
+    let mut end = 0u64;
+    for p in pieces.iter().filter(|p| p.bytes > 0) {
+        let at = end.next_multiple_of(16);
+        match out.last_mut() {
+            Some(b) if at + p.bytes <= band => {
+                b.push(Piece { at, ..*p });
+                end = at + p.bytes;
+            }
+            _ => {
+                out.push(vec![Piece { at: 0, ..*p }]);
+                end = p.bytes;
+            }
+        }
+    }
+    out
+}
+
 /// A region that copies a subresource's texels onto themselves.
 fn onto_itself(r: &vk::ImageCopy) -> bool {
     let (s, d) = (&r.src_subresource, &r.dst_subresource);
@@ -1622,4 +1767,127 @@ fn clear_rects(t: &Target, n: u32, rects: *const RECT) -> Vec<vk::ClearRect> {
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn copy(width: u32, height: u32, depth: u32, layers: u32) -> vk::ImageCopy {
+        let sub = vk::ImageSubresourceLayers {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            mip_level: 0,
+            base_array_layer: 2,
+            layer_count: layers,
+        };
+        vk::ImageCopy {
+            src_subresource: sub,
+            src_offset: vk::Offset3D { x: 3, y: 5, z: 0 },
+            dst_subresource: vk::ImageSubresourceLayers {
+                aspect_mask: vk::ImageAspectFlags::DEPTH,
+                base_array_layer: 0,
+                ..sub
+            },
+            dst_offset: vk::Offset3D { x: 0, y: 7, z: 1 },
+            extent: vk::Extent3D {
+                width,
+                height,
+                depth,
+            },
+        }
+    }
+
+    /// Every texel of each copy, as (layer, x, y, z) of the source and the
+    /// destination, once.
+    fn texels(pieces: &[Piece]) -> Vec<[i32; 8]> {
+        let mut out = Vec::new();
+        for p in pieces {
+            for l in 0..p.src.subresource.layer_count as i32 {
+                for z in 0..p.extent.depth as i32 {
+                    for y in 0..p.extent.height as i32 {
+                        for x in 0..p.extent.width as i32 {
+                            let (s, d) = (&p.src, &p.dst);
+                            out.push([
+                                s.subresource.base_array_layer as i32 + l,
+                                s.offset.x + x,
+                                s.offset.y + y,
+                                s.offset.z + z,
+                                d.subresource.base_array_layer as i32 + l,
+                                d.offset.x + x,
+                                d.offset.y + y,
+                                d.offset.z + z,
+                            ]);
+                        }
+                    }
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// A copy of more bytes than a band is cut into pieces of whole rows
+    /// that together cover each of its texels once, each where it was, and
+    /// the bands they are laid in hold at most a band's bytes, each piece
+    /// on 16 bytes and none overlapping another of its band.
+    #[test]
+    fn copies_are_cut_into_bands_that_cover_every_texel_once() {
+        let band = 4096;
+        for (r, texel) in [
+            (copy(10, 10, 1, 1), 4),  // whole
+            (copy(100, 30, 1, 1), 4), // rows
+            (copy(20, 20, 1, 6), 2),  // layers
+            (copy(16, 16, 5, 1), 4),  // slices
+            (copy(2000, 3, 1, 1), 4), // a row larger than a band
+        ] {
+            let mut pieces = Vec::new();
+            split(&r, texel, band, &mut pieces);
+            let whole = [
+                r.extent.width,
+                r.extent.height,
+                r.extent.depth,
+                r.src_subresource.layer_count,
+            ]
+            .iter()
+            .map(|&n| u64::from(n))
+            .product::<u64>()
+                * texel;
+            assert_eq!(pieces.iter().map(|p| p.bytes).sum::<u64>(), whole);
+            assert_eq!(
+                texels(&pieces),
+                texels(&[Piece {
+                    src: Side {
+                        subresource: r.src_subresource,
+                        offset: r.src_offset
+                    },
+                    dst: Side {
+                        subresource: r.dst_subresource,
+                        offset: r.dst_offset
+                    },
+                    extent: r.extent,
+                    bytes: whole,
+                    at: 0,
+                }])
+            );
+            let laid = bands(&pieces, band);
+            assert_eq!(laid.iter().map(Vec::len).sum::<usize>(), pieces.len());
+            for b in &laid {
+                let wide = b.len() == 1 && b[0].bytes > band;
+                for (i, p) in b.iter().enumerate() {
+                    assert!(p.at.is_multiple_of(16));
+                    assert!(
+                        wide || p.at + p.bytes <= band,
+                        "{} past the band",
+                        p.at + p.bytes
+                    );
+                    if let Some(next) = b.get(i + 1) {
+                        assert!(p.at + p.bytes <= next.at);
+                    }
+                }
+            }
+            if whole <= band {
+                assert_eq!(laid.len(), 1);
+            }
+        }
+    }
 }
