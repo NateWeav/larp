@@ -3339,7 +3339,7 @@ fn occlusion_queries_around_draws_keep_the_scope_and_count_across_its_ends() {
             device.CreateQueryHeap(
                 &D3D12_QUERY_HEAP_DESC {
                     Type: D3D12_QUERY_HEAP_TYPE_OCCLUSION,
-                    Count: 8,
+                    Count: 9,
                     NodeMask: 0,
                 },
                 &mut made,
@@ -3414,12 +3414,42 @@ fn occlusion_queries_around_draws_keep_the_scope_and_count_across_its_ends() {
             // No draw at all.
             list.BeginQuery(&qh, occ, 6);
             list.EndQuery(&qh, occ, 6);
+            // A binary query whose scope ends between its draws: the two
+            // parts added, then said as one.
+            let binary = D3D12_QUERY_TYPE_BINARY_OCCLUSION;
+            let there_and_back = || {
+                barrier(
+                    &list,
+                    &t,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                );
+                barrier(
+                    &list,
+                    &t,
+                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                );
+            };
+            list.BeginQuery(&qh, binary, 7);
+            list.DrawInstanced(6, 1, 0, 0);
+            there_and_back();
+            list.DrawInstanced(6, 1, 0, 0);
+            list.EndQuery(&qh, binary, 7);
+            // A query whose scope ends after its draw, ended with no draw
+            // more.
+            list.BeginQuery(&qh, occ, 8);
+            list.DrawInstanced(6, 1, 0, 0);
+            there_and_back();
+            list.EndQuery(&qh, occ, 8);
             list.ResolveQueryData(&qh, occ, 0, 3, &results, 0);
-            list.ResolveQueryData(&qh, D3D12_QUERY_TYPE_BINARY_OCCLUSION, 3, 1, &results, 24);
+            list.ResolveQueryData(&qh, binary, 3, 1, &results, 24);
             list.ResolveQueryData(&qh, occ, 4, 3, &results, 32);
+            list.ResolveQueryData(&qh, binary, 7, 1, &results, 56);
+            list.ResolveQueryData(&qh, occ, 8, 1, &results, 72);
         }
         let counts = || -> Vec<u64> {
-            read(&results, 0, 72)
+            read(&results, 0, 80)
                 .chunks_exact(8)
                 .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
                 .collect()
@@ -3432,12 +3462,29 @@ fn occlusion_queries_around_draws_keep_the_scope_and_count_across_its_ends() {
             // queries continued past a scope's end (begun outside) end the
             // scopes after it, as does query 0's second use; the first
             // resolve finds none open.
-            assert_eq!(n.begun, 5, "{n:?}");
-            assert_eq!(n.ended_by(End::Barrier), 1, "{n:?}");
+            // Then query 7: a scope the barrier ends and one its end ends;
+            // query 8: a scope the barrier ends, its end finding none.
+            assert_eq!(n.begun, 8, "{n:?}");
+            assert_eq!(n.ended_by(End::Barrier), 3, "{n:?}");
             assert_eq!(n.ended_by(End::Targets), 1, "{n:?}");
-            assert_eq!(n.ended_by(End::Query), 3, "{n:?}");
-            assert_eq!(n.ended(), 5, "{n:?}");
+            assert_eq!(n.ended_by(End::Query), 4, "{n:?}");
+            assert_eq!(n.ended(), 8, "{n:?}");
         }
+        // Every query used with no draw and resolved: the counts the heap
+        // keeps are zeros, so those after the second run are that run's
+        // and not what the first left.
+        let (_alloc0, zeros) = d3d12_common::list(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+        // SAFETY: live objects.
+        unsafe {
+            for q in 0..9 {
+                zeros.BeginQuery(&qh, occ, q);
+                zeros.EndQuery(&qh, occ, q);
+            }
+            zeros.ResolveQueryData(&qh, occ, 0, 9, &results, 0);
+            zeros.ResolveQueryData(&qh, occ, 8, 1, &results, 72);
+        }
+        execute(device, &zeros);
+        let between = counts();
         // Run again, closed as it is: reset ahead of it again.
         let q = queue(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
         let f = fence(device, 0);
@@ -3457,14 +3504,17 @@ fn occlusion_queries_around_draws_keep_the_scope_and_count_across_its_ends() {
             .chunks_exact(8)
             .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
             .collect();
-        (first, second, later)
+        (first, between, second, later)
     });
-    let Some((first, second, later)) = same("occlusion queries around draws", &results) else {
+    let Some((first, between, second, later)) =
+        same("occlusion queries around draws", &results)
+    else {
         return;
     };
-    // 0: its second use; 3: binary; 4 and 5: both draws; 6: none; then
-    // query 0's first use.
-    assert_eq!(first, [48, 16, 16, 1, 32, 32, 0, 0, 16]);
+    // 0: its second use; 3: binary; 4 and 5: both draws; 6: none; 7:
+    // binary, both draws; query 0's first use; 8: its one draw.
+    assert_eq!(first, [48, 16, 16, 1, 32, 32, 0, 1, 16, 16]);
+    assert_eq!(between, [0; 10]);
     assert_eq!(second, first);
     assert_eq!(later, [32, 32]);
 }
