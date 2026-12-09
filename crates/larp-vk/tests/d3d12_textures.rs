@@ -1603,3 +1603,47 @@ fn the_depth_plane_of_a_d32s8_texture_copies_into_an_r32_depth_texture() {
     });
     same_bytes("depth plane into R32", &results);
 }
+
+/// `CopyResource` of a texture onto itself (the title's depth buffer, as
+/// the layer forwards it in play) changes no texel. Vulkan forbids that
+/// copy as such (source and destination overlapping, one subresource in
+/// two layouts at once), so it records nothing. On Vulkan alone: D3D12's
+/// debug layer refuses the call.
+#[test]
+fn a_texture_copied_onto_itself_keeps_every_texel() {
+    let desc = tex(T2, 40, 24, 1, 1, DXGI_FORMAT_D32_FLOAT_S8X24_UINT, DS);
+    on_vulkan_alone(|device| {
+        let t = texture(&device, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None);
+        let sent = round_trip(&device, &t, &desc);
+        let f = footprints(&device, &desc);
+        let back = committed(
+            &device,
+            D3D12_HEAP_TYPE_READBACK,
+            f.total,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        );
+        run_list(&device, |l| {
+            // SAFETY: an open list; the texture is live.
+            unsafe { l.CopyResource(&t, &t) };
+            for i in 0..f.placed.len() {
+                copy_region(
+                    l,
+                    at_footprint(&back, f.placed[i]),
+                    (0, 0, 0),
+                    at_sub(&t, i as u32),
+                    None,
+                );
+            }
+        });
+        let got = read(&back, 0, f.total as usize);
+        let mut rows = Vec::new();
+        for i in 0..f.placed.len() {
+            let fp = f.placed[i];
+            for r in 0..f.rows[i] as usize {
+                let at = fp.Offset as usize + r * fp.Footprint.RowPitch as usize;
+                rows.extend_from_slice(&got[at..at + f.row_bytes[i] as usize]);
+            }
+        }
+        assert!(rows == sent, "a copy onto itself changed the texture");
+    });
+}

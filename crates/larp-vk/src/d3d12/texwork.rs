@@ -796,6 +796,13 @@ impl List {
             return self.copy_images_through_buffer(dst, dunits, src, sunits, regions);
         }
         let same = Arc::ptr_eq(dst, src);
+        if same && regions.iter().all(onto_itself) {
+            // Every texel copied onto itself: nothing changes. Vulkan
+            // forbids it as recorded (a source overlapping its
+            // destination, VUID-vkCmdCopyImage-pRegions-00124, in two
+            // layouts at once, VUID-vkCmdCopyImage-srcImage-09460).
+            return;
+        }
         self.with_textures(End::Copy, |device, command, _, t| {
             let (sl, sb, sa) = t.tracker.ensure(src, sunits, Use::CopySource);
             let (dl, db, da) = t.tracker.ensure(dst, dunits, Use::CopyDest);
@@ -1563,6 +1570,17 @@ impl List {
 fn through_buffer(dst: &Image, src: &Image) -> bool {
     dst.is_depth() != src.is_depth()
         || (dst.is_depth() && dst.format != src.format && !dst.stand_in && !src.stand_in)
+}
+
+/// A region that copies a subresource's texels onto themselves.
+fn onto_itself(r: &vk::ImageCopy) -> bool {
+    let (s, d) = (&r.src_subresource, &r.dst_subresource);
+    s.aspect_mask == d.aspect_mask
+        && s.mip_level == d.mip_level
+        && s.base_array_layer == d.base_array_layer
+        && s.layer_count == d.layer_count
+        && (r.src_offset.x, r.src_offset.y, r.src_offset.z)
+            == (r.dst_offset.x, r.dst_offset.y, r.dst_offset.z)
 }
 
 /// The whole of a target's area.
