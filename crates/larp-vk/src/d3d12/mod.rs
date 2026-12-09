@@ -128,6 +128,11 @@ pub struct Options {
     /// ([`crate::Caps::address_binding_report`]), and the report names no
     /// resource at a faulting address.
     pub breadcrumbs: crumbs::Level,
+    /// Where the driver makes something once per device at its first
+    /// present (AMD's), make it while the application starts, on threads
+    /// of ours, and let presents show nothing until it is made rather than
+    /// wait for it ([`swapchain::warm_presentation`]).
+    pub warm_presentation: bool,
 }
 
 /// A D3D12 device on Vulkan: the instance, the adapter, the Vulkan device
@@ -165,8 +170,15 @@ pub fn create_device_with(
     if options.breadcrumbs == crumbs::Level::Off {
         adapter.caps.address_binding_report = false;
     }
+    let warm = options.warm_presentation && swapchain::warms_presentation(&adapter);
+    // The driver's D3D12 side loads while the Vulkan device is made.
+    let loading = warm.then(|| swapchain::load_d3d12_driver(adapter.luid));
     let vk = crate::Device::with_requirements(instance, adapter, &options.requirements)?;
     let core = core::Core::new(vk, options, engine)?;
     let device: ID3D12Device14 = device::Device::new(core).into_com().into_interface();
-    Ok(device.cast()?)
+    let device: ID3D12Device = device.cast()?;
+    if let Some(loading) = loading {
+        swapchain::warm_presentation(&device, loading);
+    }
+    Ok(device)
 }

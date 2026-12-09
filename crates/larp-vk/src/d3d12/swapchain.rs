@@ -215,6 +215,9 @@ pub struct SwapChain {
     /// Made with `DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING`: presents may name
     /// it, and resizes must keep it.
     tearing: bool,
+    /// [`warm_presentation`]'s: presented while the device's first present
+    /// is being made ahead, which the device's other swap chains are not.
+    warm_up: bool,
     state: Mutex<State>,
 }
 
@@ -1071,6 +1074,17 @@ pub fn create_swap_chain(
     hwnd: HWND,
     desc: &DXGI_SWAP_CHAIN_DESC1,
 ) -> windows_core::Result<IDXGISwapChain3> {
+    make_swap_chain(queue, hwnd, desc, false)
+}
+
+/// [`create_swap_chain`]; `warm_up`: [`warm_presentation`]'s own, whose
+/// presents are made while the device's others show nothing.
+fn make_swap_chain(
+    queue: &ID3D12CommandQueue,
+    hwnd: HWND,
+    desc: &DXGI_SWAP_CHAIN_DESC1,
+    warm_up: bool,
+) -> windows_core::Result<IDXGISwapChain3> {
     let queue = queue.cast_object::<Queue>().map_err(|_| E_INVALIDARG)?;
     // SAFETY: any window handle.
     if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
@@ -1099,6 +1113,7 @@ pub fn create_swap_chain(
         queue,
         hwnd,
         tearing,
+        warm_up,
         state: Mutex::new(State {
             desc,
             buffers,
@@ -1118,6 +1133,192 @@ pub fn create_swap_chain(
     );
     let made: IDXGISwapChain4 = chain.into_com().into_interface();
     made.cast()
+}
+
+/// Whether `adapter`'s driver does, at a device's first present, work
+/// worth doing ahead ([`warm_presentation`]): AMD's Windows driver.
+pub(crate) fn warms_presentation(adapter: &crate::Adapter) -> bool {
+    adapter.identity.driver_id == vk::DriverId::AMD_PROPRIETARY.as_raw()
+}
+
+/// Loads, on a thread of its own, the D3D12 driver of the adapter of
+/// `luid` (DXGI's numbering): makes a D3D12 device on it and lets it go.
+/// The Vulkan driver loads that driver at the first present
+/// ([`warm_presentation`]); begun before the Vulkan device is made, the
+/// loading (seconds with the system's file cache cold) runs beside it.
+pub(crate) fn load_d3d12_driver(luid: Option<[u8; 8]>) -> Option<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("larp-vk-d3d12-driver-load".into())
+        .spawn(move || {
+            let t = std::time::Instant::now();
+            // SAFETY: plain object creation; the device is let go at once.
+            let made = unsafe {
+                let factory: IDXGIFactory4 = match CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) {
+                    Ok(f) => f,
+                    Err(_) => return,
+                };
+                let adapter: Option<IDXGIAdapter1> = luid.and_then(|l| {
+                    factory
+                        .EnumAdapterByLuid(windows::Win32::Foundation::LUID {
+                            LowPart: u32::from_le_bytes([l[0], l[1], l[2], l[3]]),
+                            HighPart: i32::from_le_bytes([l[4], l[5], l[6], l[7]]),
+                        })
+                        .ok()
+                });
+                let level = windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+                let mut device: Option<ID3D12Device> = None;
+                match &adapter {
+                    Some(a) => D3D12CreateDevice(a, level, &mut device),
+                    None => D3D12CreateDevice(None, level, &mut device),
+                }
+            };
+            tracing::debug!(
+                ms = t.elapsed().as_millis() as u64,
+                made = made.is_ok(),
+                "d3d12 on vulkan: the card's D3D12 driver loaded"
+            );
+        })
+        .ok()
+}
+
+/// The devices ([`Core`]s, by address) whose first present is being made
+/// ahead ([`warm_presentation`]).
+static WARMING: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+fn warming(core: &Arc<Core>) -> bool {
+    WARMING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&(Arc::as_ptr(core) as usize))
+}
+
+/// Makes the device's first present on a thread of its own, to a small
+/// window of its own that is never shown, once `loading`
+/// ([`load_d3d12_driver`]) is done; until then a present to any other
+/// swap chain of the device shows nothing and returns at once, as one to
+/// a minimised window ([`SwapChain::present`]).
+///
+/// AMD's Windows driver makes a D3D12 device of its own inside the first
+/// `vkQueuePresentKHR` of a Vulkan device (`IcdPresentBuffers` calling
+/// `D3D12CreateDevice`, which loads and sets up the card's D3D12 driver):
+/// about 100 ms in a small program, 7 s in a title's start with the
+/// system's file cache cold (measured). An application presents from the
+/// thread that owns its window: that window answered no message for those
+/// seconds, and Windows covered it with its white "not responding" ghost
+/// until the present returned. Later swapchains' first presents take about
+/// 10 ms, so the once-per-device part is all made here.
+pub(crate) fn warm_presentation(device: &ID3D12Device, loading: Option<std::thread::JoinHandle<()>>) {
+    // SAFETY: plain object creation on a live device.
+    let queue: windows_core::Result<ID3D12CommandQueue> = unsafe {
+        device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+            Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+            ..Default::default()
+        })
+    };
+    let Ok(queue) = queue else { return };
+    let Ok(ours) = queue.cast_object::<Queue>() else { return };
+    let key = Arc::as_ptr(&ours.device.core) as usize;
+    drop(ours);
+    WARMING.lock().unwrap_or_else(|e| e.into_inner()).push(key);
+    let done = move || {
+        WARMING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|&k| k != key)
+    };
+    let spawned = std::thread::Builder::new()
+        .name("larp-vk-present-warm-up".into())
+        .spawn(move || {
+            let t = std::time::Instant::now();
+            if let Some(loading) = loading {
+                let _ = loading.join();
+            }
+            let loaded = t.elapsed();
+            match present_once_unseen(&queue) {
+                Ok(()) => tracing::info!(
+                    loading_ms = loaded.as_millis() as u64,
+                    ms = t.elapsed().as_millis() as u64,
+                    "d3d12 on vulkan: the driver's first present made ahead, to a window never shown"
+                ),
+                Err(e) => tracing::info!(error = %e, "d3d12 on vulkan: no present made ahead"),
+            }
+            drop(queue);
+            done();
+        });
+    if let Err(e) = spawned {
+        WARMING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|&k| k != key);
+        tracing::info!(error = %e, "d3d12 on vulkan: no thread for a present made ahead");
+    }
+}
+
+/// [`warm_presentation`]'s present: an 8 by 8 swap chain on `queue`, for
+/// a pop-up tool window of this thread that is never shown (nothing on the
+/// screen or the task bar), presented once.
+fn present_once_unseen(queue: &ID3D12CommandQueue) -> windows_core::Result<()> {
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, WNDCLASSW, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_POPUP,
+    };
+    unsafe extern "system" fn proc(
+        h: HWND,
+        m: u32,
+        w: windows::Win32::Foundation::WPARAM,
+        l: windows::Win32::Foundation::LPARAM,
+    ) -> windows::Win32::Foundation::LRESULT {
+        // SAFETY: the system's own handling of a message to our window.
+        unsafe { DefWindowProcW(h, m, w, l) }
+    }
+    let class = windows_core::w!("larp-vk present warm-up");
+    // SAFETY: plain window creation on this thread; the window is
+    // destroyed below on the same thread.
+    let hwnd = unsafe {
+        let module = GetModuleHandleW(None)?;
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(proc),
+            hInstance: module.into(),
+            lpszClassName: class,
+            ..Default::default()
+        };
+        // A second registration fails harmlessly; the class is the same.
+        RegisterClassW(&wc);
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            class,
+            class,
+            WS_POPUP,
+            0,
+            0,
+            8,
+            8,
+            None,
+            None,
+            Some(module.into()),
+            None,
+        )?
+    };
+    let desc = DXGI_SWAP_CHAIN_DESC1 {
+        Width: 8,
+        Height: 8,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+        BufferCount: 2,
+        SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+        ..Default::default()
+    };
+    let presented = make_swap_chain(queue, hwnd, &desc, true)
+        // SAFETY: a live swap chain of ours.
+        .and_then(|chain| unsafe { chain.Present(0, DXGI_PRESENT(0)) }.ok());
+    // SAFETY: the window this thread made; the swap chain is gone (its
+    // release waited for its queue).
+    unsafe {
+        let _ = DestroyWindow(hwnd);
+    }
+    presented
 }
 
 impl SwapChain {
@@ -1182,6 +1383,17 @@ impl SwapChain {
             _ => Mode::Vsync,
         };
         let shown = if minimised(self.hwnd) {
+            Ok(Shown::Nothing)
+        } else if !self.warm_up && warming(core) {
+            // Not waited for on the application's thread, which owns its
+            // window ([`warm_presentation`]).
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::info!(
+                    "d3d12 on vulkan: presents show nothing until the driver's first present, made ahead, \
+                     is done (said once)"
+                )
+            });
             Ok(Shown::Nothing)
         } else {
             let State {

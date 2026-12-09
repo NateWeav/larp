@@ -3460,6 +3460,8 @@ fn create_vulkan_device() -> windows::core::Result<ID3D12Device> {
             capture,
             requirements: larp_vk::vendor::amd::all(),
             breadcrumbs: vk_breadcrumbs(),
+            // The title's window answers while the driver's first present is made.
+            warm_presentation: true,
         };
         let device = match larp_vk::d3d12::create_device(&options) {
             Ok(device) => device,

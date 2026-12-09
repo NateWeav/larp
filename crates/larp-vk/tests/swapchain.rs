@@ -1086,3 +1086,53 @@ fn a_queue_that_is_not_ours_is_refused_and_a_swap_chain_answers_for_its_window()
         }
     });
 }
+
+/// Where the driver makes something once per device at its first present
+/// (AMD's makes a D3D12 device of its own, seconds with a cold file cache),
+/// that present is made ahead on a thread of ours: a present that comes
+/// meanwhile returns at once, shows nothing and turns the index (as one to
+/// a minimised window), so the thread that owns the window never waits for
+/// it; presents after it show again.
+#[test]
+fn presents_while_the_first_one_is_made_ahead_return_at_once_and_show_nothing() {
+    let _serial = SERIAL_WARM.lock().unwrap_or_else(|e| e.into_inner());
+    let options = larp_vk::d3d12::Options {
+        warm_presentation: true,
+        ..Default::default()
+    };
+    let device = match larp_vk::d3d12::create_device(&options) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("skipped on vulkan: {e:#}");
+            return;
+        }
+    };
+    let amd = larp_vk::vendor::vulkan_device(&device).is_some_and(|vk| {
+        vk.adapter.identity.driver_id == vk::DriverId::AMD_PROPRIETARY.as_raw()
+    });
+    let Some(window) = Window::new(64, 48) else { return };
+    let q = queue(&device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+    let sc = swap_chain(Host::Vulkan, &q, &window, &desc(64, 48, DXGI_FORMAT_B8G8R8A8_UNORM, 2));
+    let began = std::time::Instant::now();
+    let (hr, index) = present(&sc, 1, DXGI_PRESENT(0));
+    let took = began.elapsed();
+    assert_eq!((hr, index), (0, 1), "the present answers S_OK and turns the index");
+    if amd {
+        assert_eq!(
+            presentation(&sc).swapchain,
+            vk::SwapchainKHR::null(),
+            "nothing was shown while the first present was made ahead (took {took:?})"
+        );
+    }
+    // Shown once the present made ahead is done.
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while presentation(&sc).swapchain == vk::SwapchainKHR::null() {
+        assert!(std::time::Instant::now() < until, "presents never showed");
+        pump();
+        assert_eq!(present(&sc, 1, DXGI_PRESENT(0)).0, 0);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+/// Devices made here outside `d3d12_common`'s lock, one at a time.
+static SERIAL_WARM: std::sync::Mutex<()> = std::sync::Mutex::new(());
