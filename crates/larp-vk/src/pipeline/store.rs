@@ -26,8 +26,13 @@
 //!   fed by a channel, to a temporary name and renamed when whole: a file
 //!   under an entry's name is always whole. What is queued is served from
 //!   memory until it is written.
+//! - Whether an entry is kept ([`Store::has`]) is answered from the names
+//!   the folder held when first asked, listed once, and those written
+//!   since: the warm-up asks it of every pipeline the title ever created
+//!   (some 86,000, two parts each), and a look at the disk for each was
+//!   most of its time.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{Sender, channel};
@@ -125,6 +130,8 @@ struct Memory {
     /// Entries queued and not written yet, for [`Store::flush`].
     queued: Mutex<u64>,
     written: Condvar,
+    /// The names of the entries the writer wrote ([`Store::has`]).
+    on_disk: Mutex<HashSet<String>>,
 }
 
 struct Job {
@@ -141,6 +148,9 @@ pub struct Store {
     memory: Arc<Memory>,
     counts: Arc<Counters>,
     writer: Option<(Sender<Job>, JoinHandle<()>)>,
+    /// The names of the entries in the folder when [`Store::has`] was
+    /// first asked.
+    listed: std::sync::OnceLock<HashSet<String>>,
 }
 
 impl Store {
@@ -161,7 +171,13 @@ impl Store {
                 .spawn(move || {
                     below_normal_priority();
                     for job in jobs {
-                        write(&dir, &job.name, &job.data, job.replace, &counts);
+                        if write(&dir, &job.name, &job.data, job.replace, &counts) {
+                            memory
+                                .on_disk
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .insert(job.name.clone());
+                        }
                         let mut entries = memory.entries.lock().unwrap_or_else(|e| e.into_inner());
                         if entries.get(&job.name).is_some_and(|d| Arc::ptr_eq(d, &job.data)) {
                             entries.remove(&job.name);
@@ -192,6 +208,7 @@ impl Store {
             memory,
             counts,
             writer,
+            listed: std::sync::OnceLock::new(),
         }
     }
 
@@ -225,9 +242,10 @@ impl Store {
     }
 
     /// Whether an entry named `name` is kept: in memory (queued for the
-    /// writer, or without a scope), or a file of that name on disk. Not
-    /// read: one that turns out damaged or foreign when [`Store::get`]
-    /// reads it is compiled again then.
+    /// writer, or without a scope), or a file of that name on disk: in the
+    /// folder when this was first asked (listed then, once), or written
+    /// since. Not read: one that turns out damaged, foreign or gone when
+    /// [`Store::get`] reads it is compiled again then.
     pub fn has(&self, name: &str) -> bool {
         if self
             .memory
@@ -238,9 +256,16 @@ impl Store {
         {
             return true;
         }
-        self.dir
-            .as_deref()
-            .is_some_and(|dir| path_of(dir, name).is_file())
+        let Some(dir) = self.dir.as_deref() else {
+            return false;
+        };
+        self.listed.get_or_init(|| listed(dir)).contains(name)
+            || self
+                .memory
+                .on_disk
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(name)
     }
 
     /// Keeps `data` under `name`: in memory, and on disk where there is a
@@ -302,6 +327,34 @@ impl Drop for Store {
     }
 }
 
+/// The names of the entries in `dir`: of every file in its folders of
+/// two-digit names but those the writer has not renamed yet.
+fn listed(dir: &Path) -> HashSet<String> {
+    let mut names = HashSet::new();
+    let Ok(folders) = std::fs::read_dir(dir) else {
+        return names;
+    };
+    for folder in folders.flatten() {
+        let first = folder.file_name();
+        let Some(first) = first.to_str().filter(|f| f.len() == 2) else {
+            continue;
+        };
+        let Ok(files) = std::fs::read_dir(folder.path()) else {
+            continue;
+        };
+        for file in files.flatten() {
+            let rest = file.file_name();
+            // A temporary name has an extension (`write`).
+            if let Some(rest) = rest.to_str().filter(|r| !r.contains('.'))
+                && file.file_type().is_ok_and(|t| t.is_file())
+            {
+                names.insert(format!("{first}{rest}"));
+            }
+        }
+    }
+    names
+}
+
 /// The file of the entry named `name`.
 pub fn path_of(dir: &Path, name: &str) -> PathBuf {
     let split = name.len().min(2);
@@ -339,12 +392,12 @@ fn read(dir: &Path, name: &str, identity: &CacheIdentity) -> Found {
 }
 
 /// Writes the entry named `name`: to a temporary name beside it, renamed
-/// over it when whole.
-fn write(dir: &Path, name: &str, data: &[u8], replace: bool, counts: &Counters) {
+/// over it when whole. Whether a file of that name is there after.
+fn write(dir: &Path, name: &str, data: &[u8], replace: bool, counts: &Counters) -> bool {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let path = path_of(dir, name);
     if !replace && path.is_file() {
-        return;
+        return true;
     }
     let tmp = path.with_extension(format!(
         "{}-{}.tmp",
@@ -367,12 +420,14 @@ fn write(dir: &Path, name: &str, data: &[u8], replace: bool, counts: &Counters) 
             counts
                 .written_bytes
                 .fetch_add((HEADER + data.len()) as u64, Relaxed);
+            true
         }
         Err(e) => {
             let _ = std::fs::remove_file(&tmp);
             if counts.write_failed.fetch_add(1, Relaxed) == 0 {
                 tracing::warn!(error = %e, path = %path.display(), "vulkan pipelines: an entry was not written");
             }
+            path.is_file()
         }
     }
 }
@@ -528,6 +583,44 @@ mod tests {
         assert!(!unscoped.has(NAME));
         unscoped.put(NAME, data(&id, b"compiled"), false);
         assert!(unscoped.has(NAME), "kept in memory without a scope");
+    }
+
+    /// A store answers from the folder's names listed at its first
+    /// question and those it wrote since: an entry written after the
+    /// listing is had once written, one left only half written (a
+    /// temporary name) never is, and a file put there behind its back
+    /// after the listing is not looked for.
+    #[test]
+    fn an_entry_is_had_from_the_listing_or_from_being_written_since() {
+        let scratch = Scratch::new();
+        let root = Some(scratch.0.as_path());
+        let id = identity(0x1002, 0xab);
+        let scope = "vulkan-v1-0011223344556677-0000000000000001-plain";
+        const LATER: &str = "00112233445566778899aabbccddeeff";
+        const BEHIND: &str = "ffeeddccbbaa99887766554433221100";
+        const TORN: &str = "a0a1a2a3a4a5a6a7a8a9aaabacadaeaf";
+        let first = Store::new(root, Some(scope), id);
+        first.put(NAME, data(&id, b"compiled"), false);
+        drop(first);
+        let dir = scratch.0.join(scope);
+        let torn = path_of(&dir, TORN).with_extension("1-1.tmp");
+        std::fs::create_dir_all(torn.parent().unwrap()).unwrap();
+        std::fs::write(&torn, b"half").unwrap();
+        let store = Store::new(root, Some(scope), id);
+        assert!(store.has(NAME), "listed");
+        assert!(!store.has(TORN), "a temporary name is no entry");
+        assert!(!store.has(LATER));
+        store.put(LATER, data(&id, b"later"), false);
+        store.flush();
+        assert!(store.has(LATER), "written since the listing");
+        let behind = path_of(&dir, BEHIND);
+        std::fs::create_dir_all(behind.parent().unwrap()).unwrap();
+        std::fs::write(&behind, b"not ours").unwrap();
+        assert!(!store.has(BEHIND), "not looked for after the listing");
+        assert!(
+            Store::new(root, Some(scope), id).has(LATER),
+            "a new store lists it"
+        );
     }
 
     #[test]
