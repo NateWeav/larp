@@ -100,9 +100,17 @@ impl Converter {
 const SCRATCH_STEP: u64 = 64 << 10;
 /// The most bytes of scratch buffers [`ScratchPool`] keeps unused; one
 /// given back past it is freed. Copies between textures take at most
-/// [`crate::d3d12::texwork::SCRATCH_BAND`] a list, so this keeps a few
-/// lists' worth: what lists give back as others take.
-pub(crate) const SCRATCH_KEPT: u64 = 8 << 20;
+/// [`crate::d3d12::texwork::SCRATCH_BAND`] a list and a list holds its
+/// buffer until its next reset (about 100 ms): in a scene change some 270
+/// copies a second went through buffers, 25 or so lists' worth out at
+/// once, and with 8 MiB kept nearly every one was allocated and freed
+/// again (13,500 allocations in 200 s, up to 107 ms each on the recording
+/// thread).
+pub(crate) const SCRATCH_KEPT: u64 = 64 << 20;
+/// A buffer kept this long unused is freed at the next one given back:
+/// what a burst of copies left kept goes again once they are over, so the
+/// pool holds about what the copies of the last moments needed.
+const SCRATCH_IDLE: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// A scratch buffer and its memory, bound and addressed.
 pub(crate) struct Kept {
@@ -134,14 +142,16 @@ impl Kept {
 /// textures come every frame from several lists, and a buffer made and
 /// freed for each costs an allocation of the card's memory on the
 /// recording thread and a free on the watcher (each some hundreds of
-/// microseconds). At most [`SCRATCH_KEPT`] bytes are kept.
+/// microseconds). At most [`SCRATCH_KEPT`] bytes are kept, none unused
+/// for longer than [`SCRATCH_IDLE`] once another is given back.
 #[derive(Default)]
 pub struct ScratchPool {
-    idle: std::sync::Mutex<Vec<Kept>>,
+    /// With when each was given back, oldest first.
+    idle: std::sync::Mutex<Vec<(Kept, std::time::Instant)>>,
 }
 
 impl ScratchPool {
-    fn idle(&self) -> std::sync::MutexGuard<'_, Vec<Kept>> {
+    fn idle(&self) -> std::sync::MutexGuard<'_, Vec<(Kept, std::time::Instant)>> {
         self.idle.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -152,33 +162,44 @@ impl ScratchPool {
         let best = idle
             .iter()
             .enumerate()
-            .filter(|(_, k)| k.size() >= size && k.size() <= size.saturating_mul(2))
-            .min_by_key(|(_, k)| k.size())
+            .filter(|(_, (k, _))| k.size() >= size && k.size() <= size.saturating_mul(2))
+            .min_by_key(|(_, (k, _))| k.size())
             .map(|(i, _)| i)?;
-        Some(idle.swap_remove(best))
+        // In order: the oldest stay first.
+        Some(idle.remove(best).0)
     }
 
-    /// Keeps `kept` for a later copy, or frees it past [`SCRATCH_KEPT`].
+    /// Keeps `kept` for a later copy, given back at `now`; frees the
+    /// buffers kept unused longer than [`SCRATCH_IDLE`], and `kept` itself
+    /// past [`SCRATCH_KEPT`].
     ///
     /// # Safety
     /// Nothing submitted uses `kept` any more.
-    unsafe fn put(&self, device: &ash::Device, kept: Kept) {
+    unsafe fn put(&self, device: &ash::Device, kept: Kept, now: std::time::Instant) {
         let mut idle = self.idle();
-        let held: u64 = idle.iter().map(Kept::size).sum();
+        let stale = idle
+            .iter()
+            .take_while(|(_, at)| now.saturating_duration_since(*at) > SCRATCH_IDLE)
+            .count();
+        let mut gone: Vec<Kept> = idle.drain(..stale).map(|(k, _)| k).collect();
+        let held: u64 = idle.iter().map(|(k, _)| k.size()).sum();
         if held + kept.size() <= SCRATCH_KEPT {
-            idle.push(kept);
-            return;
+            idle.push((kept, now));
+        } else {
+            gone.push(kept);
         }
         drop(idle);
-        // SAFETY: the caller's word.
-        unsafe { kept.destroy(device) };
+        for kept in gone {
+            // SAFETY: the caller's word; those kept were given back so.
+            unsafe { kept.destroy(device) };
+        }
     }
 
     /// The bytes and buffers kept.
     #[cfg(test)]
     pub(crate) fn held(&self) -> (u64, usize) {
         let idle = self.idle();
-        (idle.iter().map(Kept::size).sum(), idle.len())
+        (idle.iter().map(|(k, _)| k.size()).sum(), idle.len())
     }
 
     /// Frees every buffer kept.
@@ -186,7 +207,7 @@ impl ScratchPool {
     /// # Safety
     /// The device is idle.
     pub(crate) unsafe fn clear(&self, device: &ash::Device) {
-        for kept in std::mem::take(&mut *self.idle()) {
+        for (kept, _) in std::mem::take(&mut *self.idle()) {
             // SAFETY: the caller's word.
             unsafe { kept.destroy(device) };
         }
@@ -261,7 +282,7 @@ impl Drop for Scratch {
         let pool = self.core.scratch.clone();
         self.core.retire(move |device| {
             // SAFETY: nothing submitted uses it any more.
-            unsafe { pool.put(device, kept) };
+            unsafe { pool.put(device, kept, std::time::Instant::now()) };
         });
     }
 }
@@ -649,6 +670,45 @@ mod tests {
         let (bytes, _) = core.scratch.held();
         assert!(bytes <= SCRATCH_KEPT, "{bytes} bytes kept");
         assert!(bytes > SCRATCH_KEPT - two - (4 << 20), "{bytes} bytes kept");
+    }
+
+    /// A burst of copies leaves buffers kept, which go once another is
+    /// given back after they stayed unused for [`SCRATCH_IDLE`]: those
+    /// given back since stay, and so does the one given back then.
+    #[test]
+    fn scratch_buffers_kept_unused_too_long_are_freed_at_the_next_given_back() {
+        let Some(device) = idle_device() else { return };
+        let core = &device
+            .cast_object_ref::<crate::d3d12::device::Device>()
+            .expect("ours")
+            .core;
+        let raw = core.vk.raw();
+        let mib = 1 << 20;
+        let t0 = std::time::Instant::now();
+        let at = |ms: u64| t0 + std::time::Duration::from_millis(ms);
+        let make = || Scratch::make(core, mib).expect("a scratch buffer");
+        // SAFETY: made just now, never submitted.
+        unsafe {
+            core.scratch.put(raw, make(), at(0));
+            core.scratch.put(raw, make(), at(10));
+            core.scratch.put(raw, make(), at(1500));
+        }
+        assert_eq!(core.scratch.held(), (3 * mib, 3));
+        let late = SCRATCH_IDLE.as_millis() as u64 + 100;
+        // SAFETY: as above.
+        unsafe { core.scratch.put(raw, make(), at(late)) };
+        assert_eq!(
+            core.scratch.held(),
+            (2 * mib, 2),
+            "the two unused since before {late} ms less {SCRATCH_IDLE:?} are freed"
+        );
+        // The one taken next is the oldest of those of its size left.
+        let taken = core.scratch.take(mib).expect("one kept");
+        // SAFETY: as above.
+        unsafe { core.scratch.put(raw, taken, at(late)) };
+        // SAFETY: the device is idle.
+        unsafe { core.scratch.clear(raw) };
+        assert_eq!(core.scratch.held(), (0, 0));
     }
 
     /// A list's copies through a buffer take its one buffer again while it
