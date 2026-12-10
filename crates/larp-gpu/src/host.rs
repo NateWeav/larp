@@ -10310,10 +10310,21 @@ impl Host {
     /// Signals host queue `queue`'s fence behind what was sent to it: the
     /// value (`submitted` is the submission lock's).
     fn signal(&self, submitted: &mut [u64; 2], queue: usize) -> windows::core::Result<u64> {
+        self.send_and_signal(submitted, queue, &[])
+    }
+
+    /// Sends closed `lists` (none: nothing) to host queue `queue` and
+    /// signals its fence behind them ([`execute_signal`]): the value.
+    fn send_and_signal(
+        &self,
+        submitted: &mut [u64; 2],
+        queue: usize,
+        lists: &[Option<ID3D12CommandList>],
+    ) -> windows::core::Result<u64> {
         submitted[queue] += 1;
         let value = submitted[queue];
-        // SAFETY: our queue and its fence.
-        unsafe { self.queues[queue].Signal(&self.fences[queue], value) }?;
+        // SAFETY: closed lists, our queue and its fence.
+        unsafe { execute_signal(&self.queues[queue], lists, &self.fences[queue], value) }?;
         self.signalled[queue].store(value, Ordering::Release);
         Ok(value)
     }
@@ -10332,8 +10343,6 @@ impl Host {
         // the signal is sent.)
         if !lists.is_empty() {
             crate::cardzones::sending(self, queue);
-            // SAFETY: closed lists and our queue.
-            unsafe { self.queues[queue].ExecuteCommandLists(lists) };
         }
         #[cfg(feature = "diagnostics")]
         {
@@ -10345,7 +10354,7 @@ impl Host {
         }
         #[cfg(not(feature = "diagnostics"))]
         crate::queues::sent(queue, false);
-        self.signal(submitted, queue)
+        self.send_and_signal(submitted, queue, lists)
     }
 
     /// [`Host::send_lists`] in groups: `lists` up to each of `ends` (places
@@ -10367,9 +10376,7 @@ impl Host {
         let mut start = 0;
         for &end in ends {
             crate::cardzones::sending(self, queue);
-            // SAFETY: closed lists and our queue.
-            unsafe { self.queues[queue].ExecuteCommandLists(&lists[start..end]) };
-            marks.push(self.signal(submitted, queue)?);
+            marks.push(self.send_and_signal(submitted, queue, &lists[start..end])?);
             crate::queues::marked(queue);
             start = end;
         }
@@ -14353,6 +14360,33 @@ mod host_api_tests {
         assert_eq!(host_api_from(Some("vulkan")), Ok(HostApi::Vulkan));
         assert_eq!(host_api_from(Some("Vulkan ")), Ok(HostApi::Vulkan));
         assert_eq!(host_api_from(Some("vk")), Err("vk".to_owned()));
+    }
+}
+
+/// `queue.ExecuteCommandLists(lists)` (none: skipped) then
+/// `queue.Signal(fence, value)`. On the Vulkan host the two are one queue
+/// submission ([`larp_vk::d3d12::queue::execute_and_signal`]): each is a
+/// submission of its own there, and one without lists costs about as much
+/// as a D3D12 signal does ten times over. Nothing tells them apart: the
+/// signal is submitted before this returns, behind the lists.
+///
+/// # Safety
+/// Closed lists of `queue`'s type; `queue` and `fence` of one device.
+unsafe fn execute_signal(
+    queue: &ID3D12CommandQueue,
+    lists: &[Option<ID3D12CommandList>],
+    fence: &ID3D12Fence,
+    value: u64,
+) -> windows::core::Result<()> {
+    if on_vulkan() {
+        return larp_vk::d3d12::queue::execute_and_signal(queue, lists, fence, value);
+    }
+    // SAFETY: the caller's word.
+    unsafe {
+        if !lists.is_empty() {
+            queue.ExecuteCommandLists(lists);
+        }
+        queue.Signal(fence, value)
     }
 }
 

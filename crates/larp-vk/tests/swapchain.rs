@@ -1136,3 +1136,100 @@ fn presents_while_the_first_one_is_made_ahead_return_at_once_and_show_nothing() 
 
 /// Devices made here outside `d3d12_common`'s lock, one at a time.
 static SERIAL_WARM: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// A present right after an execute and its fence's signal made as one
+/// submission (`execute_and_signal`, as `larp-gpu` sends its lists on
+/// ours): the present follows the lists on the queue (the buffer's moves
+/// they make, which the synchronization checks of the validation layer
+/// see) and the fence is reached.
+#[test]
+fn a_present_right_after_an_execute_and_its_signal_follows_them() {
+    on_vulkan_alone_synced(|device| {
+        let Some(window) = Window::new(96, 64) else {
+            return;
+        };
+        let frames = Frames::new(&device);
+        let sc = swap_chain(
+            Host::Vulkan,
+            &frames.queue,
+            &window,
+            &desc(0, 0, DXGI_FORMAT_B8G8R8A8_UNORM, 2),
+        );
+        let f = fence(&device, 0);
+        for i in 1..=6u64 {
+            let back = current(&sc);
+            let (_allocator, l) = list(&device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+            transition(
+                &l,
+                &back,
+                D3D12_RESOURCE_STATE_PRESENT,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            );
+            transition(
+                &l,
+                &back,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_PRESENT,
+            );
+            // SAFETY: a recording list.
+            unsafe { l.Close() }.expect("closed");
+            let lists = [Some(l.cast::<ID3D12CommandList>().unwrap())];
+            larp_vk::d3d12::queue::execute_and_signal(&frames.queue, &lists, &f, i).expect("sent");
+            assert_eq!(present(&sc, 0, DXGI_PRESENT_ALLOW_TEARING).0, 0);
+            wait(&f, i);
+        }
+    });
+}
+
+/// What a `Present` costs the presenting thread on ours and on DXGI with
+/// real D3D12, the card idle, validation and the debug layer off: 200
+/// presents of an untouched back buffer each, 16 ms apart, the median,
+/// 90th percentile and longest. A measurement, not a check.
+#[test]
+#[ignore = "a measurement; run in release with --ignored --nocapture"]
+fn the_cpu_cost_of_a_present() {
+    let _serial = serial();
+    let ours = match larp_vk::d3d12::create_device(&Default::default()) {
+        Ok(d) => d,
+        Err(e) => return eprintln!("skipped: {e:#}"),
+    };
+    // SAFETY: a live device.
+    let luid = unsafe { ours.GetAdapterLuid() };
+    let Some(real) = reference(luid) else { return };
+    for (host, device) in [(Host::D3d12, &real), (Host::Vulkan, &ours)] {
+        let Some(window) = Window::new(1280, 720) else {
+            return;
+        };
+        let q = queue(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+        let sc = swap_chain(
+            host,
+            &q,
+            &window,
+            &desc(1280, 720, DXGI_FORMAT_R8G8B8A8_UNORM, 3),
+        );
+        for interval in [1u32, 0] {
+            let flags = if interval == 0 {
+                DXGI_PRESENT_ALLOW_TEARING
+            } else {
+                DXGI_PRESENT(0)
+            };
+            let mut times = Vec::new();
+            for i in 0..240 {
+                pump();
+                let began = std::time::Instant::now();
+                let _ = present(&sc, interval, flags);
+                if i >= 40 {
+                    times.push(began.elapsed().as_secs_f64() * 1e6);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(16));
+            }
+            times.sort_by(f64::total_cmp);
+            eprintln!(
+                "{host:?}, interval {interval}: Present median {:.0} us, 90th percentile {:.0}, longest {:.0}",
+                times[times.len() / 2],
+                times[times.len() * 9 / 10],
+                times[times.len() - 1]
+            );
+        }
+    }
+}

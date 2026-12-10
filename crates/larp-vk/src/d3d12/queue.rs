@@ -39,6 +39,50 @@ pub fn once_each(buffers: &[vk::CommandBuffer]) -> Vec<std::ops::Range<usize>> {
     out
 }
 
+/// `queue.ExecuteCommandLists(lists)` then `queue.Signal(fence, value)`,
+/// as one `vkQueueSubmit2` on a queue of ours where those two calls make
+/// two: the signal is in the batch of the lists' last submission, so it
+/// is reached once they and everything submitted before them have run, as
+/// the separate signal would be, and it is submitted before this returns,
+/// so nothing that reads the fence can tell the two apart. On this
+/// driver a submission without command buffers costs the submitting
+/// thread about 7.5 us; `larp-gpu` follows nearly every execute with a
+/// signal of its queue's fence (some 22 a frame). Elsewhere (a queue or
+/// fence not ours, no lists) the two calls are made.
+pub fn execute_and_signal(
+    queue: &ID3D12CommandQueue,
+    lists: &[Option<ID3D12CommandList>],
+    fence: &ID3D12Fence,
+    value: u64,
+) -> windows_core::Result<()> {
+    if let (Ok(q), Ok(f)) = (
+        queue.cast_object_ref::<Queue>(),
+        fence.cast_object_ref::<Fence>(),
+    ) && !lists.is_empty()
+    {
+        let began = std::time::Instant::now();
+        let done = q.execute(lists, Some((f, value)));
+        QueueCounts::add(&q.device.core.queue_counts.calls_us, began);
+        if done {
+            return Ok(());
+        }
+        if q.device.core.lost() {
+            return Err(windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED.into());
+        }
+        // The lists were dropped (said by `execute`): the signal alone,
+        // as `Signal` after a dropped `ExecuteCommandLists` makes it.
+        // SAFETY: the caller's live queue and fence.
+        return unsafe { queue.Signal(fence, value) };
+    }
+    // SAFETY: the caller's live queue, lists and fence.
+    unsafe {
+        if !lists.is_empty() {
+            queue.ExecuteCommandLists(lists);
+        }
+        queue.Signal(fence, value)
+    }
+}
+
 /// `ID3D12CommandQueue`.
 #[implement(ID3D12CommandQueue, Agile = false)]
 pub struct Queue {
@@ -88,6 +132,16 @@ impl Queue {
         }
         // SAFETY: the caller passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
+        self.execute(lists, None);
+    }
+
+    /// [`Queue::execute_command_lists`] of `lists`, then, where `then` is
+    /// given, its fence's signal in the last submission of them: what
+    /// `ExecuteCommandLists` followed by `Signal` does, in one
+    /// `vkQueueSubmit2` where it would be two ([`execute_and_signal`]).
+    /// Whether that signal was made (or needed none, its value issued
+    /// already); `false` where the lists were dropped before it.
+    fn execute(&self, lists: &[Option<ID3D12CommandList>], then: Option<(&Fence, u64)>) -> bool {
         let core = &self.device.core;
         let family = core.slots[self.slot].family;
         let mut commands = Vec::with_capacity(lists.len());
@@ -120,7 +174,7 @@ impl Queue {
                         "d3d12 on vulkan: ExecuteCommandLists with a list that is open, of another type or not this \
                          device's: nothing submitted"
                     );
-                    return;
+                    return false;
                 }
             }
         }
@@ -128,7 +182,9 @@ impl Queue {
         // its command buffer is not for simultaneous use.
         core.wait_runs(&pending);
         let buffers: Vec<vk::CommandBuffer> = commands.iter().map(|c| c.0).collect();
-        for part in once_each(&buffers) {
+        let parts = once_each(&buffers);
+        let last = parts.len() - 1;
+        for (i, part) in parts.into_iter().enumerate() {
             if part.start > 0 {
                 // After the submission before, which runs a list of this
                 // one's: wait for that run (it was submitted last).
@@ -138,6 +194,20 @@ impl Queue {
                     .collect();
                 core.wait_runs(&again);
             }
+            // The signal after the last part, issued under its fence's
+            // lock, which is taken before the queue's as `Queue::signal`
+            // takes them ([`crate::d3d12::fence`]); `None` where a value
+            // at or above it was issued already.
+            let fence_order = then.filter(|_| i == last).map(|(fence, value)| {
+                let timeline = &fence.timeline;
+                let held = timeline.order.lock().unwrap_or_else(|e| e.into_inner());
+                let raised = timeline
+                    .issued
+                    .fetch_max(value, std::sync::atomic::Ordering::AcqRel)
+                    < value;
+                (held, raised.then_some((timeline.raw, value)))
+            });
+            let signal = fence_order.as_ref().and_then(|(_, s)| *s);
             // The lists with the moves their textures need ahead of each,
             // submitted before another thread's submission to this queue
             // can read the layouts these leave (and the preambles stamped
@@ -150,10 +220,10 @@ impl Queue {
                 Ok(c) => c,
                 Err(e) => {
                     tracing::error!(error = ?e, "d3d12 on vulkan: a submission failed");
-                    return;
+                    return false;
                 }
             };
-            match core.submit(self.slot, &[], &commands, &[]) {
+            match core.submit(self.slot, &[], &commands, signal.as_slice()) {
                 Ok(value) => {
                     self.preambles.submitted(Some(value));
                     for l in &ours[part] {
@@ -163,10 +233,11 @@ impl Queue {
                 Err(e) => {
                     self.preambles.submitted(None);
                     tracing::error!(error = ?e, "d3d12 on vulkan: a submission failed");
-                    return;
+                    return false;
                 }
             }
         }
+        true
     }
 
     /// The fence `fence` is, where it is one of this device's.
