@@ -34,6 +34,12 @@
 //! owner, so its next call is the fast way; what it wrote is seen by the
 //! next thread through the mutex.
 //!
+//! **Giving up.** A thread done with the value for now ([`Guard::give_up`]:
+//! a list closed) leaves it owned by no one, and the next thread in, of
+//! whichever, takes it the slow way with no fence: titles reset a list on
+//! whichever worker records next, and a fence on every processor at each
+//! of those cost microseconds a `Reset` and interrupted every core.
+//!
 //! **A caller that breaks D3D12's rule** (two threads calling one list at
 //! once) is serialised, not raced: the second waits until the first
 //! leaves; every change of owner costs a fence on all processors
@@ -135,7 +141,10 @@ impl<T> Exclusive<T> {
             // SAFETY: a plain call with no arguments.
             unsafe { windows::Win32::System::Threading::FlushProcessWriteBuffers() };
             #[cfg(test)]
-            tests::TAKEN.fetch_add(1, Ordering::Relaxed);
+            {
+                tests::TAKEN.fetch_add(1, Ordering::Relaxed);
+                tests::TAKEN_BY.with(|t| t.set(t.get().map(|n| n + 1)));
+            }
             // SAFETY: every owner is a slot of `slot`, leaked: alive for
             // the rest of the process.
             let old = unsafe { &*old };
@@ -190,6 +199,49 @@ impl<T> std::ops::DerefMut for Guard<'_, T> {
     }
 }
 
+impl<'a, T> Guard<'a, T> {
+    /// Leaves the cell owned by no thread: the next thread to enter, this
+    /// one or another, takes the slow way without the fence. For a value
+    /// done with on this thread for now (a list closed: D3D12 titles reset
+    /// a list on whichever thread records next).
+    ///
+    /// Sound without the fence: the owner word is nulled after this
+    /// thread's slot is cleared (release), so a newcomer that reads null
+    /// (acquire) sees everything this thread did inside and this thread
+    /// gone; and no thread can come in the fast way afterwards, as that
+    /// needs the owner word to name it, and only the slow way sets it.
+    pub fn give_up(self) {
+        let this = std::mem::ManuallyDrop::new(self);
+        let me = slot();
+        match this.fast {
+            Some(me) => {
+                me.store(0, Ordering::Release);
+                let mine = std::ptr::from_ref(me).cast_mut();
+                // Only this thread's own word is replaced: no one else can
+                // have set another (they would have taken the slow way,
+                // which waits for the mutex no one holds here, and set
+                // it only on leaving, after taking it away from this one
+                // with the fence).
+                let _ = this.cell.owner.compare_exchange(
+                    mine,
+                    std::ptr::null_mut(),
+                    Ordering::Release,
+                    Ordering::Relaxed,
+                );
+            }
+            None => {
+                // The slow way took the ownership away on entering (the
+                // word is null): it stays so; the mutex is released.
+                let _ = me;
+                this.cell.slow_holder.store(0, Ordering::Release);
+            }
+        }
+        // SAFETY: `this` is not dropped; its mutex guard (if any) is
+        // dropped here once, releasing the mutex after the stores above.
+        drop(unsafe { std::ptr::read(&this._serial) });
+    }
+}
+
 impl<T> Drop for Guard<'_, T> {
     #[inline]
     fn drop(&mut self) {
@@ -218,6 +270,13 @@ mod tests {
 
     /// Ownerships taken from another thread, by every cell.
     pub(super) static TAKEN: AtomicUsize = AtomicUsize::new(0);
+
+    thread_local! {
+        /// Ownerships the thread took from another, where a test counts
+        /// them on it (`Some`).
+        pub(super) static TAKEN_BY: std::cell::Cell<Option<usize>> =
+            const { std::cell::Cell::new(None) };
+    }
 
     #[test]
     fn threads_that_break_the_one_thread_rule_are_serialised_not_raced() {
@@ -269,6 +328,49 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(*cell.lock(), (0..8).collect::<Vec<_>>());
+    }
+
+    /// A list closed on one thread (given up) and reset on another: the
+    /// other takes it with no fence on every processor, sees what the
+    /// first wrote, and owns it from then on (the fast way). Taken
+    /// without giving up, the fence is made.
+    #[test]
+    fn a_cell_given_up_is_taken_by_another_thread_without_the_fence() {
+        let taken = || {
+            TAKEN_BY
+                .with(|t| t.get())
+                .expect("counted on this test's threads")
+        };
+        let cell = Arc::new(Exclusive::new(Vec::new()));
+        for i in 0..8 {
+            let cell = cell.clone();
+            let fenced = std::thread::spawn(move || {
+                TAKEN_BY.with(|t| t.set(Some(0)));
+                // As a recording: reset (enter), commands (the fast way
+                // once owned), close (given up).
+                cell.lock().push(i);
+                let fast = cell.lock().fast.is_some();
+                let mut g = cell.lock();
+                g.push(i);
+                g.give_up();
+                (taken(), fast)
+            })
+            .join()
+            .unwrap();
+            assert_eq!(fenced, (0, true), "thread {i}: fences, fast way after");
+        }
+        let want: Vec<i32> = (0..8).flat_map(|i| [i, i]).collect();
+        assert_eq!(*cell.lock(), want);
+        // Not given up: the next thread takes it with the fence.
+        let c = cell.clone();
+        let fenced = std::thread::spawn(move || {
+            TAKEN_BY.with(|t| t.set(Some(0)));
+            c.lock().push(8);
+            taken()
+        })
+        .join()
+        .unwrap();
+        assert_eq!(fenced, 1);
     }
 
     #[test]

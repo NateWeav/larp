@@ -913,10 +913,15 @@ impl List {
             scopes: counts,
             runs: Vec::new(),
         });
-        match s.error.take() {
+        let result = match s.error.take() {
             Some(e) => Err(e.into()),
             None => Ok(()),
-        }
+        };
+        // The next `Reset` is often another thread's: given up here, the
+        // list is taken over without a fence on every processor
+        // ([`Exclusive`]).
+        s.give_up();
+        result
     }
 
     fn get_type(&self) -> D3D12_COMMAND_LIST_TYPE {
