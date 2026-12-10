@@ -274,6 +274,10 @@ struct Output {
     /// colour space asked and the mode. It is made again where any
     /// differs, or where `stale`.
     made_for: Option<(vk::Format, DXGI_COLOR_SPACE_TYPE, Mode)>,
+    /// The window's client area and the buffers' size the swapchain was
+    /// made at: while both are the same, the swapchain is presented
+    /// without asking the surface again ([`Output::ensure`]).
+    made_at: ((u32, u32), (u32, u32)),
     stale: bool,
     generation: u64,
     acquire: AcquireFn,
@@ -344,6 +348,7 @@ impl Output {
             extent: vk::Extent2D::default(),
             mode: vk::PresentModeKHR::FIFO,
             made_for: None,
+            made_at: ((0, 0), (0, 0)),
             stale: false,
             generation: 0,
             acquire,
@@ -510,6 +515,21 @@ impl Output {
             self.make_surface(hwnd)
                 .map_err(|_| vk::Result::ERROR_SURFACE_LOST_KHR)?;
         }
+        // The surface's capabilities are asked only where something may
+        // have changed them: a Win32 surface's extent is the window's
+        // client area, which is read here for a microsecond, where asking
+        // the surface cost AMD's driver about 80 us at every present. Any
+        // other change (another monitor, a mode the surface no longer
+        // takes) makes an acquire or a present answer out of date or
+        // suboptimal, which makes the swapchain `stale`.
+        let client = client_size(hwnd);
+        if !self.stale
+            && self.swapchain != vk::SwapchainKHR::null()
+            && self.made_for == Some((buffer, cs, mode))
+            && self.made_at == (client, size)
+        {
+            return Ok(true);
+        }
         let physical = self.core.vk.adapter.physical;
         // SAFETY: the device's own physical device and a live surface.
         let caps = unsafe {
@@ -538,6 +558,7 @@ impl Output {
             && self.extent == extent
             && self.made_for == Some((buffer, cs, mode))
         {
+            self.made_at = (client, size);
             return Ok(true);
         }
         let formats = self.surface_formats();
@@ -625,6 +646,7 @@ impl Output {
         self.extent = extent;
         self.mode = present_mode;
         self.made_for = Some((buffer, cs, mode));
+        self.made_at = (client, size);
         self.stale = false;
         self.generation += 1;
         tracing::debug!(
