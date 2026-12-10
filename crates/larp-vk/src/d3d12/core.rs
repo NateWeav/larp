@@ -136,6 +136,9 @@ struct Watch {
     slots: Vec<vk::Semaphore>,
     /// What the queues have run, as last read.
     completed: Vec<AtomicU64>,
+    /// The watcher's passes so far ([`Watch::run`]): each looks at what
+    /// is due and waits again.
+    passes: AtomicU64,
     /// The watcher's own timeline, signalled one higher to wake it.
     wake: vk::Semaphore,
     woken: Mutex<u64>,
@@ -415,6 +418,7 @@ impl Core {
                 .chain([zero_timeline])
                 .collect(),
             completed: (0..=slots.len()).map(|_| AtomicU64::new(0)).collect(),
+            passes: AtomicU64::new(0),
             wake: timeline(&vk, 0).context("the watcher's timeline")?,
             woken: Mutex::new(0),
             items: Mutex::default(),
@@ -1286,8 +1290,45 @@ impl Watch {
         })
     }
 
+    /// Reads every slot's counter into [`Watch::completed`], once: what a
+    /// pass of the watcher decides by, and waits on, is then all as of
+    /// now. ([`Watch::reached`] reads a slot only while the slots before
+    /// it are there, so a pass that decided by it alone kept the last
+    /// read of a later slot, which may be behind: the watcher then waited
+    /// for a value that slot had passed, the wait ended at once, and the
+    /// watcher went round without sleeping until the slot before it was
+    /// there too, about 40,000 times a second in play.)
+    fn refresh(&self) {
+        if self.lost.load(Ordering::Acquire) {
+            return;
+        }
+        for (i, &slot) in self.slots.iter().enumerate() {
+            // SAFETY: a live semaphore.
+            match unsafe { self.vk.raw().get_semaphore_counter_value(slot) } {
+                // As in `reached`: a counter at `u64::MAX` is a fault.
+                Ok(u64::MAX) | Err(_) => {
+                    self.lose();
+                    return;
+                }
+                Ok(now) => {
+                    self.completed[i].fetch_max(now, Ordering::AcqRel);
+                }
+            }
+        }
+    }
+
+    /// Whether every slot had run up to `after` at the last read.
+    fn read_reached(&self, after: &[u64]) -> bool {
+        self.lost.load(Ordering::Acquire)
+            || after
+                .iter()
+                .zip(&self.completed)
+                .all(|(&v, done)| done.load(Ordering::Acquire) >= v)
+    }
+
     /// Sets the events that are due and takes the destruction that is.
     fn due(&self) -> Vec<Doomed> {
+        self.refresh();
         let lost = self.lost.load(Ordering::Acquire);
         let mut items = self.items();
         items.events.retain(|(timeline, value, event)| {
@@ -1304,8 +1345,9 @@ impl Watch {
         });
         let doomed = std::mem::take(&mut items.doomed);
         drop(items);
-        let (due, wait): (Vec<_>, Vec<_>) =
-            doomed.into_iter().partition(|d| self.reached(&d.after));
+        let (due, wait): (Vec<_>, Vec<_>) = doomed
+            .into_iter()
+            .partition(|d| self.read_reached(&d.after));
         self.items().doomed.extend(wait);
         due
     }
@@ -1315,6 +1357,7 @@ impl Watch {
             if self.stop.load(Ordering::Acquire) {
                 return;
             }
+            self.passes.fetch_add(1, Ordering::Relaxed);
             let woken = *self.woken.lock().unwrap_or_else(|e| e.into_inner());
             let due = self.due();
             if !due.is_empty() {
@@ -1440,6 +1483,69 @@ mod tests {
         );
         // SAFETY: the submission that waited on it has run.
         unsafe { raw.destroy_semaphore(binary, None) };
+    }
+
+    /// Something retired behind two slots, the first held at a gate and
+    /// the second's work run (its counter not read since): the watcher
+    /// waits until the gate opens. It used to keep the second slot's last
+    /// read, wait for the value that slot had passed, and go round without
+    /// sleeping (a core's worth of passes) until the first slot got there.
+    #[test]
+    fn the_watcher_sleeps_while_a_retired_object_waits_for_a_held_slot() {
+        let device = match crate::d3d12::create_device(&crate::d3d12::Options::default()) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("skipped: {e:#}");
+                return;
+            }
+        };
+        let ours = device
+            .cast_object_ref::<crate::d3d12::device::Device>()
+            .expect("ours");
+        let core = &ours.core;
+        if core.slots.len() < 2 {
+            eprintln!("skipped: one queue slot");
+            return;
+        }
+        let raw = core.vk.raw();
+        let gate = timeline(&core.vk, 0).expect("a gate");
+        core.submit(0, &[(gate, 1)], &[], &[])
+            .expect("the held submission");
+        let ran = core
+            .submit(1, &[], &[], &[])
+            .expect("the second slot's submission");
+        core.wait_runs(&[(core.slots[1].timeline, ran)]);
+        let freed = Arc::new(AtomicBool::new(false));
+        let flag = Flag(freed.clone());
+        core.retire(move |_| drop(flag));
+        // The watcher's first passes for the retirement, then a stretch in
+        // which nothing it waits for changes.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let before = core.watch.passes.load(Ordering::Relaxed);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let passes = core.watch.passes.load(Ordering::Relaxed) - before;
+        let early = freed.load(Ordering::Acquire);
+        // The gate opens before anything is asserted: a device let go
+        // with its queue held would wait for ever.
+        let open = vk::SemaphoreSignalInfo::default().semaphore(gate).value(1);
+        // SAFETY: a live semaphore; the value rises.
+        unsafe { raw.signal_semaphore(&open) }.expect("the gate opens");
+        assert!(!early, "freed while the first slot was held");
+        assert!(
+            passes < 20,
+            "the watcher went round {passes} times in 200 ms with nothing changing"
+        );
+        let began = std::time::Instant::now();
+        while !freed.load(Ordering::Acquire) {
+            assert!(
+                began.elapsed().as_secs() < 10,
+                "never freed after the gate opened"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        core.vk.wait_idle().expect("idle");
+        // SAFETY: nothing waits on the gate any more.
+        unsafe { raw.destroy_semaphore(gate, None) };
     }
 
     /// Memory let go while its fill of zeros is submitted and not yet run
