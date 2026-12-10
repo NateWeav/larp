@@ -605,9 +605,18 @@ impl Core {
                 tracing::error!(result = ?r, slot, buffers = commands.len(), "d3d12 on vulkan: vkQueueSubmit2 failed");
                 self.failed(r)
             })?;
-            if !waits.is_empty() {
+            // Only timeline waits are kept: a binary semaphore (a present's
+            // acquire, waited at value 0) has no counter to read, and the
+            // presentation engine signals it without anything more
+            // submitted; a timeline wait at 0 is met already.
+            if waits.iter().any(|&(_, v)| v != 0) {
                 let mut kept = s.waits.lock().unwrap_or_else(|e| e.into_inner());
-                kept.extend(waits.iter().map(|&(semaphore, v)| (semaphore, v, value)));
+                kept.extend(
+                    waits
+                        .iter()
+                        .filter(|&&(_, v)| v != 0)
+                        .map(|&(semaphore, v)| (semaphore, v, value)),
+                );
             }
             s.submitted.store(value, Ordering::Release);
             s.bound.store(0, Ordering::Relaxed);
@@ -1345,6 +1354,61 @@ mod tests {
         fn drop(&mut self) {
             self.0.store(true, Ordering::Release);
         }
+    }
+
+    /// A submission waiting on a binary semaphore (a present waits on its
+    /// acquire's) leaves nothing for [`Core::quiet`] to read the counter
+    /// of: the validation layer reported every such read
+    /// (VUID-vkGetSemaphoreCounterValue-semaphore-03255) while a present
+    /// was in flight, and a driver may answer it with an error, which
+    /// held off the starts of textures on used memory.
+    #[test]
+    fn a_wait_on_a_binary_semaphore_is_not_read_as_a_fence_wait() {
+        let validation = crate::Instance::new(true).is_ok();
+        let options = crate::d3d12::Options {
+            validation,
+            ..Default::default()
+        };
+        let device = match crate::d3d12::create_device(&options) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("skipped: {e:#}");
+                return;
+            }
+        };
+        let ours = device
+            .cast_object_ref::<crate::d3d12::device::Device>()
+            .expect("ours");
+        let core = &ours.core;
+        let raw = core.vk.raw();
+        // SAFETY: a live device; a plain binary semaphore.
+        let binary = unsafe { raw.create_semaphore(&vk::SemaphoreCreateInfo::default(), None) }
+            .expect("a semaphore");
+        let slot = &core.slots[0];
+        core.vk.queues()[slot.queue].with(|queue| {
+            let signal = [vk::SemaphoreSubmitInfo::default()
+                .semaphore(binary)
+                .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
+            let submit = vk::SubmitInfo2::default().signal_semaphore_infos(&signal);
+            // SAFETY: the queue is held; the semaphore is live and unsignalled.
+            unsafe { raw.queue_submit2(queue, &[submit], vk::Fence::null()) }.expect("submitted")
+        });
+        let before = crate::instance::validation_errors();
+        let value = core.submit(0, &[(binary, 0)], &[], &[]).expect("submitted");
+        assert!(
+            slot.waits.lock().unwrap().iter().all(|w| w.0 != binary),
+            "the binary wait was kept"
+        );
+        core.wait_runs(&[(slot.timeline, value)]);
+        assert!(core.quiet().is_some(), "nothing waits for a fence");
+        assert_eq!(
+            crate::instance::validation_errors(),
+            before,
+            "{}",
+            crate::instance::validation_messages().join("\n")
+        );
+        // SAFETY: the submission that waited on it has run.
+        unsafe { raw.destroy_semaphore(binary, None) };
     }
 
     /// Memory let go while its fill of zeros is submitted and not yet run
