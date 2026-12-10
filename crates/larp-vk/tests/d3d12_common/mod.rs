@@ -123,6 +123,14 @@ fn vulkan() -> Option<ID3D12Device> {
 /// layer on where it is installed; `None` (said on stderr) where none can
 /// be made.
 pub fn vulkan_with(requirements: &larp_vk::vendor::Requirements) -> Option<ID3D12Device> {
+    vulkan_engine(requirements, &engine_options())
+}
+
+/// [`vulkan_with`] with the pipeline engine made with `engine`.
+pub fn vulkan_engine(
+    requirements: &larp_vk::vendor::Requirements,
+    engine: &larp_vk::pipeline::EngineOptions,
+) -> Option<ID3D12Device> {
     let validation = *VALIDATION.get_or_init(|| match larp_vk::Instance::new(true) {
         Ok(_) => true,
         Err(e) => {
@@ -135,7 +143,7 @@ pub fn vulkan_with(requirements: &larp_vk::vendor::Requirements) -> Option<ID3D1
         requirements: requirements.clone(),
         ..Default::default()
     };
-    match larp_vk::d3d12::create_device_with(&options, &engine_options()) {
+    match larp_vk::d3d12::create_device_with(&options, engine) {
         Ok(device) => Some(device),
         Err(e) => {
             eprintln!("skipped on vulkan: {e:#}");
@@ -194,8 +202,71 @@ pub fn run<R>(body: impl Fn(Host, &ID3D12Device) -> R) -> Vec<(Host, R)> {
     // SAFETY: a live device.
     let luid = ours.as_ref().map(|d| unsafe { d.GetAdapterLuid() });
     let theirs = d3d12(luid);
+    run_each(vec![(Host::D3d12, theirs), (Host::Vulkan, ours)], body)
+}
+
+/// How ours takes a pipeline's vertex input, for [`run_vertex_inputs`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VertexInput {
+    /// Real D3D12.
+    D3d12,
+    /// Set at the draw (`VK_EXT_vertex_input_dynamic_state`).
+    Dynamic,
+    /// In the pipeline (its vertex input library), the strides set at the
+    /// draw.
+    Static,
+}
+
+/// [`run`] with ours twice, whatever the device would choose: once with
+/// the vertex input set at the draw (where the device offers it) and once
+/// with it in the pipeline, so that both paths are covered on any card.
+pub fn run_vertex_inputs<R>(body: impl Fn(Host, &ID3D12Device) -> R) -> Vec<(VertexInput, R)> {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let caps = match larp_vk::Instance::new(false).and_then(|i| i.default_adapter()) {
+        Ok(a) => a.caps,
+        Err(e) => {
+            eprintln!("skipped on vulkan: {e:#}");
+            return Vec::new();
+        }
+    };
+    let with = |dynamic: bool| {
+        let mut dynamics = larp_vk::pipeline::Dynamics::of(&caps);
+        dynamics.vertex_input = dynamic;
+        let engine = larp_vk::pipeline::EngineOptions {
+            dynamics: Some(dynamics),
+            ..engine_options()
+        };
+        vulkan_engine(&Default::default(), &engine)
+    };
+    let dynamic = if caps.vertex_input_dynamic_state {
+        with(true)
+    } else {
+        eprintln!("no dynamic vertex input on this device: only the static path runs");
+        None
+    };
+    let fixed = with(false);
+    // SAFETY: a live device.
+    let luid = fixed.as_ref().map(|d| unsafe { d.GetAdapterLuid() });
+    let theirs = d3d12(luid);
+    let devices = vec![
+        ((Host::D3d12, VertexInput::D3d12), theirs),
+        ((Host::Vulkan, VertexInput::Dynamic), dynamic),
+        ((Host::Vulkan, VertexInput::Static), fixed),
+    ];
+    run_each(devices, |(h, _), d| body(h, d))
+        .into_iter()
+        .map(|((_, v), r)| (v, r))
+        .collect()
+}
+
+/// Runs `body` on each device given, dropping each before the next, and
+/// fails where a validation layer reported an error during a body.
+fn run_each<K: Copy, R>(
+    devices: Vec<(K, Option<ID3D12Device>)>,
+    body: impl Fn(K, &ID3D12Device) -> R,
+) -> Vec<(K, R)> {
     let mut out = Vec::new();
-    for (host, device) in [(Host::D3d12, theirs), (Host::Vulkan, ours)] {
+    for (host, device) in devices {
         let Some(device) = device else { continue };
         let queue = device.cast::<ID3D12InfoQueue>().ok();
         if let Some(q) = &queue {
@@ -257,9 +328,9 @@ pub fn d3d12_errors(q: &ID3D12InfoQueue) -> Vec<String> {
 
 /// Asserts every device gave the same, and returns it; `None` where no
 /// device ran.
-pub fn same<R: PartialEq + std::fmt::Debug + Clone>(
+pub fn same<H: std::fmt::Debug, R: PartialEq + std::fmt::Debug + Clone>(
     what: &str,
-    results: &[(Host, R)],
+    results: &[(H, R)],
 ) -> Option<R> {
     for (host, r) in results {
         eprintln!("{what} on {host:?}: {r:?}");
