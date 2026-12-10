@@ -307,6 +307,31 @@ pub struct Core {
     /// pending, and the microseconds their submissions waited for it
     /// ([`Core::wait_runs`]), counted for the log.
     pub reruns: [AtomicU64; 2],
+    /// The work of the queues' callers, counted for the log
+    /// ([`QueueCounts`]).
+    pub queue_counts: QueueCounts,
+}
+
+/// What callers of the queues spent, in microseconds, and how many queue
+/// submissions they made: the cost a title's submitting thread pays here
+/// that a D3D12 driver mostly defers.
+#[derive(Default)]
+pub struct QueueCounts {
+    /// `vkQueueSubmit2` calls of [`Core::submit`].
+    pub submissions: AtomicU64,
+    /// Time inside those calls.
+    pub submit_us: AtomicU64,
+    /// Time in `ExecuteCommandLists`, `Signal` and `Wait` of queues.
+    pub calls_us: AtomicU64,
+    /// Time in swap chains' `Present`.
+    pub present_us: AtomicU64,
+}
+
+impl QueueCounts {
+    /// Adds the time since `began` to `counter`.
+    pub fn add(counter: &AtomicU64, began: std::time::Instant) {
+        counter.fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+    }
 }
 
 /// A new timeline semaphore at `initial`.
@@ -435,6 +460,7 @@ impl Core {
             isolate: Isolate::from_env(),
             scratch: Arc::default(),
             reruns: Default::default(),
+            queue_counts: QueueCounts::default(),
         };
         let mut families = Vec::new();
         let info = core.buffer_info(1 << 16, false, &mut families);
@@ -599,9 +625,14 @@ impl Core {
                 .wait_semaphore_infos(&wait)
                 .command_buffer_infos(&buffers)
                 .signal_semaphore_infos(&signal);
+            let began = std::time::Instant::now();
             // SAFETY: the queue is held; every handle is live, and the
             // command buffers are executable (closed lists).
-            unsafe { device.queue_submit2(queue, &[submit], vk::Fence::null()) }.map_err(|r| {
+            let submitted = unsafe { device.queue_submit2(queue, &[submit], vk::Fence::null()) };
+            let counts = &self.queue_counts;
+            counts.submissions.fetch_add(1, Ordering::Relaxed);
+            QueueCounts::add(&counts.submit_us, began);
+            submitted.map_err(|r| {
                 tracing::error!(result = ?r, slot, buffers = commands.len(), "d3d12 on vulkan: vkQueueSubmit2 failed");
                 self.failed(r)
             })?;

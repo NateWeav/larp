@@ -1653,7 +1653,11 @@ impl IDXGIDeviceSubObject_Impl for SwapChain_Impl {
 
 impl IDXGISwapChain_Impl for SwapChain_Impl {
     fn Present(&self, syncinterval: u32, flags: DXGI_PRESENT) -> HRESULT {
-        self.present(syncinterval, flags)
+        let began = std::time::Instant::now();
+        let r = self.present(syncinterval, flags);
+        let core = &self.queue.device.core;
+        crate::d3d12::core::QueueCounts::add(&core.queue_counts.present_us, began);
+        r
     }
     fn GetBuffer(
         &self,
@@ -1751,7 +1755,7 @@ impl IDXGISwapChain1_Impl for SwapChain_Impl {
     ) -> HRESULT {
         // Dirty rectangles and scrolling are hints: the whole buffer is
         // copied.
-        self.present(syncinterval, presentflags)
+        self.Present(syncinterval, presentflags)
     }
     fn IsTemporaryMonoSupported(&self) -> BOOL {
         BOOL(0)

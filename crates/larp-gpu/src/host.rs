@@ -14318,6 +14318,25 @@ pub(crate) fn vulkan_pipeline_counts(now: bool) {
             "vulkan lists executed again while a run of theirs was pending, since the last line, and how long \
              their executions waited for it"
         );
+        // What the queues' callers spent: how many submissions the
+        // driver was given and the time in them, in the queues' calls and
+        // in presents.
+        static QUEUES: Mutex<[u64; 4]> = Mutex::new([0; 4]);
+        let c = &device.core.queue_counts;
+        let now = [&c.submissions, &c.submit_us, &c.calls_us, &c.present_us]
+            .map(|c| c.load(Ordering::Relaxed));
+        let mut last = QUEUES.lock().unwrap_or_else(|e| e.into_inner());
+        let [submissions, submit_us, calls_us, present_us] =
+            std::array::from_fn(|i| now[i] - last[i]);
+        *last = now;
+        tracing::info!(
+            submissions,
+            submit_ms = submit_us / 1000,
+            queue_calls_ms = calls_us / 1000,
+            present_ms = present_us / 1000,
+            "vulkan queues since the last line: submissions to the driver and the time in them, the time in \
+             ExecuteCommandLists, Signal and Wait (submissions included), and in Present"
+        );
     }
 }
 

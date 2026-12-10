@@ -14,6 +14,7 @@ use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows_core::{ComObject, Interface, Ref, implement};
 
+use crate::d3d12::core::QueueCounts;
 use crate::d3d12::device::Device;
 use crate::d3d12::fence::Fence;
 use crate::d3d12::list::List;
@@ -465,7 +466,9 @@ impl ID3D12CommandQueue_Impl for Queue_Impl {
         numcommandlists: u32,
         ppcommandlists: *const Option<ID3D12CommandList>,
     ) {
-        self.execute_command_lists(numcommandlists, ppcommandlists)
+        let began = std::time::Instant::now();
+        self.execute_command_lists(numcommandlists, ppcommandlists);
+        QueueCounts::add(&self.device.core.queue_counts.calls_us, began);
     }
     fn SetMarker(&self, metadata: u32, pdata: *const core::ffi::c_void, size: u32) {
         self.set_marker(metadata, pdata, size)
@@ -477,10 +480,16 @@ impl ID3D12CommandQueue_Impl for Queue_Impl {
         self.end_event()
     }
     fn Signal(&self, pfence: Ref<ID3D12Fence>, value: u64) -> windows_core::Result<()> {
-        self.signal(pfence, value)
+        let began = std::time::Instant::now();
+        let r = self.signal(pfence, value);
+        QueueCounts::add(&self.device.core.queue_counts.calls_us, began);
+        r
     }
     fn Wait(&self, pfence: Ref<ID3D12Fence>, value: u64) -> windows_core::Result<()> {
-        self.wait(pfence, value)
+        let began = std::time::Instant::now();
+        let r = self.wait(pfence, value);
+        QueueCounts::add(&self.device.core.queue_counts.calls_us, began);
+        r
     }
     fn GetTimestampFrequency(&self) -> windows_core::Result<u64> {
         self.get_timestamp_frequency()
