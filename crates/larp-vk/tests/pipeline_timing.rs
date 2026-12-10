@@ -373,6 +373,54 @@ fn optimised_links_made_cold_from_the_store_and_from_the_driver_alone() {
     );
 }
 
+/// Whether an optimised link of a vertex pipeline leaves the driver
+/// anything to keep in the pipeline cache it is made with, with the vertex
+/// input set at the draw and with it in the vertex input library.
+#[test]
+#[ignore = "a measurement: run with --ignored --nocapture"]
+fn optimised_links_of_vertex_pipelines_with_and_without_dynamic_vertex_input() {
+    let Some(gpu) = gpu() else { return };
+    let caps = *gpu.device.caps();
+    if !caps.graphics_pipeline_library || !caps.vertex_input_dynamic_state {
+        return eprintln!("skipped: no graphics pipeline libraries or dynamic vertex input");
+    }
+    for dynamic in [true, false] {
+        let descs = permutations(nonce());
+        let kept = Scratch::new(if dynamic {
+            "timing-vi-dynamic"
+        } else {
+            "timing-vi-static"
+        });
+        let engine = || {
+            let mut dynamics = Dynamics::of(&caps);
+            dynamics.vertex_input = dynamic;
+            Engine::new(
+                gpu.device.clone(),
+                EngineOptions {
+                    link_mode: Some(LinkMode::FastLink),
+                    pipelines_dir: Some(kept.0.clone()),
+                    heap_capacity: HEAP,
+                    dynamics: Some(dynamics),
+                    ..EngineOptions::default()
+                },
+            )
+            .unwrap()
+        };
+        for round in ["cold", "from the store"] {
+            let e = engine();
+            let o = optimise_all(&e, &descs).optimised;
+            eprintln!(
+                "vertex input dynamic {dynamic}, {round}: {} optimised links {:.1} ms each                  (compiled {}, loaded {}, uncached {})",
+                o.n(),
+                o.ms() / o.n().max(1) as f64,
+                o.compiled.n,
+                o.loaded.n,
+                o.uncached.n
+            );
+        }
+    }
+}
+
 #[test]
 #[ignore = "a measurement: run with --ignored --nocapture"]
 fn whole_pipelines_made_cold_and_from_the_store() {

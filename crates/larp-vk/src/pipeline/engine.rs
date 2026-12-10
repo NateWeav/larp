@@ -503,7 +503,9 @@ impl Engine {
             "descriptor buffers need VK_EXT_descriptor_buffer and VK_EXT_mutable_descriptor_type"
         );
         let offered = Dynamics::of(&caps);
-        let dynamics = options.dynamics.unwrap_or(offered);
+        let dynamics = options
+            .dynamics
+            .unwrap_or_else(|| chosen(offered, device.adapter.identity.driver_id));
         ensure!(
             subset(&dynamics, &offered),
             "dynamic states asked for that the device lacks: {dynamics:?} of {offered:?}"
@@ -1127,6 +1129,26 @@ impl Drop for Engine {
         for w in self.workers.drain(..) {
             let _ = w.join();
         }
+    }
+}
+
+/// The states an engine makes dynamic by default of those the device
+/// offers: all of them, but the vertex input on AMD's own driver. That
+/// driver keeps nothing in the pipeline cache it is given for an optimised
+/// link of a vertex pipeline whose vertex input is set at the draw (and
+/// keeps those of mesh pipelines, and of vertex pipelines whose input is
+/// in their vertex input library): every such link was compiled again at
+/// every start, some 460 of them in a session at about 220 ms of the
+/// driver's each, where one from the store takes a millisecond
+/// (`tests/pipeline_timing.rs`,
+/// `optimised_links_of_vertex_pipelines_with_and_without_dynamic_vertex_input`).
+/// The input in the library makes a vertex input library per input layout
+/// rather than per primitive class (made in microseconds, nothing to
+/// keep), and only the strides are set at the draw.
+fn chosen(offered: Dynamics, driver: i32) -> Dynamics {
+    Dynamics {
+        vertex_input: offered.vertex_input && driver != vk::DriverId::AMD_PROPRIETARY.as_raw(),
+        ..offered
     }
 }
 
@@ -2346,6 +2368,50 @@ fn empty_fragment_shader() -> Vec<u32> {
 
 #[cfg(test)]
 mod tests {
+    /// AMD's own driver gets the vertex input in the vertex input library
+    /// (its optimised links of vertex pipelines are then kept in the
+    /// store); every other driver keeps it dynamic where offered, and no
+    /// other state changes.
+    #[test]
+    fn the_vertex_input_is_static_by_default_on_amd_s_own_driver_alone() {
+        use ash::vk::DriverId;
+        let offered = super::Dynamics {
+            vertex_input: true,
+            clip_control: true,
+            blend_enable: true,
+            ..super::Dynamics::default()
+        };
+        let amd = super::chosen(offered, DriverId::AMD_PROPRIETARY.as_raw());
+        assert!(!amd.vertex_input);
+        assert_eq!(
+            super::Dynamics {
+                vertex_input: true,
+                ..amd
+            },
+            offered
+        );
+        for other in [
+            DriverId::NVIDIA_PROPRIETARY,
+            DriverId::MESA_RADV,
+            DriverId::AMD_OPEN_SOURCE,
+        ] {
+            assert_eq!(
+                super::chosen(offered, other.as_raw()),
+                offered,
+                "{}",
+                other.as_raw()
+            );
+        }
+        let without = super::Dynamics {
+            vertex_input: false,
+            ..offered
+        };
+        assert_eq!(
+            super::chosen(without, DriverId::MESA_RADV.as_raw()),
+            without
+        );
+    }
+
     /// The optimisation queue takes the most drawn link first (the
     /// oldest of equals) and lets go of the least drawn when full.
     #[test]
