@@ -1242,8 +1242,11 @@ pub(crate) fn warm_presentation(device: &ID3D12Device, loading: Option<std::thre
                 ),
                 Err(e) => tracing::info!(error = %e, "d3d12 on vulkan: no present made ahead"),
             }
-            drop(queue);
+            // The device's address leaves the list while the queue still
+            // holds the device: a later device at that address is never
+            // taken for this one.
             done();
+            drop(queue);
         });
     if let Err(e) = spawned {
         WARMING
