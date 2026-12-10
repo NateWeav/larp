@@ -903,12 +903,18 @@ fn a_pipeline_whose_parts_are_kept_is_passed_over_when_made_only_to_keep_them() 
             return;
         }
         let links = made.fast_links.n + made.inline_links.n() + made.whole.n();
+        // The names of what was kept, as a warm start asks for them
+        // without describing the pipeline (`larp-gpu`'s warm manifest).
+        let _ = larp_vk::d3d12::pso::take_kept_names();
         let again = warm_only(|| graphics_pso(&device, host, &rs, &vs, &ps));
         assert_eq!(
             again.as_ref().err().map(|e| e.code()),
             Some(windows::Win32::Foundation::E_ABORT),
             "kept parts: passed over"
         );
+        let names = larp_vk::d3d12::pso::take_kept_names().expect("the names described");
+        assert!(larp_vk::d3d12::pso::kept(&device, &names), "{names}");
+        assert_eq!(larp_vk::d3d12::pso::take_kept_names(), None, "taken");
         assert_eq!(PASSED_OVER.load(Relaxed), before + 1);
         let after = engine_counts(&device).expect("our device");
         assert_eq!(
@@ -920,10 +926,11 @@ fn a_pipeline_whose_parts_are_kept_is_passed_over_when_made_only_to_keep_them() 
             graphics_pso(&device, host, &rs, &vs, &ps).is_ok(),
             "outside warm_only: made"
         );
-        assert!(
-            warm_only(|| graphics_pso(&device, host, &rs, &vs, &other)).is_ok(),
-            "a new pixel shader: made"
-        );
+        let _ = larp_vk::d3d12::pso::take_kept_names();
+        let new = warm_only(|| graphics_pso(&device, host, &rs, &vs, &other));
+        let other_names = larp_vk::d3d12::pso::take_kept_names().expect("the names described");
+        assert_ne!(other_names, names);
+        assert!(new.is_ok(), "a new pixel shader: made");
         assert_eq!(PASSED_OVER.load(Relaxed), before + 1);
     });
 }

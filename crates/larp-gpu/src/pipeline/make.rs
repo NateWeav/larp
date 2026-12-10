@@ -241,7 +241,7 @@ impl Pending {
             super::manifest::mode(),
             warming,
             expected.is_some(),
-            expected.as_deref().is_some_and(super::blobs::on_disk),
+            expected.as_deref().is_some_and(super::manifest::on_disk),
         );
         let skip = decision == super::manifest::Warm::Skip;
         let warmed = warm_or_make(
@@ -249,7 +249,7 @@ impl Pending {
             || {
                 forget_described();
                 let (made, passed) = super::blobs::unless_on_disk(warming, host);
-                let name = super::blobs::take_last_name();
+                let name = super::manifest::take_last_name();
                 let checked = match (decision, expected.as_deref()) {
                     (super::manifest::Warm::Verify, Some(expected)) => {
                         super::manifest::verified(&self.key, expected, name.as_deref())
@@ -268,7 +268,7 @@ impl Pending {
                 forget_described();
                 let made = host();
                 if made.is_some() {
-                    let name = super::blobs::take_last_name();
+                    let name = super::manifest::take_last_name();
                     super::manifest::note(&self.key, name, super::samplers::take_run_own());
                 }
                 made
@@ -554,10 +554,10 @@ fn passed_over_counted(skip: bool, released: bool) -> (bool, bool) {
 }
 
 /// Forgets what this thread's last description left for the warm manifest
-/// (`super::blobs::take_last_name`, `super::samplers::take_run_own`), before
+/// (`super::manifest::take_last_name`, `super::samplers::take_run_own`), before
 /// [`Pending::make`] describes a pipeline: what it notes is that pipeline's.
 fn forget_described() {
-    let _ = super::blobs::take_last_name();
+    let _ = super::manifest::take_last_name();
     let _ = super::samplers::take_run_own();
 }
 

@@ -1116,7 +1116,12 @@ impl Device_Impl {
         let (desc, kind) = self.graphics(d, &root, limits, &mut h)?;
         let description = *h.finalize().as_bytes();
         check_cached(core, d.cached, &description)?;
-        if WARM_ONLY.get() && core.engine.stored(&desc) {
+        // What a warm start asks the store for, kept for the caller
+        // (`take_kept_names`).
+        let names = core.engine.kept_names(&desc);
+        let stored = WARM_ONLY.get() && core.engine.kept(&names);
+        KEPT_NAMES.set(Some(names));
+        if stored {
             PASSED_OVER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return Err(PassedOver.into());
         }
@@ -1469,6 +1474,37 @@ thread_local! {
     /// This thread creates pipeline states only to have their parts
     /// compiled and kept ([`warm_only`]).
     static WARM_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The store's names of the last graphics pipeline state this thread
+    /// described ([`take_kept_names`]).
+    static KEPT_NAMES: std::cell::Cell<Option<String>> = const { std::cell::Cell::new(None) };
+}
+
+/// The store's names of what the last graphics pipeline state described
+/// on this thread is made from, made or passed over by [`warm_only`]
+/// ([`crate::pipeline::Engine::kept_names`]), taken: what a later start
+/// asks [`kept`] about to pass that pipeline over without describing it
+/// (`larp-gpu`'s warm manifest).
+pub fn take_kept_names() -> Option<String> {
+    KEPT_NAMES.take()
+}
+
+/// Whether `device`'s pipeline engine keeps everything `names` names
+/// ([`take_kept_names`], [`crate::pipeline::Engine::kept`]); `false` on a
+/// device not ours.
+pub fn kept(device: &ID3D12Device, names: &str) -> bool {
+    device
+        .cast_object_ref::<Device>()
+        .is_ok_and(|d| d.core.engine.kept(names))
+}
+
+/// Where `device`'s pipeline engine keeps compiled work (its scope's
+/// folder) and what the names of [`take_kept_names`] follow from beyond a
+/// pipeline's description there ([`crate::pipeline::Engine::naming`]);
+/// `None` on a device not ours, or one keeping nothing on disk.
+pub fn store_naming(device: &ID3D12Device) -> Option<(std::path::PathBuf, String)> {
+    let d = device.cast_object_ref::<Device>().ok()?;
+    let engine = &d.core.engine;
+    Some((engine.store_dir()?.to_path_buf(), engine.naming()))
 }
 
 /// Graphics pipeline states passed over by [`warm_only`].

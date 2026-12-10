@@ -460,3 +460,66 @@ fn another_scope_neither_reads_nor_touches_this_one_and_no_scope_keeps_nothing_o
     gpu.device.wait_idle().unwrap();
     gpu.assert_valid();
 }
+
+/// What [`Engine::kept_names`] names is what [`Engine::stored`] asks the
+/// store for: once a pipeline is made and kept, an engine on the same
+/// scope finds every name kept ([`Engine::kept`], what a warm start asks
+/// without describing the pipeline again), and one on another folder, a
+/// name of a part not kept, or anything not names, is not.
+#[test]
+fn the_names_of_a_pipelines_kept_parts_are_found_by_the_next_engine_and_only_then() {
+    let Some(gpu) = gpu() else { return };
+    if gpu.device.adapter.identity.scope(false).is_none() {
+        eprintln!("skipped: the adapter's identity is incomplete, nothing is kept on disk");
+        return;
+    }
+    let (scratch, other) = (Scratch::new("kept-names"), Scratch::new("kept-names-other"));
+    let modes: &[(LinkMode, usize)] = if gpu.device.caps().graphics_pipeline_library {
+        &[
+            (LinkMode::FastLink, 2),
+            (LinkMode::Libraries, 3),
+            (LinkMode::Whole, 1),
+        ]
+    } else {
+        &[(LinkMode::Whole, 1)]
+    };
+    for (salt, &(mode, n)) in modes.iter().enumerate() {
+        let salt = 100 + salt as u32;
+        let first = engine(&gpu.device, mode, &scratch.0, false);
+        let descs = descs(salt);
+        let before: Vec<String> = descs.iter().map(|d| first.kept_names(d)).collect();
+        for names in &before {
+            assert_eq!(names.split('+').count(), n, "{mode:?}: {names}");
+            assert!(!first.kept(names), "{mode:?}: nothing made yet");
+        }
+        let made = make_all(&first, salt);
+        drop(made);
+        drop(first);
+        let second = engine(&gpu.device, mode, &scratch.0, false);
+        let elsewhere = engine(&gpu.device, mode, &other.0, false);
+        for (d, names) in descs.iter().zip(&before) {
+            assert_eq!(&second.kept_names(d), names, "{mode:?}: the same names");
+            if mode == LinkMode::Whole {
+                // AMD's driver keeps nothing of a whole pipeline in an
+                // application's cache: there may be nothing to find.
+                assert_eq!(second.kept(names), second.stored(d), "{mode:?}");
+                continue;
+            }
+            assert!(second.kept(names), "{mode:?}: {names}");
+            assert!(second.stored(d), "{mode:?}");
+            assert!(!elsewhere.kept(names), "{mode:?}: another folder");
+            let mut one_off: Vec<&str> = names.split('+').collect();
+            let unknown = "0123456789abcdef0123456789abcdef".to_owned();
+            one_off[0] = &unknown;
+            assert!(
+                !second.kept(&one_off.join("+")),
+                "{mode:?}: a part not kept"
+            );
+        }
+        for bad in ["", "+", "abc", "0123456789ABCDEF0123456789ABCDEF"] {
+            assert!(!second.kept(bad), "{bad:?}");
+        }
+    }
+    gpu.device.wait_idle().unwrap();
+    gpu.assert_valid();
+}

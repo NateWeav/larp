@@ -736,18 +736,54 @@ impl Engine {
     /// libraries keep nothing (their driver data is empty) and are made in
     /// microseconds; they count as kept.
     pub fn stored(&self, desc: &GraphicsDesc) -> bool {
-        let s = &self.shared;
+        self.kept(&self.kept_names(desc))
+    }
+
+    /// The store's names of what [`Engine::stored`] asks for of `desc`:
+    /// its pre-rasterization and fragment libraries and its optimised
+    /// link (`Libraries`), the libraries (`FastLink`) or the whole
+    /// pipeline (`Whole`), joined by `+`. What a warm start asks
+    /// [`Engine::kept`] for without describing the pipeline again
+    /// (`larp-gpu`'s warm manifest).
+    pub fn kept_names(&self, desc: &GraphicsDesc) -> String {
         let parts = self.parts(desc);
-        let kept = |key: Key| s.store.has(&key.name());
-        match s.mode {
-            LinkMode::Whole => kept(parts.pipeline("whole")),
-            mode => {
-                [Part::PreRaster, Part::Fragment]
-                    .iter()
-                    .all(|&p| parts.get(p).is_none_or(kept))
-                    && (mode == LinkMode::FastLink || kept(parts.pipeline("optimised")))
+        let names: Vec<String> = match self.shared.mode {
+            LinkMode::Whole => vec![parts.pipeline("whole").name()],
+            mode => [Part::PreRaster, Part::Fragment]
+                .iter()
+                .filter_map(|&p| parts.get(p))
+                .chain((mode == LinkMode::Libraries).then(|| parts.pipeline("optimised")))
+                .map(|k| k.name())
+                .collect(),
+        };
+        names.join("+")
+    }
+
+    /// Whether every entry of `names` ([`Engine::kept_names`]) is kept in
+    /// the store; `false` for none, or a name that is not one.
+    pub fn kept(&self, names: &str) -> bool {
+        let mut any = false;
+        for name in names.split('+') {
+            if name.len() != 32 || !name.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return false;
             }
+            if !self.shared.store.has(name) {
+                return false;
+            }
+            any = true;
         }
+        any
+    }
+
+    /// What the names of [`Engine::kept_names`] follow from beyond a
+    /// pipeline's description and the store's scope: the link mode, the
+    /// descriptor mode, the dynamic states and the libraries' flavour.
+    pub fn naming(&self) -> String {
+        let s = &self.shared;
+        format!(
+            "{:?} {:?} {:?} {:?}",
+            s.mode, s.descriptors, s.dynamics, s.flavour
+        )
     }
 
     /// A compute pipeline (`CreateComputePipelineState`). Identical

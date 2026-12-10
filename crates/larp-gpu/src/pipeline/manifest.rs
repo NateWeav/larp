@@ -23,6 +23,17 @@
 //! whole, to a temporary name renamed over it, by whoever saves the list of
 //! creations (`super::blobs::save_created`), when something changed.
 //!
+//! On the Vulkan host, which keeps no blobs, a pipeline's name is what its
+//! engine would ask its store for: the names of its pre-rasterization and
+//! fragment libraries and its optimised link
+//! (`larp_vk::pipeline::Engine::kept_names`, three 16-byte names), and a
+//! pipeline is passed over only where the store keeps every one of them
+//! (`larp_vk::d3d12::pso::kept`), so never where a part it needs would be
+//! compiled. The file is [`FILE_VK`] in the store's scope folder (adapter,
+//! driver, robust access), its records 64 bytes, and its identity also
+//! holds what the engine names its parts by beyond a description (link and
+//! descriptor modes, dynamic states, the libraries' flavour).
+//!
 //! `LARP_WARM_MANIFEST` (read as `larp_core::switch::word_in` reads a word):
 //! unset, empty, `1`, `on`, `true` or `yes` on; `0`, `off`, `false` or `no`
 //! off; `verify` makes each pipeline the manifest would pass over anyway and
@@ -38,13 +49,18 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 const FILE: &str = "warm-manifest-v1.bin";
+/// The Vulkan host's, in its store's scope folder (beside the folders of
+/// entries, which the store lists alone).
+const FILE_VK: &str = "warm-manifest-vk-v1.bin";
 const MAGIC: &[u8; 8] = b"VICMAN01";
 /// The first of the identity's parts: a change of the format or of what a
 /// name follows from changes it.
 const VERSION: &[u8] = b"warm-manifest-v1";
 const IDENTITY: usize = 32;
 const HEADER: usize = MAGIC.len() + IDENTITY;
-const RECORD: usize = 32;
+/// A name's bytes: a D3D12 blob's (16), or on Vulkan three parts' (48).
+const NAME: usize = 16;
+const NAME_VK: usize = 48;
 
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging and this switch itself.
@@ -118,10 +134,14 @@ pub(crate) fn warm_decision(mode: Mode, warming: bool, listed: bool, on_disk: bo
 pub(crate) static SKIPPED: AtomicU64 = AtomicU64::new(0);
 pub(crate) static MISMATCHED: AtomicU64 = AtomicU64::new(0);
 
-type Entries = HashMap<[u8; 16], [u8; 16]>;
+/// A name as kept: its first [`NAME`] or [`NAME_VK`] bytes, the rest zero.
+type Name = [u8; NAME_VK];
+type Entries = HashMap<[u8; 16], Name>;
 
 struct Loaded {
     mode: Mode,
+    /// The bytes of a name: [`NAME`], or [`NAME_VK`] on the Vulkan host.
+    width: usize,
     path: PathBuf,
     identity: [u8; IDENTITY],
     state: Mutex<State>,
@@ -153,15 +173,24 @@ pub(crate) fn load() {
         tracing::info!("pipeline warm manifest: off (LARP_WARM_MANIFEST)");
         return;
     }
-    let Some(dir) = super::blobs::entries_dir() else {
-        tracing::debug!("pipeline warm manifest: off, the pipelines' blobs are not kept on disk");
-        return;
+    let (dir, file, width, naming) = if crate::host::on_vulkan() {
+        let Some((dir, naming)) = vulkan_store() else {
+            tracing::debug!("pipeline warm manifest: off, the Vulkan pipeline store keeps nothing on disk");
+            return;
+        };
+        (dir, FILE_VK, NAME_VK, Some(naming))
+    } else {
+        let Some(dir) = super::blobs::entries_dir() else {
+            tracing::debug!("pipeline warm manifest: off, the pipelines' blobs are not kept on disk");
+            return;
+        };
+        (dir.to_path_buf(), FILE, NAME, None)
     };
     let began = std::time::Instant::now();
-    let Some(identity) = identity_now(dir) else { return };
-    let path = dir.join(FILE);
+    let Some(identity) = identity_now(&dir, naming) else { return };
+    let path = dir.join(file);
     let (entries, found) = match std::fs::read(&path) {
-        Ok(bytes) => match decode(&bytes, &identity) {
+        Ok(bytes) => match decode(&bytes, &identity, width) {
             Some(entries) => (entries, "this build's"),
             None => (Entries::new(), "another build's, replaced at the next save"),
         },
@@ -172,7 +201,7 @@ pub(crate) fn load() {
         }
     };
     let count = entries.len();
-    let loaded = Loaded { mode, path, identity, state: Mutex::new(State { entries, dirty: false }) };
+    let loaded = Loaded { mode, width, path, identity, state: Mutex::new(State { entries, dirty: false }) };
     if MANIFEST.set(loaded).is_err() {
         return;
     }
@@ -189,12 +218,38 @@ pub(crate) fn mode() -> Mode {
     MANIFEST.get().map_or(Mode::Off, |loaded| loaded.mode)
 }
 
-/// The blob's name the manifest has for the title pipeline with `key`.
+/// The blob's name the manifest has for the title pipeline with `key`
+/// (on Vulkan, its parts' names joined by `+`).
 pub(crate) fn expected(key: &str) -> Option<String> {
     let loaded = MANIFEST.get()?;
     let key = hex16(key)?;
     let name = *state(loaded).entries.get(&key)?;
-    Some(to_hex(&name))
+    Some(name_text(&name, loaded.width))
+}
+
+/// Whether what `name` ([`expected`]) names is kept: the blob on disk or
+/// queued (`super::blobs::on_disk`), on Vulkan every part in the store.
+pub(crate) fn on_disk(name: &str) -> bool {
+    if crate::host::on_vulkan() {
+        return crate::host::host().is_some_and(|h| larp_vk::d3d12::pso::kept(&h.device, name));
+    }
+    super::blobs::on_disk(name)
+}
+
+/// The name the last pipeline described on this thread was made or passed
+/// over under, taken: its blob's (`super::blobs::take_last_name`), on
+/// Vulkan its parts' (`larp_vk::d3d12::pso::take_kept_names`).
+pub(crate) fn take_last_name() -> Option<String> {
+    let blob = super::blobs::take_last_name();
+    if crate::host::on_vulkan() {
+        return larp_vk::d3d12::pso::take_kept_names();
+    }
+    blob
+}
+
+/// The Vulkan host's store folder and what its names follow from.
+fn vulkan_store() -> Option<(PathBuf, String)> {
+    larp_vk::d3d12::pso::store_naming(&crate::host::host()?.device)
 }
 
 /// The title pipeline with `key` was made, loaded or passed over under the
@@ -221,8 +276,30 @@ fn described_into(entries: &mut Entries, key: &str, name: Option<&str>, run_own:
 
 /// Puts `key`'s `name` in `entries`; whether that changed them.
 fn note_into(entries: &mut Entries, key: &str, name: &str) -> bool {
-    let (Some(key), Some(name)) = (hex16(key), hex16(name)) else { return false };
+    let (Some(key), Some(name)) = (hex16(key), name_bytes(name)) else { return false };
     entries.insert(key, name) != Some(name)
+}
+
+/// A name as kept: one of 32 lower-case hex digits (a blob's), or up to
+/// three of them joined by `+` (a Vulkan pipeline's parts), each 16
+/// bytes in turn; `None` for anything else.
+fn name_bytes(text: &str) -> Option<Name> {
+    let mut out = [0u8; NAME_VK];
+    for (n, part) in text.split('+').enumerate() {
+        out.get_mut(n * 16..n * 16 + 16)?.copy_from_slice(&hex16(part)?);
+    }
+    Some(out)
+}
+
+/// The text of a name of `width` bytes: [`name_bytes`] back, its parts of
+/// zeros left out.
+fn name_text(name: &Name, width: usize) -> String {
+    name[..width]
+        .chunks_exact(16)
+        .filter(|c| c.iter().any(|&b| b != 0))
+        .map(|c| to_hex(c.try_into().expect("16 bytes")))
+        .collect::<Vec<_>>()
+        .join("+")
 }
 
 /// Drops the entry of the title pipeline with `key`.
@@ -258,7 +335,7 @@ pub(crate) fn verified(key: &str, expected: &str, actual: Option<&str>) -> bool 
 pub(crate) fn flush() -> Option<io::Result<usize>> {
     let loaded = MANIFEST.get()?;
     let _one = FLUSHING.lock().unwrap_or_else(|e| e.into_inner());
-    let entries: Vec<([u8; 16], [u8; 16])> = {
+    let entries: Vec<([u8; 16], Name)> = {
         let mut state = state(loaded);
         if !state.dirty {
             return None;
@@ -267,7 +344,7 @@ pub(crate) fn flush() -> Option<io::Result<usize>> {
         state.entries.iter().map(|(k, v)| (*k, *v)).collect()
     };
     let count = entries.len();
-    let bytes = encode(&loaded.identity, entries);
+    let bytes = encode(&loaded.identity, entries, loaded.width);
     match write_whole(&loaded.path, &bytes) {
         Ok(()) => {
             tracing::debug!(
@@ -285,31 +362,35 @@ pub(crate) fn flush() -> Option<io::Result<usize>> {
     }
 }
 
-/// The file's entries, if it is a manifest of `identity`.
-fn decode(bytes: &[u8], identity: &[u8; IDENTITY]) -> Option<Entries> {
+/// The file's entries, if it is a manifest of `identity` whose names are
+/// `width` bytes.
+fn decode(bytes: &[u8], identity: &[u8; IDENTITY], width: usize) -> Option<Entries> {
     if bytes.len() < HEADER || &bytes[..MAGIC.len()] != MAGIC || bytes[MAGIC.len()..HEADER] != identity[..] {
         return None;
     }
     let mut entries = Entries::new();
     // `chunks_exact` leaves a torn last record out.
-    for record in bytes[HEADER..].chunks_exact(RECORD) {
+    for record in bytes[HEADER..].chunks_exact(16 + width) {
         let (key, name) = record.split_at(16);
-        if let (Ok(key), Ok(name)) = (key.try_into(), name.try_into()) {
-            entries.insert(key, name);
+        let mut kept = [0u8; NAME_VK];
+        kept[..width].copy_from_slice(name);
+        if let Ok(key) = key.try_into() {
+            entries.insert(key, kept);
         }
     }
     Some(entries)
 }
 
-/// The file of `entries` (in sorted order, so that one content is one file).
-fn encode(identity: &[u8; IDENTITY], mut entries: Vec<([u8; 16], [u8; 16])>) -> Vec<u8> {
+/// The file of `entries`, names of `width` bytes (in sorted order, so that
+/// one content is one file).
+fn encode(identity: &[u8; IDENTITY], mut entries: Vec<([u8; 16], Name)>, width: usize) -> Vec<u8> {
     entries.sort_unstable();
-    let mut bytes = Vec::with_capacity(HEADER + entries.len() * RECORD);
+    let mut bytes = Vec::with_capacity(HEADER + entries.len() * (16 + width));
     bytes.extend_from_slice(MAGIC);
     bytes.extend_from_slice(identity);
     for (key, name) in entries {
         bytes.extend_from_slice(&key);
-        bytes.extend_from_slice(&name);
+        bytes.extend_from_slice(&name[..width]);
     }
     bytes
 }
@@ -381,6 +462,10 @@ struct Parts {
     modules: [Vec<u8>; 2],
     /// The `LARP_` and `VKD3D_` variables that may change a description.
     env: Vec<(Vec<u8>, Vec<u8>)>,
+    /// On the Vulkan host, what its engine names a pipeline's parts by
+    /// beyond the description (`larp_vk::d3d12::pso::store_naming`);
+    /// `None` on D3D12, whose identity is then what it always was.
+    naming: Option<String>,
 }
 
 impl Parts {
@@ -409,12 +494,16 @@ impl Parts {
             part(key);
             part(value);
         }
+        if let Some(naming) = &self.naming {
+            part(b"vulkan engine");
+            part(naming.as_bytes());
+        }
         *hash.finalize().as_bytes()
     }
 }
 
 /// This run's identity, `None` (no manifest) if the executable cannot be read.
-fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
+fn identity_now(dir: &Path, naming: Option<String>) -> Option<[u8; IDENTITY]> {
     let exe = match exe_hash() {
         Ok(exe) => exe,
         Err(e) => {
@@ -435,6 +524,7 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
         samplers: super::samplers::identity(),
         modules: [module("d3d12.dll"), module("D3D12Core.dll")],
         env: blob_env(std::env::vars_os()),
+        naming,
     };
     Some(parts.identity())
 }
@@ -558,13 +648,14 @@ mod tests {
             samplers: b"title places",
             modules: [b"d3d12.dll: C:/w/d3d12.dll".to_vec(), b"D3D12Core.dll: not loaded".to_vec()],
             env: vec![(b"LARP_X".to_vec(), b"1".to_vec())],
+            naming: None,
         }
     }
 
     #[test]
     fn every_part_changes_the_identity() {
         type Flip = fn(&mut Parts);
-        let flips: [(&str, Flip); 15] = [
+        let flips: [(&str, Flip); 17] = [
             ("dir", |p| p.dir.push(b'2')),
             ("exe", |p| p.exe[31] ^= 1),
             ("translation settings", |p| p.translation[0] ^= 1),
@@ -582,6 +673,9 @@ mod tests {
             ("env added", |p| p.env.push((b"VKD3D_CONFIG".to_vec(), b"fault".to_vec()))),
             // Length prefixes: moving a byte between parts is a change.
             ("env split", |p| p.env[0] = (b"LARP_X1".to_vec(), Vec::new())),
+            // The Vulkan engine's naming, and another of it.
+            ("vulkan naming", |p| p.naming = Some("FastLink Buffer".into())),
+            ("vulkan naming changed", |p| p.naming = Some("Libraries Buffer".into())),
         ];
         let base = parts().identity();
         assert_eq!(base, parts().identity(), "deterministic");
@@ -610,13 +704,13 @@ mod tests {
     #[test]
     fn changing_tracy_settings_reuses_the_warm_manifest() {
         let base = parts();
-        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        let bytes = encode(&base.identity(), vec![(name(1), kept(2))], NAME);
         for (key, value) in [("LARP_TRACY_FINE", "1"), ("LARP_TRACY_WAIT", "10")] {
             let mut recording = base.clone();
             recording.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
-            let entries = decode(&bytes, &recording.identity())
+            let entries = decode(&bytes, &recording.identity(), NAME)
                 .unwrap_or_else(|| panic!("{key} invalidated the manifest"));
-            assert_eq!(entries.get(&name(1)), Some(&name(2)));
+            assert_eq!(entries.get(&name(1)), Some(&kept(2)));
         }
     }
 
@@ -639,35 +733,43 @@ mod tests {
         [n; 16]
     }
 
+    /// A D3D12 blob's name of `n`s, as kept.
+    fn kept(n: u8) -> Name {
+        let mut out = [0; NAME_VK];
+        out[..NAME].copy_from_slice(&name(n));
+        out
+    }
+
     #[test]
     fn the_file_round_trips_and_reads_safely() {
+        const RECORD: usize = 16 + NAME;
         let identity = [7u8; IDENTITY];
-        let entries = vec![(name(1), name(2)), (name(3), name(4)), (name(5), name(6))];
-        let bytes = encode(&identity, entries.clone());
+        let entries = vec![(name(1), kept(2)), (name(3), kept(4)), (name(5), kept(6))];
+        let bytes = encode(&identity, entries.clone(), NAME);
         assert_eq!(bytes.len(), HEADER + 3 * RECORD);
         let expected: Entries = entries.iter().copied().collect();
-        assert_eq!(decode(&bytes, &identity), Some(expected.clone()));
+        assert_eq!(decode(&bytes, &identity, NAME), Some(expected.clone()));
         // Sorted: one content is one file.
-        assert_eq!(bytes, encode(&identity, entries.iter().rev().copied().collect()));
+        assert_eq!(bytes, encode(&identity, entries.iter().rev().copied().collect(), NAME));
 
         // A torn last record is left out.
         let mut torn = bytes.clone();
         torn.extend_from_slice(&[9; RECORD - 1]);
-        assert_eq!(decode(&torn, &identity), Some(expected.clone()));
+        assert_eq!(decode(&torn, &identity, NAME), Some(expected.clone()));
 
         // Another build's, another format's, or no manifest at all.
-        assert_eq!(decode(&bytes, &[8u8; IDENTITY]), None);
+        assert_eq!(decode(&bytes, &[8u8; IDENTITY], NAME), None);
         let mut magic = bytes.clone();
         magic[0] ^= 1;
-        assert_eq!(decode(&magic, &identity), None);
-        assert_eq!(decode(&bytes[..HEADER - 1], &identity), None);
-        assert_eq!(decode(&bytes[..HEADER], &identity), Some(Entries::new()));
+        assert_eq!(decode(&magic, &identity, NAME), None);
+        assert_eq!(decode(&bytes[..HEADER - 1], &identity, NAME), None);
+        assert_eq!(decode(&bytes[..HEADER], &identity, NAME), Some(Entries::new()));
 
         // Of two records of one key, the later wins.
         let mut twice = bytes.clone();
         twice.extend_from_slice(&name(3));
         twice.extend_from_slice(&name(9));
-        assert_eq!(decode(&twice, &identity).unwrap().get(&name(3)), Some(&name(9)));
+        assert_eq!(decode(&twice, &identity, NAME).unwrap().get(&name(3)), Some(&kept(9)));
 
         // Written whole and read back.
         let nonce = std::time::UNIX_EPOCH.elapsed().unwrap_or_default().as_nanos();
@@ -703,7 +805,37 @@ mod tests {
             assert!(!note_into(&mut entries, key, bad));
         }
         assert_eq!(entries.len(), 1);
-        assert_eq!(entries.get(&hex16(key).unwrap()).map(to_hex).as_deref(), Some(name));
+        assert_eq!(entries.get(&hex16(key).unwrap()).map(|n| name_text(n, NAME)).as_deref(), Some(name));
+    }
+
+    /// On the Vulkan host a name is its parts' names joined by `+`: up to
+    /// three of 32 hex digits each, kept in 48 bytes and read back the
+    /// same, a file of them in records of 64 bytes; more parts, or a part
+    /// that is not 32 hex digits, are not kept.
+    #[test]
+    fn a_vulkan_pipelines_parts_are_kept_as_its_name() {
+        let key = "0123456789abcdef0123456789abcdef";
+        let (a, b, c) = (
+            "fedcba9876543210fedcba9876543210",
+            "00112233445566778899aabbccddeeff",
+            "ffeeddccbbaa99887766554433221100",
+        );
+        let three = format!("{a}+{b}+{c}");
+        let two = format!("{a}+{b}");
+        let mut entries = Entries::new();
+        assert!(note_into(&mut entries, key, &three));
+        let kept = entries[&hex16(key).unwrap()];
+        assert_eq!(name_text(&kept, NAME_VK), three);
+        assert!(note_into(&mut entries, key, &two), "fewer parts are another name");
+        assert_eq!(name_text(&entries[&hex16(key).unwrap()], NAME_VK), two);
+        for bad in [format!("{three}+{a}"), format!("{a}+"), format!("{a}+abc"), String::new()] {
+            assert!(!note_into(&mut entries, key, &bad), "{bad:?}");
+        }
+        let identity = [3u8; IDENTITY];
+        let bytes = encode(&identity, vec![(hex16(key).unwrap(), name_bytes(&three).unwrap())], NAME_VK);
+        assert_eq!(bytes.len(), HEADER + 64);
+        let read = decode(&bytes, &identity, NAME_VK).unwrap();
+        assert_eq!(name_text(&read[&hex16(key).unwrap()], NAME_VK), three);
     }
 
     /// A name with this run's own static sampler places (`super::samplers`)
@@ -719,7 +851,7 @@ mod tests {
         assert!(entries.is_empty());
         assert!(described_into(&mut entries, key, Some(name), false));
         assert!(!described_into(&mut entries, key, None, false), "no name leaves the entry");
-        assert_eq!(entries.get(&hex16(key).unwrap()).map(to_hex).as_deref(), Some(name));
+        assert_eq!(entries.get(&hex16(key).unwrap()).map(|n| name_text(n, NAME)).as_deref(), Some(name));
         // Described again under this run's own name: the older entry goes.
         assert!(described_into(&mut entries, key, Some(later), true));
         assert!(entries.is_empty());
