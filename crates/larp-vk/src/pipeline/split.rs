@@ -456,6 +456,11 @@ fn multisample(h: &mut Hasher, desc: &GraphicsDesc) {
     h.bool(desc.blend.alpha_to_coverage);
 }
 
+/// Whether `desc` is a vertex pipeline whose input layout names a buffer.
+fn has_vertex_bindings(desc: &GraphicsDesc) -> bool {
+    matches!(&desc.geometry, Geometry::Vertex { input, .. } if !input.bindings.is_empty())
+}
+
 /// The dynamic states of `part` of a pipeline of `desc`. Each state is
 /// declared by the part it belongs to only, so that a state dynamic in one
 /// library is dynamic in every library it applies to (the specification's
@@ -471,11 +476,16 @@ pub fn dynamic_states(part: Part, desc: &GraphicsDesc, d: &Dynamics) -> Vec<vk::
                 return out;
             }
             out.extend([S::PRIMITIVE_TOPOLOGY, S::PRIMITIVE_RESTART_ENABLE]);
-            out.push(if d.vertex_input {
-                S::VERTEX_INPUT_EXT
-            } else {
-                S::VERTEX_INPUT_BINDING_STRIDE
-            });
+            if d.vertex_input {
+                out.push(S::VERTEX_INPUT_EXT);
+            } else if has_vertex_bindings(desc) {
+                // Not where the input layout names no buffer: the state
+                // asks for a `vkCmdBindVertexBuffers2` with strides before
+                // every draw (VUID-vkCmdDraw-pStrides-04913), and a draw
+                // of such a pipeline (a triangle made from the vertex
+                // index) binds none.
+                out.push(S::VERTEX_INPUT_BINDING_STRIDE);
+            }
         }
         Part::PreRaster => {
             out.extend([
@@ -946,6 +956,35 @@ mod tests {
         ] {
             assert!(!states.contains(&s), "{}", s.as_raw());
         }
+    }
+
+    /// Where the vertex input is not dynamic, the strides are, but only
+    /// of a pipeline whose input layout names a buffer: the state asks for
+    /// vertex buffers bound with strides before every draw
+    /// (VUID-vkCmdDraw-pStrides-04913), and a draw of a pipeline without
+    /// vertex input binds none.
+    #[test]
+    fn strides_are_dynamic_only_where_the_input_layout_names_a_buffer() {
+        let fixed = Dynamics {
+            vertex_input: false,
+            ..full()
+        };
+        let stride = vk::DynamicState::VERTEX_INPUT_BINDING_STRIDE;
+        let with = all_dynamic_states(&desc(), &fixed);
+        assert!(with.contains(&stride));
+        assert!(!with.contains(&vk::DynamicState::VERTEX_INPUT_EXT));
+        let mut none = desc();
+        let Geometry::Vertex { input, .. } = &mut none.geometry else {
+            unreachable!("a vertex pipeline")
+        };
+        input.bindings.clear();
+        input.attributes.clear();
+        let without = all_dynamic_states(&none, &fixed);
+        assert!(!without.contains(&stride));
+        assert!(!without.contains(&vk::DynamicState::VERTEX_INPUT_EXT));
+        assert!(without.contains(&vk::DynamicState::PRIMITIVE_TOPOLOGY));
+        // Dynamic vertex input is declared either way.
+        assert!(all_dynamic_states(&none, &full()).contains(&vk::DynamicState::VERTEX_INPUT_EXT));
     }
 
     #[test]
