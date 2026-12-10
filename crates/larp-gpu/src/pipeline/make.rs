@@ -74,6 +74,9 @@ pub(crate) struct Pending {
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
+    /// When a thread began to make it ([`Pending::make`]): what a wait for
+    /// it says of its making ([`Pending::making_since`]).
+    making_began: OnceLock<Instant>,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -108,6 +111,7 @@ impl Pending {
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
             base: None,
+            making_began: OnceLock::new(),
         }
     }
 
@@ -129,6 +133,7 @@ impl Pending {
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
             base: Some(base.clone()),
+            making_began: OnceLock::new(),
         }
     }
 
@@ -148,6 +153,21 @@ impl Pending {
         if self.made.get().is_some() {
             return;
         }
+        self.making_began.get_or_init(Instant::now);
+        self.make_timed();
+    }
+
+    /// How long ago a thread began to make it (translation and host
+    /// creation, the compiles of parts it needed included), by whichever
+    /// thread did; `None` before one began. Read by a thread that waited
+    /// for it to be made, it is the making's time (and the moment that
+    /// thread took to wake).
+    fn making_since(&self) -> Option<Duration> {
+        self.making_began.get().map(Instant::elapsed)
+    }
+
+    /// [`Pending::make`]'s work.
+    fn make_timed(&self) {
         // The driver's compiler crashed on this pipeline before: never made,
         // without waking a worker. Ported from RedHex, from eikkapine/jaxe
         // amd 09023980 (larp #208: amdxc64.dll+0x861b9f).
@@ -934,6 +954,10 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
             tracing::info!(
                 ms = waited.as_millis() as u64,
                 made_by_this_thread = here,
+                // The making of this pipeline, by whichever thread made it:
+                // a wait as long is its making, a much longer one a wait for
+                // a worker to take it.
+                making_ms = p.making_since().map_or(-1, |d| d.as_millis() as i64),
                 compute = p.computes(),
                 lasting = p.lasting(),
                 shaders = ?p.shaders,
@@ -3270,6 +3294,18 @@ mod tests {
         assert!(!flushed(0, Duration::from_millis(500), s(120)));
         assert!(flushed(0, s(1), s(120)));
         assert!(flushed(0, s(0), s(0)));
+    }
+
+    #[test]
+    fn a_pipeline_says_since_when_it_is_being_made_once_a_thread_began() {
+        let p = Pending::new(Vec::new(), None);
+        assert_eq!(p.making_since(), None, "not begun");
+        let _ = p.making_began.set(Instant::now() - Duration::from_millis(1013));
+        let since = p.making_since().expect("begun");
+        assert!(since >= Duration::from_millis(1013) && since < Duration::from_secs(5), "{since:?}");
+        // A second making (a thread that found it made) keeps the first's.
+        p.making_began.get_or_init(Instant::now);
+        assert!(p.making_since().expect("begun") >= Duration::from_millis(1013));
     }
 
     #[test]
