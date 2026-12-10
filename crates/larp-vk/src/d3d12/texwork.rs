@@ -414,80 +414,77 @@ impl List {
             }
         });
     }
+}
 
-    /// The texture groups of an enhanced `Barrier` call.
-    pub(crate) fn texture_barriers(&self, list: &[D3D12_TEXTURE_BARRIER]) {
-        let caps = *self.device.core.vk.caps();
-        self.with_textures(End::Barrier, |device, command, pool, t| {
-            let mut out = Vec::new();
-            for b in list {
-                // The begin half of a split barrier: nothing yet.
-                if b.SyncAfter.0 & D3D12_BARRIER_SYNC_SPLIT.0 != 0 {
-                    continue;
-                }
-                let Some(image) = ours_md(&b.pResource).and_then(|r| r.image.clone()) else {
-                    continue;
-                };
-                let units = units_of_range(&image, &b.Subresources);
-                let discard = b.Flags.0 & D3D12_TEXTURE_BARRIER_FLAG_DISCARD.0 != 0
-                    || b.LayoutBefore == D3D12_BARRIER_LAYOUT_UNDEFINED;
-                let (lb, la) = (b.LayoutBefore, b.LayoutAfter);
-                let moves = t.tracker.barrier(
-                    &image,
-                    units,
-                    |u| image.of_layout(image.unit_split(u).2, lb),
-                    |u| image.of_layout(image.unit_split(u).2, la),
-                    discard,
-                );
-                let (src_access, dst_access) = accesses(b.AccessBefore, b.AccessAfter);
-                let mut src_stages = stages(b.SyncBefore, pool.graphics, &caps);
-                let mut dst_stages = stages(b.SyncAfter, pool.graphics, &caps);
-                // A layout move with no stage on a side still has to be
-                // ordered with the work that used the old layout here
-                // (the list's own moves) and the work after.
-                if moves.iter().any(|m| m.old != m.new) {
-                    if src_stages == vk::PipelineStageFlags2::NONE {
-                        src_stages = vk::PipelineStageFlags2::ALL_COMMANDS;
-                    }
-                    if dst_stages == vk::PipelineStageFlags2::NONE {
-                        dst_stages = vk::PipelineStageFlags2::ALL_COMMANDS;
-                    }
-                }
-                let src_access = if src_stages == vk::PipelineStageFlags2::NONE {
-                    vk::AccessFlags2::NONE
-                } else {
-                    src_access
-                };
-                let dst_access = if dst_stages == vk::PipelineStageFlags2::NONE {
-                    vk::AccessFlags2::NONE
-                } else {
-                    dst_access
-                };
-                out.extend(layout::barriers(
-                    &image,
-                    &moves,
-                    layout::Scope {
-                        stages: src_stages,
-                        access: src_access,
-                    },
-                    layout::Scope {
-                        stages: dst_stages,
-                        access: dst_access,
-                    },
-                ));
+/// The image barriers of a texture group of an enhanced `Barrier` call,
+/// added to `out`, the layouts moved in `t`'s tracker; recorded by the
+/// caller with the call's other barriers.
+pub(crate) fn texture_barriers(
+    t: &mut Textures,
+    list: &[D3D12_TEXTURE_BARRIER],
+    graphics: bool,
+    caps: &crate::caps::Caps,
+    out: &mut Vec<vk::ImageMemoryBarrier2<'static>>,
+) {
+    for b in list {
+        // The begin half of a split barrier: nothing yet.
+        if b.SyncAfter.0 & D3D12_BARRIER_SYNC_SPLIT.0 != 0 {
+            continue;
+        }
+        let Some(image) = ours_md(&b.pResource).and_then(|r| r.image.clone()) else {
+            continue;
+        };
+        let units = units_of_range(&image, &b.Subresources);
+        let discard = b.Flags.0 & D3D12_TEXTURE_BARRIER_FLAG_DISCARD.0 != 0
+            || b.LayoutBefore == D3D12_BARRIER_LAYOUT_UNDEFINED;
+        let (lb, la) = (b.LayoutBefore, b.LayoutAfter);
+        let moves = t.tracker.barrier(
+            &image,
+            units,
+            |u| image.of_layout(image.unit_split(u).2, lb),
+            |u| image.of_layout(image.unit_split(u).2, la),
+            discard,
+        );
+        let (src_access, dst_access) = accesses(b.AccessBefore, b.AccessAfter);
+        let mut src_stages = stages(b.SyncBefore, graphics, caps);
+        let mut dst_stages = stages(b.SyncAfter, graphics, caps);
+        // A layout move with no stage on a side still has to be
+        // ordered with the work that used the old layout here
+        // (the list's own moves) and the work after.
+        if moves.iter().any(|m| m.old != m.new) {
+            if src_stages == vk::PipelineStageFlags2::NONE {
+                src_stages = vk::PipelineStageFlags2::ALL_COMMANDS;
             }
-            if !out.is_empty() {
-                // SAFETY: recording; the images are live.
-                unsafe {
-                    device.cmd_pipeline_barrier2(
-                        command,
-                        &vk::DependencyInfo::default().image_memory_barriers(&out),
-                    )
-                };
+            if dst_stages == vk::PipelineStageFlags2::NONE {
+                dst_stages = vk::PipelineStageFlags2::ALL_COMMANDS;
             }
-        });
+        }
+        let src_access = if src_stages == vk::PipelineStageFlags2::NONE {
+            vk::AccessFlags2::NONE
+        } else {
+            src_access
+        };
+        let dst_access = if dst_stages == vk::PipelineStageFlags2::NONE {
+            vk::AccessFlags2::NONE
+        } else {
+            dst_access
+        };
+        out.extend(layout::barriers(
+            &image,
+            &moves,
+            layout::Scope {
+                stages: src_stages,
+                access: src_access,
+            },
+            layout::Scope {
+                stages: dst_stages,
+                access: dst_access,
+            },
+        ));
     }
+}
 
+impl List {
     /// `CopyTextureRegion`.
     pub(crate) fn copy_texture_region(
         &self,

@@ -1026,9 +1026,12 @@ impl List {
             return;
         }
         let caps = *self.device.core.vk.caps();
-        let mut textures: Vec<&[D3D12_TEXTURE_BARRIER]> = Vec::new();
-        self.record(End::Barrier, |device, command, pool| {
+        // One entry and one `vkCmdPipelineBarrier2` for the call: D3D12
+        // takes a call's groups as one barrier, and each entry to the list
+        // and each driver call costs its own.
+        self.with_textures(End::Barrier, |device, command, pool, t| {
             let mut memory = Vec::new();
+            let mut images = Vec::new();
             let mut add = |sync_before, sync_after, access_before, access_after| {
                 let (src_access, dst_access) = accesses(access_before, access_after);
                 memory.push(
@@ -1064,27 +1067,33 @@ impl List {
                     }
                     D3D12_BARRIER_TYPE_TEXTURE => {
                         // SAFETY: as above.
-                        textures.push(unsafe {
-                            std::slice::from_raw_parts(g.Anonymous.pTextureBarriers, n)
-                        });
+                        let list =
+                            unsafe { std::slice::from_raw_parts(g.Anonymous.pTextureBarriers, n) };
+                        crate::d3d12::texwork::texture_barriers(
+                            t,
+                            list,
+                            pool.graphics,
+                            &caps,
+                            &mut images,
+                        );
                     }
                     _ => {}
                 }
             }
-            if !memory.is_empty() {
+            if !memory.is_empty() || !images.is_empty() {
                 // SAFETY: recording; the barriers' stages are of the
-                // pool's family ([`stages`]).
+                // pool's family ([`stages`]); the images are live (the
+                // title's promise until the list has run).
                 unsafe {
                     device.cmd_pipeline_barrier2(
                         command,
-                        &vk::DependencyInfo::default().memory_barriers(&memory),
+                        &vk::DependencyInfo::default()
+                            .memory_barriers(&memory)
+                            .image_memory_barriers(&images),
                     )
                 };
             }
         });
-        for list in textures {
-            self.texture_barriers(list);
-        }
     }
 }
 

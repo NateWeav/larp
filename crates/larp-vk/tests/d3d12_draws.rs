@@ -4697,6 +4697,153 @@ fn indirect_draws_after_direct_ones_are_ready_and_match() {
     assert_eq!(column_pixels(&image), COLUMN_BYTES);
 }
 
+/// One enhanced `Barrier` call of a global group (a dispatch's writes to
+/// the copy after it) and a texture group (a target drawn to, to a copy's
+/// source layout): both are recorded as one barrier, and both the order
+/// and the layout move hold.
+#[test]
+fn one_barrier_call_of_a_global_and_a_texture_group_orders_both() {
+    const SIZE: (u32, u32) = (16, 16);
+    let (vs, ps, cs) = (colored_vs(), constant_colour_ps(), accumulate_cs());
+    let results = run(|host, device| {
+        let p = TwoPoints::new(device, host, (&vs, &ps, &cs));
+        let t = render_target(device, DXGI_FORMAT_R8G8B8A8_UNORM, SIZE, 1);
+        let views = rtvs(device, &[&t]);
+        let dst = output(device, ADDED);
+        let (_vb, vb) = vertices(device, &columns());
+        let back = committed(
+            device,
+            D3D12_HEAP_TYPE_READBACK,
+            (ADDED * 4) as u64,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        );
+        // D3D12 has a texture that enhanced barriers move begin a list in
+        // the common state: a list of its own moves it there first.
+        drawn(device, |l| {
+            barrier(
+                l,
+                &t,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                D3D12_RESOURCE_STATE_COMMON,
+            )
+        });
+        let (_alloc, list) = list(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+        let list7: ID3D12GraphicsCommandList7 = list.cast().expect("a list");
+        let single = |sync: (D3D12_BARRIER_SYNC, D3D12_BARRIER_SYNC),
+                      access: (D3D12_BARRIER_ACCESS, D3D12_BARRIER_ACCESS),
+                      layout: (D3D12_BARRIER_LAYOUT, D3D12_BARRIER_LAYOUT)| {
+            let mut b = [D3D12_TEXTURE_BARRIER {
+                SyncBefore: sync.0,
+                SyncAfter: sync.1,
+                AccessBefore: access.0,
+                AccessAfter: access.1,
+                LayoutBefore: layout.0,
+                LayoutAfter: layout.1,
+                pResource: std::mem::ManuallyDrop::new(Some(t.clone())),
+                Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE {
+                    IndexOrFirstMipLevel: 0xffff_ffff,
+                    ..Default::default()
+                },
+                Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
+            }];
+            let group = D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_TEXTURE,
+                NumBarriers: 1,
+                Anonymous: D3D12_BARRIER_GROUP_0 {
+                    pTextureBarriers: b.as_ptr(),
+                },
+            };
+            // SAFETY: a live list and texture.
+            unsafe {
+                list7.Barrier(&[group]);
+                std::mem::ManuallyDrop::drop(&mut b[0].pResource);
+            }
+        };
+        let global = [D3D12_GLOBAL_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            SyncAfter: D3D12_BARRIER_SYNC_COPY,
+            AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            AccessAfter: D3D12_BARRIER_ACCESS_COPY_SOURCE,
+        }];
+        let mut texture = [D3D12_TEXTURE_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_RENDER_TARGET,
+            SyncAfter: D3D12_BARRIER_SYNC_COPY,
+            AccessBefore: D3D12_BARRIER_ACCESS_RENDER_TARGET,
+            AccessAfter: D3D12_BARRIER_ACCESS_COPY_SOURCE,
+            LayoutBefore: D3D12_BARRIER_LAYOUT_RENDER_TARGET,
+            LayoutAfter: D3D12_BARRIER_LAYOUT_COPY_SOURCE,
+            pResource: std::mem::ManuallyDrop::new(Some(t.clone())),
+            Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE {
+                IndexOrFirstMipLevel: 0xffff_ffff,
+                ..Default::default()
+            },
+            Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
+        }];
+        let groups = [
+            D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_GLOBAL,
+                NumBarriers: 1,
+                Anonymous: D3D12_BARRIER_GROUP_0 {
+                    pGlobalBarriers: global.as_ptr(),
+                },
+            },
+            D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_TEXTURE,
+                NumBarriers: 1,
+                Anonymous: D3D12_BARRIER_GROUP_0 {
+                    pTextureBarriers: texture.as_ptr(),
+                },
+            },
+        ];
+        // SAFETY: live objects.
+        let image = unsafe {
+            single(
+                (D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_SYNC_RENDER_TARGET),
+                (
+                    D3D12_BARRIER_ACCESS_NO_ACCESS,
+                    D3D12_BARRIER_ACCESS_RENDER_TARGET,
+                ),
+                (
+                    D3D12_BARRIER_LAYOUT_COMMON,
+                    D3D12_BARRIER_LAYOUT_RENDER_TARGET,
+                ),
+            );
+            clear(&list, &views, CLEAR);
+            p.set_graphics(&list, &views, SIZE);
+            list.IASetVertexBuffers(0, Some(&[vb]));
+            for (i, c) in COLUMN_COLOURS.iter().enumerate() {
+                colour(&list, *c);
+                draw_column(&list, i as u32);
+            }
+            p.set_compute(&list, &dst);
+            list.Dispatch(1, 1, 1);
+            list7.Barrier(&groups);
+            std::mem::ManuallyDrop::drop(&mut texture[0].pResource);
+            list.CopyResource(&back, &dst);
+            let image = ReadBack::record(device, &list, &t);
+            single(
+                (D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_NONE),
+                (
+                    D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                    D3D12_BARRIER_ACCESS_NO_ACCESS,
+                ),
+                (
+                    D3D12_BARRIER_LAYOUT_COPY_SOURCE,
+                    D3D12_BARRIER_LAYOUT_COMMON,
+                ),
+            );
+            image
+        };
+        execute(device, &list);
+        (image.pixels(), dwords(&back, ADDED), p.added.clone())
+    });
+    let Some((image, back, added)) = same("one barrier of two groups", &results) else {
+        return;
+    };
+    assert_eq!(back, added, "the dispatch's writes, copied after the barrier");
+    assert_eq!(column_pixels(&image), COLUMN_BYTES);
+}
+
 /// Moves each vertex by the four root constants the vertex stage sees:
 /// ours reads them at the vertex block's offset, 0.
 fn offset_vs() -> Code {

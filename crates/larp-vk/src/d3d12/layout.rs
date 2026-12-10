@@ -276,12 +276,45 @@ pub type Summary = Vec<(Arc<Image>, Vec<(u32, Entry, Layout)>)>;
 /// write first ([`Tracker::ensure`], [`Tracker::wrote`]).
 #[derive(Default)]
 pub struct Tracker {
-    images: HashMap<usize, Touched>,
-    written: std::collections::HashSet<(usize, u32)>,
+    images: HashMap<usize, Touched, Quick>,
+    written: std::collections::HashSet<(usize, u32), Quick>,
     /// Of them, those whose pending write is the store of a rendering
     /// scope ([`Tracker::drew`]): ordered for the next scope on them by a
     /// barrier between attachment stages alone.
-    drawn: std::collections::HashSet<(usize, u32)>,
+    drawn: std::collections::HashSet<(usize, u32), Quick>,
+}
+
+/// The tracker's hashing: its keys are texture addresses and subresource
+/// numbers, hashed for every subresource a barrier or a command names,
+/// where SipHash cost a texture barrier more than the driver's call.
+type Quick = std::hash::BuildHasherDefault<QuickHasher>;
+
+/// A multiply-and-rotate hash of whole words (as FxHash), its high half
+/// folded into the low one so aligned addresses spread over the buckets.
+#[derive(Default)]
+pub struct QuickHasher(u64);
+
+impl std::hash::Hasher for QuickHasher {
+    fn finish(&self) -> u64 {
+        self.0 ^ (self.0 >> 32)
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.add(u64::from(b));
+        }
+    }
+    fn write_u32(&mut self, n: u32) {
+        self.add(u64::from(n));
+    }
+    fn write_usize(&mut self, n: usize) {
+        self.add(n as u64);
+    }
+}
+
+impl QuickHasher {
+    fn add(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(0x51_7cc1_b727_220a_95);
+    }
 }
 
 fn key(image: &Arc<Image>) -> usize {
@@ -337,9 +370,15 @@ impl Tracker {
             ],
         });
         let mut out = Vec::new();
+        // `drawn` is a part of `written` (put in only where `written` has
+        // it, taken out wherever it is): with none written, neither has
+        // anything to take out.
+        let pending = !self.written.is_empty();
         for unit in units {
-            self.written.remove(&(k, unit));
-            self.drawn.remove(&(k, unit));
+            if pending {
+                self.written.remove(&(k, unit));
+                self.drawn.remove(&(k, unit));
+            }
             let Some(u) = t.units.get_mut(unit as usize) else {
                 continue;
             };
