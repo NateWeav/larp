@@ -216,11 +216,19 @@ impl Queue {
                 .order
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            // Where the lists are dropped after the fence's value was
+            // issued above, the signal is submitted alone, under the same
+            // locks: a later `Signal` of that value would find it issued
+            // and submit nothing, and the fence would never reach it.
+            let alone = || match signal {
+                Some(s) => core.submit(self.slot, &[], &[], &[s]).is_ok(),
+                None => fence_order.is_some(),
+            };
             let commands = match self.preambles.interleave(&commands[part.clone()]) {
                 Ok(c) => c,
                 Err(e) => {
                     tracing::error!(error = ?e, "d3d12 on vulkan: a submission failed");
-                    return false;
+                    return alone();
                 }
             };
             match core.submit(self.slot, &[], &commands, signal.as_slice()) {
@@ -233,7 +241,7 @@ impl Queue {
                 Err(e) => {
                     self.preambles.submitted(None);
                     tracing::error!(error = ?e, "d3d12 on vulkan: a submission failed");
-                    return false;
+                    return alone();
                 }
             }
         }
