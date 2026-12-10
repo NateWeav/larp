@@ -44,7 +44,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::{Direct3D, Dxgi};
 use windows_core::{ComObject, HRESULT, Interface, Ref, implement};
 
-use crate::d3d12::bind::{Binder, Held};
+use crate::d3d12::bind::{Binder, Held, put};
 use crate::d3d12::core::Core;
 use crate::d3d12::crumbs::Recorder;
 use crate::d3d12::device::Device;
@@ -1233,10 +1233,7 @@ impl ID3D12GraphicsCommandList_Impl for List_Impl {
         self.set_blend_factor(blendfactor)
     }
     fn OMSetStencilRef(&self, stencilref: u32) {
-        self.draw_state(|d| {
-            d.stencil_reference = [stencilref; 2];
-            Ok(())
-        })
+        self.draw_state(|d| Ok(put(&mut d.stencil_reference, [stencilref; 2])))
     }
     fn SetPipelineState(&self, ppipelinestate: windows_core::Ref<ID3D12PipelineState>) {
         self.set_pipeline_state(ppipelinestate)
@@ -1558,10 +1555,7 @@ impl ID3D12GraphicsCommandList1_Impl for List_Impl {
         stub!("ID3D12GraphicsCommandList1::AtomicCopyBufferUINT64")
     }
     fn OMSetDepthBounds(&self, min: f32, max: f32) {
-        self.draw_state(|d| {
-            d.depth_bounds = [min, max];
-            Ok(())
-        })
+        self.draw_state(|d| Ok(put(&mut d.depth_bounds, [min, max])))
     }
     fn SetSamplePositions(
         &self,
@@ -1720,8 +1714,10 @@ impl ID3D12GraphicsCommandList7_Impl for List_Impl {
 impl ID3D12GraphicsCommandList8_Impl for List_Impl {
     fn OMSetFrontAndBackStencilRef(&self, frontstencilref: u32, backstencilref: u32) {
         self.draw_state(|d| {
-            d.stencil_reference = [frontstencilref, backstencilref];
-            Ok(())
+            Ok(put(
+                &mut d.stencil_reference,
+                [frontstencilref, backstencilref],
+            ))
         })
     }
 }
@@ -1731,15 +1727,14 @@ impl ID3D12GraphicsCommandList9_Impl for List_Impl {
         // Drawn with by a pipeline made with `DYNAMIC_DEPTH_BIAS` until the
         // next `SetPipelineState` ([`crate::d3d12::draw`]).
         self.draw_state(|d| {
-            d.depth_bias = Some([depthbias, depthbiasclamp, slopescaleddepthbias]);
-            Ok(())
+            Ok(put(
+                &mut d.depth_bias,
+                Some([depthbias, depthbiasclamp, slopescaleddepthbias]),
+            ))
         })
     }
     fn IASetIndexBufferStripCutValue(&self, ibstripcutvalue: D3D12_INDEX_BUFFER_STRIP_CUT_VALUE) {
-        self.draw_state(|d| {
-            d.strip_cut = ibstripcutvalue;
-            Ok(())
-        })
+        self.draw_state(|d| Ok(put(&mut d.strip_cut, ibstripcutvalue)))
     }
 }
 

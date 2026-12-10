@@ -84,6 +84,15 @@
 //! buffers are found from their GPU addresses
 //! ([`crate::d3d12::query::addresses`]), each bound with the bytes that
 //! are left of its buffer from there, at most the view's size.
+//!
+//! **Repeated draws.** `Binder::ready_draw` is the one place that sets all
+//! of that up. A draw after one that readied the command buffer, with
+//! nothing it readied changed since ([`Binder::ready`] lists what clears
+//! it), takes `Binder::draw_again`: the root arguments flushed (only what
+//! changed: a draw that only changes root constants, views or tables
+//! records just those), a scope begun again on the same attachments where
+//! a barrier, copy, dispatch or the like ended it, and the optimised link
+//! bound where it replaced the fast one.
 
 use std::sync::Arc;
 
@@ -229,6 +238,9 @@ pub struct Scope {
     /// The pipeline state the key was taken for (its index in the
     /// recording's [`Held`]): a draw with the same one needs no check.
     pso: u32,
+    /// What `pso` asks for ([`key_of`]), which `key` serves: a scope
+    /// begun again for its draws is begun with this.
+    wants: Key,
     /// Each attachment's image, its subresources, the moves back to the
     /// layouts the tracker has them in after the scope, and whether the
     /// scope writes it (a read-only depth or stencil attachment is not
@@ -361,10 +373,16 @@ impl End {
     ];
 }
 
-/// What a list did with rendering scopes ([`crate::d3d12::draw`]).
+/// What a list did with rendering scopes ([`crate::d3d12::draw`]), and
+/// its draws.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ScopeCounts {
     pub begun: u64,
+    /// Draws recorded (an `ExecuteIndirect` of draws counts one), and
+    /// those that readied the command buffer in full (`Binder::ready_draw`):
+    /// the rest took the quick path of a repeated draw.
+    pub draws: u64,
+    pub readied: u64,
     /// Scopes ended, by [`End`] (its index in [`End::ALL`]).
     pub ended: [u64; End::ALL.len()],
     /// Calls recorded inside an open scope that would end it if Vulkan
@@ -390,6 +408,8 @@ impl ScopeCounts {
     /// `other` added to these.
     pub fn add(&mut self, other: &ScopeCounts) {
         self.begun += other.begun;
+        self.draws += other.draws;
+        self.readied += other.readied;
         for i in 0..End::ALL.len() {
             self.ended[i] += other.ended[i];
             self.kept[i] += other.kept[i];
@@ -459,6 +479,8 @@ pub fn scope_counts(device: &ID3D12Device) -> Option<ScopeCounts> {
 pub fn scope_counts_line(before: &ScopeCounts, now: &ScopeCounts) -> String {
     let mut d = ScopeCounts {
         begun: now.begun.saturating_sub(before.begun),
+        draws: now.draws.saturating_sub(before.draws),
+        readied: now.readied.saturating_sub(before.readied),
         ..ScopeCounts::default()
     };
     for i in 0..End::ALL.len() {
@@ -473,10 +495,12 @@ pub fn scope_counts_line(before: &ScopeCounts, now: &ScopeCounts) -> String {
             .join(", ")
     };
     format!(
-        "rendering scopes begun {}; ended by {}; kept through {}",
+        "rendering scopes begun {}; ended by {}; kept through {}; draws {}, readied in full {}",
         d.begun,
         named(&d.ended),
-        named(&d.kept)
+        named(&d.kept),
+        d.draws,
+        d.readied
     )
 }
 
@@ -812,6 +836,7 @@ fn begin_scope(
     Some(Scope {
         key,
         pso,
+        wants: key,
         attached,
         colors: color_views,
         depth: depth_view,
@@ -874,6 +899,9 @@ pub struct Bound {
     /// The indices the bound index buffer's view holds (within its
     /// buffer): an indexed draw is bounded to them.
     index_limit: u32,
+    /// The scope the draws [`Binder::ready`] stands for draw in: begun
+    /// again with it where something ended the scope since.
+    key: Option<Key>,
     // What a draw fills before it compares with the above.
     new_viewports: Vec<vk::Viewport>,
     new_scissors: Vec<vk::Rect2D>,
@@ -1210,26 +1238,66 @@ impl Shape {
 impl Binder {
     /// A pass of the host's own (the binary occlusion pass) bound a compute
     /// pipeline and pushed constants of its own layout: the list's are
-    /// bound and pushed again at the next dispatch and draw.
+    /// bound and pushed again at the next dispatch and draw (a draw's
+    /// flush, on its quick path too: nothing else a draw readies is
+    /// touched, so [`Binder::ready`] stays).
     pub(crate) fn disturbed(&mut self) {
         self.compute.forget_bound();
         self.graphics.forget_pushed();
-        self.ready = 0;
     }
 
-    /// A draw the command buffer is ready for ([`Binder::ready`]): only
-    /// the optimised link, where it replaced the fast one since, is bound
-    /// (the pipelines declare the same dynamic states). No reference
-    /// count, lookup or allocation.
-    fn draw_again(&mut self, held: &Held, device: &ash::Device, command: vk::CommandBuffer) {
-        let Some(i) = self.pipeline else { return };
-        let handle = held.get(i).pipeline().handle();
+    /// Readies a draw the command buffer is ready for but for root
+    /// arguments and the scope ([`Binder::ready`]): the root arguments and
+    /// heaps flushed (only what changed is recorded), a scope begun on the
+    /// attachments of the last where something ended it, and the optimised
+    /// link bound where it replaced the fast one since (the pipelines
+    /// declare the same dynamic states). Everything else stays as
+    /// [`Binder::ready_draw`], the one place that sets it up, left it.
+    /// `false` where nothing would be drawn (no area to render to).
+    #[allow(clippy::too_many_arguments)]
+    fn draw_again(
+        &mut self,
+        core: &Core,
+        functions: &Functions,
+        held: &Held,
+        command: vk::CommandBuffer,
+        pool: &Pool,
+        textures: &mut Textures,
+        scopes: &mut Scopes,
+        queries: &mut ListQueryState,
+    ) -> Result<bool> {
+        let device = core.vk.raw();
+        let pso_key = self.pipeline.context("no pipeline state set")?;
+        let key = self.gfx.key.context("ready without a scope key")?;
+        self.flush(held, core, command, pool, true)?;
+        if scopes.open.is_none() {
+            // As `ready_draw` begins one: on the same targets and pipeline
+            // the key was taken for.
+            queries.before_scope(device, command);
+            match begin_scope(
+                device,
+                command,
+                textures,
+                key,
+                pso_key,
+                &self.draw,
+                functions.max_framebuffer,
+            ) {
+                Some(s) => {
+                    scopes.open = Some(s);
+                    scopes.counts.begun += 1;
+                }
+                None => return Ok(false),
+            }
+        }
+        let handle = held.get(pso_key).pipeline().handle();
         if handle != self.gfx.handle {
-            // SAFETY: recording inside the scope the pipeline was readied
-            // in.
+            // SAFETY: recording inside a scope of the pipeline's
+            // attachments (the key).
             unsafe { device.cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, handle) };
             self.gfx.handle = handle;
         }
+        Ok(true)
     }
 
     /// Readies the command buffer for a draw of `shape`, in a rendering
@@ -1249,6 +1317,9 @@ impl Binder {
         queries: &mut ListQueryState,
         shape: Shape,
     ) -> Result<bool> {
+        // Nothing is ready until this succeeds (an error part way leaves
+        // the next draw on this path too).
+        self.ready = 0;
         let device = core.vk.raw();
         let pso_key = self.pipeline.context("no pipeline state set")?;
         let pso = held.get(pso_key);
@@ -1272,7 +1343,7 @@ impl Binder {
             .context("a graphics pipeline state without a description")?;
 
         // The scope: kept where it serves the pipeline.
-        let open = scopes.open.as_ref().map(|s| (s.pso, s.key));
+        let open = scopes.open.as_ref().map(|s| (s.pso, s.wants));
         let key = match open {
             Some((p, k)) if p == pso_key => k,
             _ => {
@@ -1305,6 +1376,7 @@ impl Binder {
                             scopes.counts.kept[End::Targets as usize] += 1;
                         }
                         s.pso = pso_key;
+                        s.wants = k;
                     }
                     None => {}
                 }
@@ -1600,7 +1672,8 @@ impl Binder {
                     .min(u64::from(u32::MAX)) as u32;
             }
         }
-        self.ready |= shape.readies();
+        self.gfx.key = Some(key);
+        self.ready = shape.readies();
         Ok(true)
     }
 }
@@ -1641,26 +1714,29 @@ impl List {
             }
             let b = &mut *o.binder;
             let queries = &mut *o.queries;
-            let drawn = if b.ready & shape.bit() != 0 && o.scopes.is_open() {
-                // Nothing set since a draw of this shape readied the
-                // command buffer, in the scope still open.
-                b.draw_again(o.held, o.device, o.command);
-                queries.at_draw(o.device, o.command);
-                f(o.device, functions, o.command, o.pool, b.gfx.index_limit)
+            o.scopes.counts.draws += 1;
+            let ready = if b.ready & shape.bit() != 0 && b.pipeline == b.gfx.pso {
+                // Nothing a draw readies changed since a draw of this
+                // shape readied the command buffer for this pipeline
+                // state ([`Binder::ready`]).
+                b.draw_again(
+                    core, functions, o.held, o.command, o.pool, o.textures, o.scopes, queries,
+                )
             } else {
+                o.scopes.counts.readied += 1;
                 b.ready_draw(
                     core, functions, o.held, o.command, o.pool, o.textures, o.scopes, queries,
                     shape,
                 )
-                .and_then(|go| {
-                    if go {
-                        queries.at_draw(o.device, o.command);
-                        f(o.device, functions, o.command, o.pool, b.gfx.index_limit)
-                    } else {
-                        Ok(())
-                    }
-                })
             };
+            let drawn = ready.and_then(|go| {
+                if go {
+                    queries.at_draw(o.device, o.command);
+                    f(o.device, functions, o.command, o.pool, b.gfx.index_limit)
+                } else {
+                    Ok(())
+                }
+            });
             match drawn {
                 Ok(()) => {
                     if let Some(i) = b.pipeline {
@@ -1790,9 +1866,14 @@ mod tests {
         now.ended[End::Barrier as usize] = 9;
         now.ended[End::Dispatch as usize] = 3;
         now.kept[End::Marker as usize] = 2;
+        before.draws = 100;
+        before.readied = 40;
+        now.draws = 160;
+        now.readied = 45;
         assert_eq!(
             scope_counts_line(&before, &now),
-            "rendering scopes begun 15; ended by Barrier 5, Dispatch 3; kept through Marker 2"
+            "rendering scopes begun 15; ended by Barrier 5, Dispatch 3; kept through Marker 2; \
+             draws 60, readied in full 5"
         );
     }
 

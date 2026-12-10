@@ -58,6 +58,31 @@ pub struct Targets {
     pub depth: Option<Arc<Target>>,
 }
 
+impl Targets {
+    /// Whether `other` sets the same views in the same slots (with the
+    /// same read-only depth and stencil): a view is the image's, kept
+    /// alive by the target held here, so an equal handle is the same view.
+    pub fn same(&self, other: &Targets) -> bool {
+        let same = |a: &Option<Arc<Target>>, b: &Option<Arc<Target>>| match (a, b) {
+            (None, None) => true,
+            (Some(a), Some(b)) => {
+                Arc::ptr_eq(a, b)
+                    || (a.view == b.view
+                        && a.read_only_depth == b.read_only_depth
+                        && a.read_only_stencil == b.read_only_stencil)
+            }
+            _ => false,
+        };
+        self.colors.len() == other.colors.len()
+            && self
+                .colors
+                .iter()
+                .zip(&other.colors)
+                .all(|(a, b)| same(a, b))
+            && same(&self.depth, &other.depth)
+    }
+}
+
 /// A list's texture state.
 #[derive(Default)]
 pub struct Textures {
@@ -1053,8 +1078,14 @@ impl List {
             unsafe { dsv.as_ref() }.and_then(|h| self.target_at(h, D3D12_DESCRIPTOR_HEAP_TYPE_DSV));
         // Records nothing: a scope open stays until a draw finds other
         // views than it has ([`crate::d3d12::draw::Scopes::targets_set`]).
+        // The same targets again change nothing a draw readied.
+        let targets = Targets { colors, depth };
         self.with_open(|o| {
-            o.textures.targets = Targets { colors, depth };
+            if o.textures.targets.same(&targets) {
+                o.scopes.kept(crate::d3d12::draw::End::Targets);
+                return;
+            }
+            o.textures.targets = targets;
             o.binder.ready = 0;
             o.scopes.targets_set();
         });

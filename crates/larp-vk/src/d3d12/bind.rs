@@ -534,11 +534,32 @@ pub struct Binder {
     /// The draw state changed since the last draw.
     pub(crate) draw_dirty: bool,
     /// The shapes of draw ([`crate::d3d12::draw::Shape::bit`]) the command
-    /// buffer is ready for as it is: nothing was set since a draw of that
-    /// shape readied it, so the next one records the draw alone while the
-    /// rendering scope it was readied in is open. Every change of the
-    /// binding state clears it ([`List::bind`], [`List::bind_outside`],
-    /// [`Binder::interrupt`], [`Binder::disturbed`]).
+    /// buffer is ready for but for root arguments, heaps and the rendering
+    /// scope: the pipeline, its dynamic states, vertex and index buffers
+    /// and the scope's attachments are what a draw of that shape readied
+    /// them to, so the next one only flushes the root arguments, begins a
+    /// scope where none is open, and draws (`Binder::draw_again`), where
+    /// the pipeline state set is the one readied (`Bound::pso`). Cleared
+    /// by exactly what changes something a draw readies, where it changes
+    /// it:
+    /// * the strip cut or depth bias the list set given up for the
+    ///   pipeline state's own ([`Binder::set_pipeline`]);
+    /// * a draw state's value changed ([`List::draw_state`]: topology,
+    ///   vertex and index buffers, viewports, scissors, blend factor,
+    ///   stencil references, depth bounds and bias, strip cut);
+    /// * render targets with other views (`OMSetRenderTargets`,
+    ///   [`crate::d3d12::texwork`]);
+    /// * foreign commands ([`Binder::interrupt`]), `ClearState` and `Reset`
+    ///   (a new binder);
+    /// * a draw readying the command buffer (`Binder::ready_draw`), until
+    ///   it succeeds.
+    ///
+    /// Root signatures, root arguments, heaps, other pipeline states (a
+    /// dispatch's compute one), dispatches, the host's own compute passes
+    /// ([`Binder::disturbed`]) and whatever ends the scope (barriers,
+    /// copies, clears, queries) leave it: the draw flushes the root
+    /// arguments and heaps through [`Binder::flush`], which records only
+    /// what changed, and begins a scope again on the same attachments.
     pub(crate) ready: u8,
     /// What the command buffer has bound for draws ([`crate::d3d12::draw`]).
     pub(crate) gfx: crate::d3d12::draw::Bound,
@@ -573,13 +594,22 @@ impl Binder {
     /// its depth bias and strip cut back, whatever `RSSetDepthBias` and
     /// `IASetIndexBufferStripCutValue` set before (DirectX-Specs,
     /// *VulkanOn12*, dynamic pipeline state, DDI 0099).
+    ///
+    /// Another pipeline state leaves [`Binder::ready`] (a draw checks the
+    /// one set is the one it stands for: a dispatch's compute pipeline
+    /// state set between two draws, and the graphics one set back, change
+    /// nothing a draw readied); a strip cut or depth bias of the list's
+    /// own given up for the pipeline's clears it.
     pub fn set_pipeline(&mut self, held: &Held, i: Option<u32>) {
         self.pipeline = i;
+        let mut changed = put(&mut self.draw.depth_bias, None);
         if let Some(i) = i {
-            self.draw.strip_cut = held.get(i).strip_cut;
+            changed |= put(&mut self.draw.strip_cut, held.get(i).strip_cut);
         }
-        self.draw.depth_bias = None;
-        self.draw_dirty = true;
+        if changed {
+            self.draw_dirty = true;
+            self.ready = 0;
+        }
     }
 
     /// The command buffer is about to be, or was, recorded into by
@@ -687,7 +717,6 @@ impl Binder {
             graphics: graphics_point,
             heaps,
             block,
-            ready,
             ..
         } = self;
         let (point, other) = match kind {
@@ -747,11 +776,9 @@ impl Binder {
             // pushed through the other undefined
             // (VUID-vkCmdDispatch-maintenance4-08602). D3D12 keeps the two
             // sets of root arguments apart, so the other point's are
-            // pushed again at its next flush.
+            // pushed again at its next flush (a draw flushes on its quick
+            // path too).
             other.forget_pushed();
-            if !graphics {
-                *ready = 0;
-            }
         }
         Ok(())
     }
@@ -988,10 +1015,10 @@ impl List {
     /// Runs `f` on the open list's state for a call that changes the
     /// binding state and records nothing (an open rendering scope stays);
     /// an error of it noted for `Close` (D3D12's debug layer reports such
-    /// calls; the call is dropped).
+    /// calls; the call is dropped). `f` clears [`Binder::ready`] where it
+    /// changes what a draw readies (that field's list).
     fn bind(&self, what: &str, f: impl FnOnce(&mut Open<'_>) -> Result<()>) {
         self.with_open(|o| {
-            o.binder.ready = 0;
             if let Err(e) = f(o) {
                 tracing::warn!(error = %format!("{e:#}"), "{what}: dropped");
                 o.fail(E_INVALIDARG);
@@ -1114,7 +1141,6 @@ impl List {
     ) {
         let core = &self.device.core;
         self.record_open(End::Dispatch, |o| {
-            o.binder.ready = 0;
             // `LARP_VK_ISOLATE`: the dispatch alone between two full
             // barriers.
             let isolated = o.isolated();
@@ -1164,19 +1190,21 @@ impl List {
         });
     }
 
-    /// Changes the draw state.
-    pub(super) fn draw_state(&self, f: impl FnOnce(&mut Draw) -> Result<()>) {
+    /// Changes the draw state with `f`, which says whether a value changed
+    /// (the same value set again leaves the draws after it on their quick
+    /// path, [`Binder::ready`]).
+    pub(super) fn draw_state(&self, f: impl FnOnce(&mut Draw) -> Result<bool>) {
         self.bind("draw state", |o| {
-            o.binder.draw_dirty = true;
-            f(&mut o.binder.draw)
+            if f(&mut o.binder.draw)? {
+                o.binder.draw_dirty = true;
+                o.binder.ready = 0;
+            }
+            Ok(())
         });
     }
 
     pub(super) fn set_topology(&self, t: D3D_PRIMITIVE_TOPOLOGY) {
-        self.draw_state(|d| {
-            d.topology = t;
-            Ok(())
-        });
+        self.draw_state(|d| Ok(put(&mut d.topology, t)));
     }
 
     pub(super) fn set_vertex_buffers(
@@ -1191,24 +1219,24 @@ impl List {
                 end <= d.vertex_buffers.len(),
                 "vertex buffer slots {start}..{end}"
             );
+            let mut changed = false;
             for i in 0..count as usize {
-                d.vertex_buffers[start as usize + i] = if views.is_null() {
+                let view = if views.is_null() {
                     D3D12_VERTEX_BUFFER_VIEW::default()
                 } else {
                     // SAFETY: the caller passes `count` views.
                     unsafe { *views.add(i) }
                 };
+                changed |= put(&mut d.vertex_buffers[start as usize + i], view);
             }
-            Ok(())
+            Ok(changed)
         });
     }
 
     pub(super) fn set_index_buffer(&self, view: *const D3D12_INDEX_BUFFER_VIEW) {
-        self.draw_state(|d| {
-            // SAFETY: the caller passes a view or null.
-            d.index_buffer = unsafe { view.as_ref() }.copied();
-            Ok(())
-        });
+        // SAFETY: the caller passes a view or null.
+        let view = unsafe { view.as_ref() }.copied();
+        self.draw_state(|d| Ok(put(&mut d.index_buffer, view)));
     }
 
     pub(super) fn set_viewports(&self, count: u32, v: *const D3D12_VIEWPORT) {
@@ -1219,12 +1247,16 @@ impl List {
                 n <= VIEWPORTS,
                 "{n} viewports, D3D12 sets at most {VIEWPORTS}"
             );
-            if n > 0 {
+            let given = if n > 0 {
                 // SAFETY: the caller passes `count` viewports.
-                d.viewports[..n].copy_from_slice(unsafe { std::slice::from_raw_parts(v, n) });
-            }
+                unsafe { std::slice::from_raw_parts(v, n) }
+            } else {
+                &[]
+            };
+            let changed = n != d.viewport_count || d.viewports[..n] != *given;
+            d.viewports[..n].copy_from_slice(given);
             d.viewport_count = n;
-            Ok(())
+            Ok(changed)
         });
     }
 
@@ -1236,27 +1268,38 @@ impl List {
                 n <= VIEWPORTS,
                 "{n} scissor rectangles, D3D12 sets at most {VIEWPORTS}"
             );
-            if n > 0 {
+            let given = if n > 0 {
                 // SAFETY: the caller passes `count` rectangles.
-                d.scissors[..n].copy_from_slice(unsafe { std::slice::from_raw_parts(r, n) });
-            }
+                unsafe { std::slice::from_raw_parts(r, n) }
+            } else {
+                &[]
+            };
+            let changed = n != d.scissor_count || d.scissors[..n] != *given;
+            d.scissors[..n].copy_from_slice(given);
             d.scissor_count = n;
-            Ok(())
+            Ok(changed)
         });
     }
 
     pub(super) fn set_blend_factor(&self, f: *const f32) {
-        self.draw_state(|d| {
-            // D3D12 reads a null factor as all ones.
-            d.blend_factor = if f.is_null() {
-                [1.0; 4]
-            } else {
-                // SAFETY: the caller passes four floats.
-                unsafe { *f.cast::<[f32; 4]>() }
-            };
-            Ok(())
-        });
+        // D3D12 reads a null factor as all ones.
+        let factor = if f.is_null() {
+            [1.0; 4]
+        } else {
+            // SAFETY: the caller passes four floats.
+            unsafe { *f.cast::<[f32; 4]>() }
+        };
+        self.draw_state(|d| Ok(put(&mut d.blend_factor, factor)));
     }
+}
+
+/// Sets `slot` to `value`; whether that changed it. Floats compare as the
+/// draw path compares them with what the command buffer has
+/// ([`crate::d3d12::draw`]): by value, so a NaN is always a change.
+pub(super) fn put<T: PartialEq>(slot: &mut T, value: T) -> bool {
+    let changed = *slot != value;
+    *slot = value;
+    changed
 }
 
 #[cfg(test)]

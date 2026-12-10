@@ -3178,8 +3178,7 @@ fn a_list_passed_twice_in_one_execution_runs_twice_on_vulkan() {
     on_vulkan_alone(|device| {
         let device = &device;
         let rs = count_root(device);
-        let pso =
-            compute_pso(device, &rs, cs.on(Host::Vulkan), &[]).expect("a compute pipeline");
+        let pso = compute_pso(device, &rs, cs.on(Host::Vulkan), &[]).expect("a compute pipeline");
         let out = output(device, 256);
         let lists: Vec<_> = [1u32, 2]
             .iter()
@@ -3506,8 +3505,7 @@ fn occlusion_queries_around_draws_keep_the_scope_and_count_across_its_ends() {
             .collect();
         (first, between, second, later)
     });
-    let Some((first, between, second, later)) =
-        same("occlusion queries around draws", &results)
+    let Some((first, between, second, later)) = same("occlusion queries around draws", &results)
     else {
         return;
     };
@@ -4336,6 +4334,499 @@ fn a_draw_after_the_optimised_link_lands_binds_it_when_only_the_viewport_changed
             list.DrawInstanced(3, 1, 0, 0);
         }
         execute(&device, &list);
+        // Let go of the recording: its draws are counted.
+        // SAFETY: the list ran (`execute` waited for it).
+        unsafe {
+            allocator.Reset().expect("the allocator resets");
+            list.Reset(&allocator, None).expect("the list resets");
+            list.Close().expect("closed");
+        }
+        let after = counts();
+        assert_eq!(
+            (
+                after.draws_fast - before.draws_fast,
+                after.draws_final - before.draws_final
+            ),
+            (1, 1),
+            "draws through the fast link and through the optimised one"
+        );
+    });
+}
+
+// ---------------------------------------------------------------------
+// Repeated draws.
+//
+// A draw after one that readied the command buffer, with nothing it
+// readied changed since, takes the quick path (`Binder::ready` in the
+// crate): only root arguments flushed and a scope begun again where one
+// ended. Each test draws one column of a 16-pixel target per draw, the
+// colour from root constants, and counts (ours) the draws readied in full.
+
+/// The colours the repeated draws set, one per column, and as read back.
+const COLUMN_COLOURS: [[f32; 4]; 4] = [RED, GREEN, BLUE, WHITE];
+const COLUMN_BYTES: [[u8; 4]; 4] = [
+    [255, 0, 0, 255],
+    [0, 255, 0, 255],
+    [0, 0, 255, 255],
+    [255, 255, 255, 255],
+];
+
+/// Four quads, one per column of the target (vertex colours: for a
+/// pipeline that draws them; the constant colour one does not).
+fn columns() -> Vec<Vertex> {
+    let tints = [
+        [1.0, 0.0, 1.0, 1.0],
+        [0.0, 1.0, 1.0, 1.0],
+        [1.0, 1.0, 0.0, 1.0],
+        [0.5, 0.5, 0.5, 1.0],
+    ];
+    (0..4)
+        .flat_map(|i| {
+            let l = -1.0 + 0.5 * i as f32;
+            quad(l, 1.0, l + 0.5, -1.0, 0.5, tints[i])
+        })
+        .collect()
+}
+
+/// The middle pixel of each column of a 16-pixel-wide image.
+fn column_pixels(image: &[u8]) -> Vec<[u8; 4]> {
+    (0..4).map(|c| px(image, 16, c * 4 + 1, 8)).collect()
+}
+
+/// Sets `c` as the graphics root constants (parameter 0).
+fn colour(list: &ID3D12GraphicsCommandList, c: [f32; 4]) {
+    // SAFETY: a live list; four dwords, the parameter's size.
+    unsafe { list.SetGraphicsRoot32BitConstants(0, 4, c.as_ptr().cast(), 0) };
+}
+
+/// Draws column `i` of [`columns`].
+fn draw_column(list: &ID3D12GraphicsCommandList, i: u32) {
+    // SAFETY: a live list, the vertices bound.
+    unsafe { list.DrawInstanced(6, 1, 6 * i, 0) };
+}
+
+/// The draws of `list`'s last recording, and those readied in full; on
+/// D3D12, `None`.
+fn readied(host: Host, list: &ID3D12GraphicsCommandList) -> Option<(u64, u64)> {
+    use larp_vk::d3d12::draw::list_scope_counts;
+    (host == Host::Vulkan).then(|| {
+        let n = list_scope_counts(list).expect("a list of ours");
+        (n.draws, n.readied)
+    })
+}
+
+#[test]
+fn draws_that_change_only_root_constants_are_readied_once_and_match() {
+    const SIZE: (u32, u32) = (16, 16);
+    let (vs, ps, cs) = (colored_vs(), constant_colour_ps(), accumulate_cs());
+    let results = run(|host, device| {
+        let p = TwoPoints::new(device, host, (&vs, &ps, &cs));
+        let t = render_target(device, DXGI_FORMAT_R8G8B8A8_UNORM, SIZE, 1);
+        let views = rtvs(device, &[&t]);
+        let (_vb, vb) = vertices(device, &columns());
+        let (_alloc, list) = list(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+        // SAFETY: live objects.
+        let back = unsafe {
+            clear(&list, &views, CLEAR);
+            p.set_graphics(&list, &views, SIZE);
+            list.IASetVertexBuffers(0, Some(&[vb]));
+            for (i, c) in COLUMN_COLOURS.iter().enumerate() {
+                colour(&list, *c);
+                draw_column(&list, i as u32);
+            }
+            read_target(device, &list, &t)
+        };
+        execute(device, &list);
+        if let Some(n) = readied(host, &list) {
+            assert_eq!(n, (4, 1), "draws, readied in full");
+        }
+        back.pixels()
+    });
+    let Some(image) = same("draws changing root constants", &results) else {
+        return;
+    };
+    assert_eq!(column_pixels(&image), COLUMN_BYTES);
+}
+
+#[test]
+fn state_set_again_to_the_same_values_between_draws_leaves_them_ready_and_they_match() {
+    const SIZE: (u32, u32) = (16, 16);
+    let (vs, ps, cs) = (colored_vs(), constant_colour_ps(), accumulate_cs());
+    let results = run(|host, device| {
+        let p = TwoPoints::new(device, host, (&vs, &ps, &cs));
+        let t = render_target(device, DXGI_FORMAT_R8G8B8A8_UNORM, SIZE, 1);
+        let views = rtvs(device, &[&t]);
+        let (_vb, vb) = vertices(device, &columns());
+        let (_alloc, list) = list(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+        // SAFETY: live objects.
+        let back = unsafe {
+            clear(&list, &views, CLEAR);
+            p.set_graphics(&list, &views, SIZE);
+            list.IASetVertexBuffers(0, Some(&[vb]));
+            list.OMSetStencilRef(0);
+            list.OMSetBlendFactor(Some(&[0.5; 4]));
+            for (i, c) in COLUMN_COLOURS.iter().enumerate() {
+                // Everything a draw reads set again as it is.
+                list.SetGraphicsRootSignature(&p.gfx_rs);
+                list.SetPipelineState(&p.gfx);
+                whole(&list, SIZE);
+                list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                list.IASetVertexBuffers(0, Some(&[vb]));
+                list.OMSetRenderTargets(1, Some(&views.handles[0]), false, None);
+                list.OMSetStencilRef(0);
+                list.OMSetBlendFactor(Some(&[0.5; 4]));
+                colour(&list, *c);
+                draw_column(&list, i as u32);
+            }
+            read_target(device, &list, &t)
+        };
+        execute(device, &list);
+        if let Some(n) = readied(host, &list) {
+            assert_eq!(n, (4, 1), "draws, readied in full");
+        }
+        back.pixels()
+    });
+    let Some(image) = same("state set again between draws", &results) else {
+        return;
+    };
+    assert_eq!(column_pixels(&image), COLUMN_BYTES);
+}
+
+/// A dispatch between two draws sets a compute pipeline state and the
+/// graphics one back, and its push constants overwrite the graphics
+/// block's bytes: the draw after it pushes the graphics root constants
+/// again, set before the dispatch and not since, and needs nothing else.
+#[test]
+fn a_dispatch_between_draws_leaves_them_ready_and_they_keep_their_root_constants() {
+    const SIZE: (u32, u32) = (16, 16);
+    let (vs, ps, cs) = (colored_vs(), constant_colour_ps(), accumulate_cs());
+    let results = run(|host, device| {
+        let p = TwoPoints::new(device, host, (&vs, &ps, &cs));
+        let t = render_target(device, DXGI_FORMAT_R8G8B8A8_UNORM, SIZE, 1);
+        let views = rtvs(device, &[&t]);
+        let dst = output(device, ADDED);
+        let (_vb, vb) = vertices(device, &columns());
+        let (_alloc, list) = list(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+        // SAFETY: live objects.
+        let (image, back) = unsafe {
+            clear(&list, &views, CLEAR);
+            p.set_graphics(&list, &views, SIZE);
+            list.IASetVertexBuffers(0, Some(&[vb]));
+            colour(&list, COLUMN_COLOURS[0]);
+            draw_column(&list, 0);
+            p.set_compute(&list, &dst);
+            list.Dispatch(1, 1, 1);
+            uav_barrier(&list, &dst);
+            list.SetPipelineState(&p.gfx);
+            // The constants of column 0 again: pushed again.
+            draw_column(&list, 1);
+            colour(&list, COLUMN_COLOURS[2]);
+            draw_column(&list, 2);
+            list.SetPipelineState(&p.cs);
+            list.Dispatch(1, 1, 1);
+            list.SetPipelineState(&p.gfx);
+            colour(&list, COLUMN_COLOURS[3]);
+            draw_column(&list, 3);
+            (
+                read_target(device, &list, &t),
+                read_buffer(device, &list, &dst, ADDED),
+            )
+        };
+        execute(device, &list);
+        if let Some(n) = readied(host, &list) {
+            assert_eq!(n, (4, 1), "draws, readied in full");
+        }
+        (image.pixels(), dwords(&back, ADDED), p.twice())
+    });
+    let Some((image, back, twice)) = same("draws around dispatches", &results) else {
+        return;
+    };
+    assert_eq!(back, twice, "both dispatches ran with their root constants");
+    assert_eq!(
+        column_pixels(&image),
+        [
+            COLUMN_BYTES[0],
+            COLUMN_BYTES[0],
+            COLUMN_BYTES[2],
+            COLUMN_BYTES[3]
+        ]
+    );
+}
+
+#[test]
+fn a_pipeline_state_changed_and_set_back_readies_each_draw_after_the_change() {
+    const SIZE: (u32, u32) = (16, 16);
+    let (vs, ps, cs) = (colored_vs(), constant_colour_ps(), accumulate_cs());
+    let tinted_ps = colored_ps();
+    let results = run(|host, device| {
+        let p = TwoPoints::new(device, host, (&vs, &ps, &cs));
+        // Vertex colours, on the same root signature.
+        let tinted = Pso {
+            vs: Some(&vs),
+            ps: Some(&tinted_ps),
+            input: colored_input(),
+            ..Default::default()
+        }
+        .make(device, host, &p.gfx_rs)
+        .expect("a pipeline");
+        let t = render_target(device, DXGI_FORMAT_R8G8B8A8_UNORM, SIZE, 1);
+        let views = rtvs(device, &[&t]);
+        let (_vb, vb) = vertices(device, &columns());
+        let (_alloc, list) = list(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+        // SAFETY: live objects.
+        let back = unsafe {
+            clear(&list, &views, CLEAR);
+            p.set_graphics(&list, &views, SIZE);
+            list.IASetVertexBuffers(0, Some(&[vb]));
+            colour(&list, COLUMN_COLOURS[0]);
+            draw_column(&list, 0);
+            list.SetPipelineState(&tinted);
+            draw_column(&list, 1);
+            list.SetPipelineState(&p.gfx);
+            draw_column(&list, 2);
+            colour(&list, COLUMN_COLOURS[3]);
+            draw_column(&list, 3);
+            read_target(device, &list, &t)
+        };
+        execute(device, &list);
+        if let Some(n) = readied(host, &list) {
+            assert_eq!(n, (4, 3), "draws, readied in full");
+        }
+        back.pixels()
+    });
+    let Some(image) = same("a pipeline state changed and back", &results) else {
+        return;
+    };
+    assert_eq!(
+        column_pixels(&image),
+        [
+            COLUMN_BYTES[0],
+            [0, 255, 255, 255],
+            COLUMN_BYTES[0],
+            COLUMN_BYTES[3]
+        ]
+    );
+}
+
+#[test]
+fn render_targets_changed_and_set_back_ready_each_draw_after_the_change() {
+    const SIZE: (u32, u32) = (16, 16);
+    let (vs, ps, cs) = (colored_vs(), constant_colour_ps(), accumulate_cs());
+    let results = run(|host, device| {
+        let p = TwoPoints::new(device, host, (&vs, &ps, &cs));
+        let t0 = render_target(device, DXGI_FORMAT_R8G8B8A8_UNORM, SIZE, 1);
+        let t1 = render_target(device, DXGI_FORMAT_R8G8B8A8_UNORM, SIZE, 1);
+        let views = rtvs(device, &[&t0, &t1]);
+        let (_vb, vb) = vertices(device, &columns());
+        let (_alloc, list) = list(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+        let at = |i: usize| Some(&views.handles[i] as *const _);
+        // SAFETY: live objects.
+        let backs = unsafe {
+            clear(&list, &views, CLEAR);
+            p.set_graphics(&list, &views, SIZE);
+            list.IASetVertexBuffers(0, Some(&[vb]));
+            colour(&list, COLUMN_COLOURS[0]);
+            draw_column(&list, 0);
+            list.OMSetRenderTargets(1, at(1), false, None);
+            colour(&list, COLUMN_COLOURS[1]);
+            draw_column(&list, 1);
+            list.OMSetRenderTargets(1, at(0), false, None);
+            colour(&list, COLUMN_COLOURS[2]);
+            draw_column(&list, 2);
+            colour(&list, COLUMN_COLOURS[3]);
+            draw_column(&list, 3);
+            [
+                read_target(device, &list, &t0),
+                read_target(device, &list, &t1),
+            ]
+        };
+        execute(device, &list);
+        if let Some(n) = readied(host, &list) {
+            assert_eq!(n, (4, 3), "draws, readied in full");
+        }
+        backs.map(|b| b.pixels())
+    });
+    let Some([first, second]) = same("render targets changed and back", &results) else {
+        return;
+    };
+    let none = [0, 0, 0, 0];
+    assert_eq!(
+        column_pixels(&first),
+        [COLUMN_BYTES[0], none, COLUMN_BYTES[2], COLUMN_BYTES[3]]
+    );
+    assert_eq!(column_pixels(&second), [none, COLUMN_BYTES[1], none, none]);
+}
+
+#[test]
+fn indirect_draws_after_direct_ones_are_ready_and_match() {
+    const SIZE: (u32, u32) = (16, 16);
+    let (vs, ps, cs) = (colored_vs(), constant_colour_ps(), accumulate_cs());
+    let results = run(|host, device| {
+        let p = TwoPoints::new(device, host, (&vs, &ps, &cs));
+        let t = render_target(device, DXGI_FORMAT_R8G8B8A8_UNORM, SIZE, 1);
+        let views = rtvs(device, &[&t]);
+        let (_vb, vb) = vertices(device, &columns());
+        // Columns 1 and 2: 6 vertices, 1 instance, from vertex 6 and 12.
+        let args = upload_bytes(device, &bytes_of(&[6u32, 1, 6, 0, 6, 1, 12, 0]));
+        let sig = signature(device, D3D12_INDIRECT_ARGUMENT_TYPE_DRAW, 16);
+        let (_alloc, list) = list(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+        // SAFETY: live objects.
+        let back = unsafe {
+            clear(&list, &views, CLEAR);
+            p.set_graphics(&list, &views, SIZE);
+            list.IASetVertexBuffers(0, Some(&[vb]));
+            colour(&list, COLUMN_COLOURS[0]);
+            draw_column(&list, 0);
+            colour(&list, COLUMN_COLOURS[1]);
+            list.ExecuteIndirect(&sig, 1, &args, 0, None, 0);
+            colour(&list, COLUMN_COLOURS[2]);
+            list.ExecuteIndirect(&sig, 1, &args, 16, None, 0);
+            colour(&list, COLUMN_COLOURS[3]);
+            draw_column(&list, 3);
+            read_target(device, &list, &t)
+        };
+        execute(device, &list);
+        if let Some(n) = readied(host, &list) {
+            assert_eq!(n, (4, 1), "draws, readied in full");
+        }
+        back.pixels()
+    });
+    let Some(image) = same("indirect draws after direct ones", &results) else {
+        return;
+    };
+    assert_eq!(column_pixels(&image), COLUMN_BYTES);
+}
+
+/// Mesh draws, direct and indirect, changing only root constants, with a
+/// dispatch between two of them (ours alone: FXC makes no mesh shaders).
+/// Draw `i` covers columns `i..4` ([`COLUMNS_MESH`] draws one per group
+/// from the left), so each column shows the last draw over it.
+#[test]
+fn mesh_draws_that_change_only_root_constants_are_readied_once() {
+    const SIZE: (u32, u32) = (16, 16);
+    let (vs, ps, cs) = (colored_vs(), constant_colour_ps(), accumulate_cs());
+    on_vulkan_alone(|device| {
+        let mut o7 = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
+        // SAFETY: a live device and a structure of the feature's size.
+        let mesh = unsafe {
+            device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS7,
+                std::ptr::from_mut(&mut o7).cast(),
+                size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS7>() as u32,
+            )
+        }
+        .is_ok_and(|()| o7.MeshShaderTier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED);
+        if !mesh {
+            eprintln!("skipped: no mesh shaders");
+            return;
+        }
+        let p = TwoPoints::new(&device, Host::Vulkan, (&vs, &ps, &cs));
+        let ms = Code {
+            hlsl: Vec::new(),
+            spirv: wgsl(COLUMNS_MESH, &[]),
+        };
+        let rs = root_signature(
+            &device,
+            &[D3D12_ROOT_PARAMETER1 {
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+                ..constants(0, 0, 4)
+            }],
+            &[],
+            D3D12_ROOT_SIGNATURE_FLAG_NONE,
+        );
+        let pso = Pso {
+            ms: Some(&ms),
+            ps: Some(&ps),
+            ..Default::default()
+        }
+        .make(&device, Host::Vulkan, &rs)
+        .expect("a mesh pipeline");
+        let t = render_target(&device, DXGI_FORMAT_R8G8B8A8_UNORM, SIZE, 1);
+        let views = rtvs(&device, &[&t]);
+        let dst = output(&device, ADDED);
+        // Records of 12 bytes: 3 groups, then 1.
+        let args = upload_bytes(&device, &bytes_of(&[3u32, 1, 1, 1, 1, 1]));
+        let sig = signature(&device, D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH, 12);
+        let (_alloc, list) = list(&device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+        // SAFETY: live objects.
+        let (image, back) = unsafe {
+            let l6: ID3D12GraphicsCommandList6 = list.cast().expect("a list");
+            clear(&list, &views, CLEAR);
+            list.SetGraphicsRootSignature(&rs);
+            list.SetPipelineState(&pso);
+            whole(&list, SIZE);
+            list.OMSetRenderTargets(1, Some(&views.handles[0]), false, None);
+            colour(&list, COLUMN_COLOURS[3]);
+            l6.DispatchMesh(4, 1, 1);
+            colour(&list, COLUMN_COLOURS[2]);
+            list.ExecuteIndirect(&sig, 1, &args, 0, None, 0);
+            // A dispatch: its pipeline state, and the mesh one back.
+            p.set_compute(&list, &dst);
+            list.Dispatch(1, 1, 1);
+            list.SetPipelineState(&pso);
+            colour(&list, COLUMN_COLOURS[1]);
+            l6.DispatchMesh(2, 1, 1);
+            colour(&list, COLUMN_COLOURS[0]);
+            list.ExecuteIndirect(&sig, 1, &args, 12, None, 0);
+            (
+                read_target(&device, &list, &t),
+                read_buffer(&device, &list, &dst, ADDED),
+            )
+        };
+        execute(&device, &list);
+        assert_eq!(
+            readied(Host::Vulkan, &list),
+            Some((4, 1)),
+            "draws, readied in full"
+        );
+        assert_eq!(dwords(&back, ADDED), p.added, "the dispatch");
+        assert_eq!(column_pixels(&image.pixels()), COLUMN_BYTES);
+    });
+}
+
+/// A pipeline's optimised link that lands between two draws differing in
+/// their root constants alone: the second takes the quick path, which
+/// binds the optimised link.
+#[test]
+fn a_ready_draw_after_the_optimised_link_lands_binds_it() {
+    const SIZE: (u32, u32) = (16, 16);
+    let (vs, ps, cs) = (colored_vs(), constant_colour_ps(), accumulate_cs());
+    on_vulkan_alone(|device| {
+        let counts = || larp_vk::d3d12::pso::engine_counts(&device).expect("our device");
+        let before = counts();
+        let p = TwoPoints::new(&device, Host::Vulkan, (&vs, &ps, &cs));
+        if counts().fast_links.n == before.fast_links.n {
+            eprintln!("skipped: the device does not fast-link");
+            return;
+        }
+        let t = render_target(&device, DXGI_FORMAT_R8G8B8A8_UNORM, SIZE, 1);
+        let views = rtvs(&device, &[&t]);
+        let (_vb, vb) = vertices(&device, &columns());
+        let (allocator, list) = list(&device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+        // SAFETY: live objects.
+        unsafe {
+            clear(&list, &views, CLEAR);
+            p.set_graphics(&list, &views, SIZE);
+            list.IASetVertexBuffers(0, Some(&[vb]));
+        }
+        colour(&list, COLUMN_COLOURS[0]);
+        draw_column(&list, 0);
+        // The first draw asked for its optimised link: made now.
+        larp_vk::d3d12::pso::engine_wait_optimised(&device);
+        colour(&list, COLUMN_COLOURS[1]);
+        draw_column(&list, 1);
+        let back = read_target(&device, &list, &t);
+        execute(&device, &list);
+        assert_eq!(
+            readied(Host::Vulkan, &list),
+            Some((2, 1)),
+            "draws, readied in full"
+        );
+        assert_eq!(
+            column_pixels(&back.pixels())[..2],
+            COLUMN_BYTES[..2],
+            "both draws"
+        );
         // Let go of the recording: its draws are counted.
         // SAFETY: the list ran (`execute` waited for it).
         unsafe {
