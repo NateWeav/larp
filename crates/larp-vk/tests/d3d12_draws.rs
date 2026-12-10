@@ -4697,6 +4697,114 @@ fn indirect_draws_after_direct_ones_are_ready_and_match() {
     assert_eq!(column_pixels(&image), COLUMN_BYTES);
 }
 
+/// Moves each vertex by the four root constants the vertex stage sees:
+/// ours reads them at the vertex block's offset, 0.
+fn offset_vs() -> Code {
+    Code {
+        hlsl: hlsl(
+            "cbuffer V : register(b0) { float4 off; };
+             float4 main(float3 p : POSITION) : SV_Position { return float4(p, 1) + off; }",
+            "vs_5_1",
+        ),
+        spirv: wgsl(
+            "struct P { off: vec4<f32> }
+             var<immediate> pc: P;
+             @vertex fn main(@location(0) p: vec3<f32>) -> @builtin(position) vec4<f32> {
+                 return vec4<f32>(p, 1.0) + pc.off;
+             }",
+            &["larp.block 16 0", "larp.in 0 0 POSITION"],
+        ),
+    }
+}
+
+/// Root constants for the vertex stage (parameter 0, an offset) and for
+/// the pixel stage (parameter 1, the colour), each changed alone between
+/// draws: each draw sees the other stage's as set before. Only the
+/// blocks of the stages whose values changed are pushed again.
+#[test]
+fn root_constants_of_one_stage_changed_alone_keep_the_other_stage_s() {
+    const SIZE: (u32, u32) = (16, 16);
+    let (vs, ps) = (offset_vs(), constant_colour_ps());
+    let results = run(|host, device| {
+        let rs = root_signature(
+            device,
+            &[
+                D3D12_ROOT_PARAMETER1 {
+                    ShaderVisibility: D3D12_SHADER_VISIBILITY_VERTEX,
+                    ..constants(0, 0, 4)
+                },
+                D3D12_ROOT_PARAMETER1 {
+                    ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+                    ..constants(0, 0, 4)
+                },
+            ],
+            &[],
+            D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT,
+        );
+        let pso = Pso {
+            vs: Some(&vs),
+            ps: Some(&ps),
+            input: colored_input(),
+            ..Default::default()
+        }
+        .make(device, host, &rs)
+        .expect("a pipeline");
+        let t = render_target(device, DXGI_FORMAT_R8G8B8A8_UNORM, SIZE, 1);
+        let views = rtvs(device, &[&t]);
+        // Column 0's quad; the vertex constants move it right.
+        let (_vb, vb) = vertices(device, &columns()[..6]);
+        let (_alloc, list) = list(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+        let offset = |column: f32| {
+            let o = [0.5 * column, 0.0, 0.0, 0.0];
+            // SAFETY: a live list; four dwords, the parameter's size.
+            unsafe { list.SetGraphicsRoot32BitConstants(0, 4, o.as_ptr().cast(), 0) };
+        };
+        let pixel = |c: [f32; 4]| {
+            // SAFETY: as above.
+            unsafe { list.SetGraphicsRoot32BitConstants(1, 4, c.as_ptr().cast(), 0) };
+        };
+        // SAFETY: live objects.
+        let back = unsafe {
+            clear(&list, &views, CLEAR);
+            list.SetGraphicsRootSignature(&rs);
+            list.SetPipelineState(&pso);
+            whole(&list, SIZE);
+            ia(&list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, &vb);
+            list.OMSetRenderTargets(1, Some(&views.handles[0]), false, None);
+            offset(0.0);
+            pixel(RED);
+            list.DrawInstanced(6, 1, 0, 0);
+            offset(1.0);
+            list.DrawInstanced(6, 1, 0, 0);
+            pixel(GREEN);
+            list.DrawInstanced(6, 1, 0, 0);
+            offset(2.0);
+            list.DrawInstanced(6, 1, 0, 0);
+            offset(3.0);
+            pixel(WHITE);
+            list.DrawInstanced(6, 1, 0, 0);
+            read_target(device, &list, &t)
+        };
+        execute(device, &list);
+        if let Some(n) = readied(host, &list) {
+            assert_eq!(n, (5, 1), "draws, readied in full");
+        }
+        back.pixels()
+    });
+    let Some(image) = same("root constants of one stage changed alone", &results) else {
+        return;
+    };
+    assert_eq!(
+        column_pixels(&image),
+        [
+            COLUMN_BYTES[0],
+            COLUMN_BYTES[1],
+            COLUMN_BYTES[1],
+            COLUMN_BYTES[3]
+        ]
+    );
+}
+
 /// Mesh draws, direct and indirect, changing only root constants, with a
 /// dispatch between two of them (ours alone: FXC makes no mesh shaders).
 /// Draw `i` covers columns `i..4` ([`COLUMNS_MESH`] draws one per group

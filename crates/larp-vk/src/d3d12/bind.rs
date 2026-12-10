@@ -245,6 +245,11 @@ pub enum Value {
     Index(u32),
 }
 
+/// The bit of root parameter `index` in [`Point`]'s changed set.
+fn param_bit(index: u32) -> u64 {
+    1 << index.min(63)
+}
+
 /// `stage`'s block with `values` (by root parameter) laid out in it, into
 /// `out` (`block.size` bytes).
 pub fn write_block(stage: &StageLayout, values: &[Value], out: &mut Vec<u8>) {
@@ -254,8 +259,11 @@ pub fn write_block(stage: &StageLayout, values: &[Value], out: &mut Vec<u8>) {
         let at = offset as usize;
         match values.get(param as usize) {
             Some(Value::Constants(dwords)) => {
-                for (i, d) in dwords.iter().enumerate() {
-                    out[at + 4 * i..at + 4 * i + 4].copy_from_slice(&d.to_le_bytes());
+                // One range check for the lot, the dwords copied as they
+                // lie (little-endian, as Vulkan reads them).
+                let to = &mut out[at..at + 4 * dwords.len()];
+                for (d, s) in to.chunks_exact_mut(4).zip(dwords) {
+                    d.copy_from_slice(&s.to_le_bytes());
                 }
             }
             Some(Value::Address(a)) => out[at..at + 8].copy_from_slice(&a.to_le_bytes()),
@@ -273,6 +281,10 @@ pub struct Point {
     pub values: Vec<Value>,
     /// The values changed since the last push.
     dirty: bool,
+    /// Which of them, by root parameter index (bit 63 for 63 and on):
+    /// a push lays out and pushes only the blocks of the stages that read
+    /// one ([`push`]).
+    changed: u64,
     /// One higher at every change of the values: the breadcrumbs keep a
     /// snapshot of them only when it moved ([`crate::d3d12::crumbs`]).
     pub(crate) version: u32,
@@ -310,6 +322,7 @@ impl Point {
         self.values.resize(root.params.len(), Value::Unset);
         self.root = Some(root.clone());
         self.dirty = true;
+        self.changed = u64::MAX;
         self.version = self.version.wrapping_add(1);
     }
 
@@ -325,9 +338,15 @@ impl Point {
         let slot = &mut self.values[index as usize];
         if *slot != value {
             *slot = value;
-            self.dirty = true;
-            self.version = self.version.wrapping_add(1);
+            self.touched(index);
         }
+    }
+
+    /// Parameter `index`'s value changed.
+    fn touched(&mut self, index: u32) {
+        self.dirty = true;
+        self.changed |= param_bit(index);
+        self.version = self.version.wrapping_add(1);
     }
 
     /// `Set*Root32BitConstant(s)`: `src` at dword `first` of parameter
@@ -349,16 +368,14 @@ impl Point {
                 let part = &mut now[first as usize..end];
                 if part != src {
                     part.copy_from_slice(src);
-                    self.dirty = true;
-                    self.version = self.version.wrapping_add(1);
+                    self.touched(index);
                 }
             }
             _ => {
                 let mut now = vec![0; dwords as usize];
                 now[first as usize..end].copy_from_slice(src);
                 *slot = Value::Constants(now);
-                self.dirty = true;
-                self.version = self.version.wrapping_add(1);
+                self.touched(index);
             }
         }
         Ok(())
@@ -767,9 +784,30 @@ impl Binder {
             heaps.point_sets(core, cmd, layout)?;
         }
         if new_layout || point.dirty || point.pushed_for != Some(kind) {
+            // The blocks of every stage where the layout or the kind
+            // pushed for changed (or another pushed through its layout
+            // since); else of the stages that read a value changed: the
+            // others' bytes, pushed through this layout, are still the
+            // command buffer's.
+            let changed = if new_layout || point.pushed_for != Some(kind) {
+                u64::MAX
+            } else {
+                point.changed
+            };
             point.dirty = false;
+            point.changed = 0;
             point.pushed_for = Some(kind);
-            push(block, core, cmd, pool, root, kind, layout, &point.values)?;
+            push(
+                block,
+                core,
+                cmd,
+                pool,
+                root,
+                kind,
+                layout,
+                &point.values,
+                changed,
+            )?;
             // The push constants are the command buffer's, not a bind
             // point's: the graphics blocks lie in the bytes the compute
             // block does, and a push through one layout leaves what was
@@ -957,7 +995,7 @@ impl Heaps {
 }
 
 /// Lays out (in `block_scratch`) and pushes the blocks of `kind`'s
-/// stages.
+/// stages that read a root parameter in `changed` ([`param_bit`]).
 #[allow(clippy::too_many_arguments)]
 fn push(
     block_scratch: &mut Vec<u8>,
@@ -968,12 +1006,15 @@ fn push(
     kind: Kind,
     layout: &PipelineLayout,
     values: &[Value],
+    changed: u64,
 ) -> Result<()> {
     let device = core.vk.raw();
     for (i, &stage) in kind.stages().iter().enumerate() {
         let s = root.stage(kind, stage)?;
         let block = &s.block;
-        if block.push_bytes == 0 {
+        if block.push_bytes == 0
+            || (changed != u64::MAX && s.parameters.iter().all(|&p| changed & param_bit(p) == 0))
+        {
             continue;
         }
         let range = layout
