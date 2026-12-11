@@ -1991,8 +1991,8 @@ fn next(worker: usize) -> Arc<Pending> {
 /// Fewer on a PC with less memory ([`default_workers_for`]), and more
 /// while the title is held at its menu ([`hold_workers_for`]): the second
 /// count, of which those past the first leave when the hold ends.
-/// On AMD the default is capped at 8: the driver's compiler (amdxc64)
-/// crashes under parallel load (larp #208). An explicit
+/// On AMD's D3D12 driver the default is capped at 8: its compiler (amdxc64)
+/// crashes under parallel load (larp #208; [`amd_cap_holds`]). An explicit
 /// `LARP_PRELOAD_THREADS` (or `LARP_PRELOAD_CPU`) value still wins:
 /// `low`, `medium`, `high`, `max` or a number.
 fn worker_count() -> (usize, usize) {
@@ -2014,7 +2014,7 @@ fn worker_count() -> (usize, usize) {
         Some(n) => (n, n),
         None => (default, hold_workers_for(logical, ram_gib)),
     };
-    if asked.is_none() && amd_host() {
+    if amd_cap_holds(asked.is_some(), amd_host(), crate::host::on_vulkan()) {
         workers = workers.min(8);
         while_held = while_held.min(8);
         tracing::info!(
@@ -2026,6 +2026,15 @@ fn worker_count() -> (usize, usize) {
     }
     tracing::info!(workers, while_held, logical, ram_gib = ?ram_gib, "host pipeline workers: started");
     (workers, while_held)
+}
+
+/// Whether AMD's default of at most 8 workers holds: on an AMD card whose
+/// pipelines its D3D12 driver compiles, with no count asked for. The crashes
+/// it is for (larp #208) are in that driver's compiler (amdxc64); on the
+/// Vulkan host the pipelines are compiled by the Vulkan driver's, which that
+/// compiler has no part in, so the count is the one every other card has.
+fn amd_cap_holds(asked: bool, amd: bool, vulkan: bool) -> bool {
+    !asked && amd && !vulkan
 }
 
 /// Installed physical RAM in GiB (rounded down), or `None` if unavailable.
@@ -3314,6 +3323,15 @@ mod tests {
         assert!(long_in_play(Duration::from_secs(5), false));
         assert!(!long_in_play(LONG_WAIT - Duration::from_millis(1), false));
         assert!(!long_in_play(Duration::from_secs(5), true));
+    }
+
+    #[test]
+    fn amds_cap_of_eight_workers_holds_only_where_its_d3d12_compiler_runs() {
+        assert!(amd_cap_holds(false, true, false), "AMD on D3D12, nothing asked");
+        assert!(!amd_cap_holds(false, true, true), "AMD on the Vulkan host");
+        assert!(!amd_cap_holds(true, true, false), "a count asked for wins");
+        assert!(!amd_cap_holds(false, false, false), "another vendor's card");
+        assert!(!amd_cap_holds(false, false, true));
     }
 
     #[test]
