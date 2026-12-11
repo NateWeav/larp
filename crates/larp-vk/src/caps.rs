@@ -377,6 +377,10 @@ pub struct Caps {
     pub sparse_residency_image_2d: bool,
     pub sparse_residency_image_3d: bool,
     pub sparse_residency_aliased: bool,
+    /// `residencyNonResidentStrict`: what a sparse resource has no memory
+    /// bound at reads as zeros, and writes to it are dropped (D3D12's
+    /// NULL tiles from tiled resources tier 2).
+    pub residency_non_resident_strict: bool,
 
     // Waves.
     /// The fewest and most lanes a wave (subgroup) has

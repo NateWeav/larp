@@ -381,6 +381,187 @@ void main(uint3 id : SV_DispatchThreadID) {
 // ---------------------------------------------------------------------
 // Compute.
 
+/// Tiled resources tier 2, which `larp-gpu` reserves streamed geometry's
+/// buffers at: a reserved buffer's NULL tile reads as zeros, through a
+/// shader's root view and through a copy, and a copy's writes to it are
+/// dropped (the tile mapped afterwards shows the heap's bytes, not the
+/// copy's). A shader's read starts in the mapped tile and runs into the
+/// NULL one, as a read rounded past a piece's end does. Before, the
+/// Vulkan host answered tier 1 and the layer made those buffers whole.
+#[test]
+fn a_reserved_buffers_null_tile_reads_as_zeros_and_drops_writes_at_tier_2() {
+    const TILE: u64 = 64 << 10;
+    let code = root_views_code(false, false);
+    let data: Vec<u32> = (0..2 * TILE as u32 / 4).map(|i| i | 0x8000_0000).collect();
+    let results = run(|host, device| {
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+        // SAFETY: a plain query into `options`, of its size.
+        unsafe {
+            device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS,
+                (&raw mut options).cast(),
+                size_of_val(&options) as u32,
+            )
+        }
+        .unwrap();
+        assert!(
+            options.TiledResourcesTier.0 >= D3D12_TILED_RESOURCES_TIER_2.0,
+            "{host:?}: tiled resources tier {}",
+            options.TiledResourcesTier.0
+        );
+        let mut reserved: Option<ID3D12Resource> = None;
+        // SAFETY: plain object creation.
+        unsafe {
+            device.CreateReservedResource(
+                &buffer_desc(2 * TILE, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut reserved,
+            )
+        }
+        .unwrap();
+        let reserved = reserved.unwrap();
+        let heap_desc = D3D12_HEAP_DESC {
+            SizeInBytes: 2 * TILE,
+            Properties: heap(D3D12_HEAP_TYPE_DEFAULT),
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        };
+        let mut h: Option<ID3D12Heap> = None;
+        // SAFETY: plain object creation; the heap is made zeroed.
+        unsafe { device.CreateHeap(&heap_desc, &mut h) }.unwrap();
+        let h = h.unwrap();
+        let q = queue(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+        let f = fence(device, 0);
+        // Tile `tile` of the buffer to heap tile `tile`, or to NULL.
+        let map = |tile: u32, null: bool| {
+            let start = D3D12_TILED_RESOURCE_COORDINATE {
+                X: tile,
+                ..Default::default()
+            };
+            let size = D3D12_TILE_REGION_SIZE {
+                NumTiles: 1,
+                ..Default::default()
+            };
+            let flag = if null {
+                D3D12_TILE_RANGE_FLAG_NULL
+            } else {
+                D3D12_TILE_RANGE_FLAG_NONE
+            };
+            // SAFETY: a reserved buffer and a heap of this device, arrays
+            // of one.
+            unsafe {
+                q.UpdateTileMappings(
+                    &reserved,
+                    1,
+                    Some(&start),
+                    Some(&size),
+                    &h,
+                    1,
+                    Some(&flag),
+                    Some(&tile),
+                    Some(&1),
+                    D3D12_TILE_MAPPING_FLAG_NONE,
+                );
+            }
+        };
+        map(0, false);
+        map(1, true);
+        let src = upload(device, &data);
+        let back = committed(
+            device,
+            D3D12_HEAP_TYPE_READBACK,
+            2 * TILE,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        );
+        let rs = root_signature(
+            device,
+            &root_views_params(),
+            &[],
+            D3D12_ROOT_SIGNATURE_FLAG_NONE,
+        );
+        let pso = compute_pso(device, &rs, code.on(host), &[]).unwrap();
+        let out = output(device, N);
+        let out_back = committed(
+            device,
+            D3D12_HEAP_TYPE_READBACK,
+            N as u64 * 4,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        );
+        let (_allocator, l) = list(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+        // Half the shader's dwords from the end of tile 0, half from the
+        // start of tile 1.
+        let read_at = address(&reserved) + TILE - (N as u64 / 2) * 4;
+        // SAFETY: live objects; the copies are inside both buffers.
+        unsafe {
+            l.CopyBufferRegion(&reserved, 0, &src, 0, 2 * TILE);
+            transition(
+                &l,
+                &reserved,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_COPY_SOURCE,
+            );
+            l.CopyBufferRegion(&back, 0, &reserved, 0, 2 * TILE);
+            l.SetPipelineState(&pso);
+            l.SetComputeRootSignature(&rs);
+            l.SetComputeRoot32BitConstant(0, 1, 0);
+            l.SetComputeRoot32BitConstant(0, 0, 1);
+            l.SetComputeRootShaderResourceView(1, read_at);
+            l.SetComputeRootUnorderedAccessView(2, address(&out));
+            l.Dispatch(GROUPS, 1, 1);
+            transition(
+                &l,
+                &out,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            );
+            l.CopyResource(&out_back, &out);
+        }
+        // On the queue of the mappings (D3D12 wants a reserved buffer's
+        // users on the queue its mappings are in flight on).
+        submit(&q, &l, &f, 1);
+        wait(&f, 1);
+        let words = |bytes: Vec<u8>| -> Vec<u32> {
+            bytes
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+                .collect()
+        };
+        let shader = words(read(&out_back, 0, N * 4));
+        let copied = words(read(&back, 0, 2 * TILE as usize));
+        // The NULL tile mapped now: the heap's zeros, not the copy's
+        // dropped bytes.
+        map(1, false);
+        let (_a2, l2) = list(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+        // SAFETY: as above.
+        unsafe {
+            transition(
+                &l2,
+                &reserved,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            );
+            l2.CopyBufferRegion(&back, 0, &reserved, TILE, TILE);
+        }
+        submit(&q, &l2, &f, 2);
+        wait(&f, 2);
+        let mapped_later = words(read(&back, 0, TILE as usize));
+        (shader, copied, mapped_later)
+    });
+    if let Some((shader, copied, mapped_later)) = same(
+        "(shader read across tiles 0 and 1, copy of both tiles, tile 1 mapped later)",
+        &results,
+    ) {
+        let t = TILE as usize / 4;
+        let half = N / 2;
+        assert_eq!(shader[..half], data[t - half..t]);
+        assert!(shader[half..].iter().all(|&w| w == 0));
+        assert_eq!(copied[..t], data[..t]);
+        assert!(copied[t..].iter().all(|&w| w == 0));
+        assert!(mapped_later.iter().all(|&w| w == 0));
+    }
+}
+
 #[test]
 fn a_compute_pipeline_reads_and_writes_buffers_by_root_view_address_with_root_constants() {
     let code = root_views_code(false, false);

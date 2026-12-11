@@ -772,6 +772,7 @@ impl Instance {
             sparse_residency_image_2d: t(f.sparse_residency_image2_d),
             sparse_residency_image_3d: t(f.sparse_residency_image3_d),
             sparse_residency_aliased: t(f.sparse_residency_aliased),
+            residency_non_resident_strict: t(core.sparse_properties.residency_non_resident_strict),
             min_subgroup_size: v13p.min_subgroup_size,
             max_subgroup_size: v13p.max_subgroup_size,
 

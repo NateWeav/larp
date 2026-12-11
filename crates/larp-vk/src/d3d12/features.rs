@@ -100,11 +100,18 @@ pub fn answer(
                     ),
                     // Reserved buffers (64 KiB pages bound sparsely) and 2D
                     // textures resident in part: the least of tier 1. Tier 2
-                    // needs what is not read (reads of unbound tiles as zero).
-                    TiledResourcesTier: if facts.reserved && c.sparse_residency_image_2d {
-                        D3D12_TILED_RESOURCES_TIER_1
-                    } else {
-                        D3D12_TILED_RESOURCES_TIER_NOT_SUPPORTED
+                    // where a NULL tile (no memory bound) reads as zeros and
+                    // drops writes, as Vulkan's strict non-resident access
+                    // has it. `larp-gpu` reserves the buffers of streamed
+                    // geometry from tier 2 only (a read rounded past a
+                    // piece's end may reach a NULL tile).
+                    TiledResourcesTier: match (
+                        facts.reserved && c.sparse_residency_image_2d,
+                        c.residency_non_resident_strict,
+                    ) {
+                        (true, true) => D3D12_TILED_RESOURCES_TIER_2,
+                        (true, false) => D3D12_TILED_RESOURCES_TIER_1,
+                        (false, _) => D3D12_TILED_RESOURCES_TIER_NOT_SUPPORTED,
                     },
                     // A heap's memory type is chosen by its kind alone, so
                     // buffers and textures share heaps.
@@ -592,6 +599,38 @@ mod tests {
             D3D12_RAYTRACING_TIER_NOT_SUPPORTED
         );
         assert_eq!(ask5(true).RenderPassesTier, D3D12_RENDER_PASS_TIER_0);
+    }
+
+    #[test]
+    fn tiled_resources_are_tier_2_where_null_tiles_read_as_zeros() {
+        let tier = |reserved, image, strict| {
+            let facts = facts();
+            let o = ask_of(
+                &Facts {
+                    caps: Caps {
+                        sparse_residency_image_2d: image,
+                        residency_non_resident_strict: strict,
+                        ..facts.caps
+                    },
+                    reserved,
+                    ..facts
+                },
+                D3D12_FEATURE_D3D12_OPTIONS,
+                D3D12_FEATURE_DATA_D3D12_OPTIONS::default(),
+            )
+            .unwrap();
+            o.TiledResourcesTier
+        };
+        assert_eq!(tier(true, true, true), D3D12_TILED_RESOURCES_TIER_2);
+        assert_eq!(tier(true, true, false), D3D12_TILED_RESOURCES_TIER_1);
+        assert_eq!(
+            tier(false, true, true),
+            D3D12_TILED_RESOURCES_TIER_NOT_SUPPORTED
+        );
+        assert_eq!(
+            tier(true, false, true),
+            D3D12_TILED_RESOURCES_TIER_NOT_SUPPORTED
+        );
     }
 
     fn ask<T: Default>(feature: D3D12_FEATURE, t: T) -> Result<T, HRESULT> {
