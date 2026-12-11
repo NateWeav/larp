@@ -3114,7 +3114,6 @@ fn flushed(queued: u64, waited: Duration, limit: Duration) -> bool {
     waited >= limit || (queued == 0 && waited >= Duration::from_secs(1).min(limit))
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
