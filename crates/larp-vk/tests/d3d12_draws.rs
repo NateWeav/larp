@@ -3633,6 +3633,199 @@ fn mesh_draws_direct_and_indirect_with_and_without_a_count() {
     });
 }
 
+/// A mesh shader drawing one triangle over the whole target at depth 0.5,
+/// each vertex of the colour [`MESH_COLOUR`] (flat).
+const COVER_MESH: &str = "
+enable wgpu_mesh_shader;
+struct Vertex {
+    @builtin(position) position: vec4<f32>,
+    @location(0) @interpolate(flat) colour: vec4<f32>,
+}
+struct Primitive { @builtin(triangle_indices) indices: vec3<u32>, }
+struct Output {
+    @builtin(vertices) vertices: array<Vertex, 3>,
+    @builtin(primitives) primitives: array<Primitive, 1>,
+    @builtin(vertex_count) vertex_count: u32,
+    @builtin(primitive_count) primitive_count: u32,
+}
+var<workgroup> out: Output;
+@mesh(out) @workgroup_size(1)
+fn main() {
+    let c = vec4<f32>(0.25, 0.5, 0.75, 0.5);
+    out.vertex_count = 3u;
+    out.primitive_count = 1u;
+    out.vertices[0] = Vertex(vec4<f32>(-1.0, 1.0, 0.5, 1.0), c);
+    out.vertices[1] = Vertex(vec4<f32>(3.0, 1.0, 0.5, 1.0), c);
+    out.vertices[2] = Vertex(vec4<f32>(-1.0, -3.0, 0.5, 1.0), c);
+    out.primitives[0].indices = vec3<u32>(0u, 1u, 2u);
+}";
+
+const MESH_COLOUR: [f32; 4] = [0.25, 0.5, 0.75, 0.5];
+
+/// A mesh pipeline draws with the output-merger state of its own and of
+/// the list as a vertex pipeline of the same state does: blending, depth
+/// test, stencil test against the list's reference, with vertex draws of
+/// other states before and after it in one list (the states a pipeline
+/// of the other kind leaves or lacks, the topology and the vertex
+/// buffers, set again for the vertex draw after it). The same list with
+/// a vertex pipeline in the middle is the reference, whose output-merger
+/// paths the tests against D3D12 above hold. FXC compiles no mesh
+/// shaders and D3D12 takes no unsigned DXIL: ours alone.
+#[test]
+fn a_mesh_draw_between_vertex_draws_blends_and_tests_as_a_vertex_draw_does() {
+    const SIZE: (u32, u32) = (16, 16);
+    const DS: DXGI_FORMAT = DXGI_FORMAT_D24_UNORM_S8_UINT;
+    let (vs, ps) = (colored_vs(), colored_ps());
+    let ms = Code {
+        hlsl: Vec::new(),
+        spirv: wgsl(COVER_MESH, &[]),
+    };
+    on_vulkan_alone(|device| {
+        let mut o7 = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
+        // SAFETY: a live device and a structure of the feature's size.
+        let mesh = unsafe {
+            device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS7,
+                std::ptr::from_mut(&mut o7).cast(),
+                size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS7>() as u32,
+            )
+        }
+        .is_ok_and(|()| o7.MeshShaderTier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED);
+        if !mesh {
+            eprintln!("skipped: no mesh shaders");
+            return;
+        }
+        let rs = ia_root(&device);
+        let base = Pso {
+            vs: Some(&vs),
+            ps: Some(&ps),
+            input: colored_input(),
+            dsv: DS,
+            ..Default::default()
+        };
+        // First: depth written at 0.25 and stencil 1 over the left half.
+        let first = Pso {
+            depth: depth_state(
+                Some(D3D12_COMPARISON_FUNC_LESS),
+                true,
+                Some(face(D3D12_COMPARISON_FUNC_ALWAYS, D3D12_STENCIL_OP_REPLACE)),
+                false,
+            ),
+            ..base.clone()
+        };
+        // Middle: blended by its alpha, depth tested, stencil equal to the
+        // reference (0: the right half only, where the depth also passes).
+        let mut blend = no_blend();
+        blend.RenderTarget[0] = blend_target(
+            true,
+            D3D12_BLEND_SRC_ALPHA,
+            D3D12_BLEND_INV_SRC_ALPHA,
+            D3D12_COLOR_WRITE_ENABLE_ALL,
+        );
+        let middle = Pso {
+            blend,
+            depth: depth_state(
+                Some(D3D12_COMPARISON_FUNC_LESS),
+                false,
+                Some(face(D3D12_COMPARISON_FUNC_EQUAL, D3D12_STENCIL_OP_INCR_SAT)),
+                false,
+            ),
+            ..base.clone()
+        };
+        // Last: added by the list's blend factor, red and green only, over
+        // the top half.
+        let mut add = no_blend();
+        add.RenderTarget[0] = blend_target(
+            true,
+            D3D12_BLEND_BLEND_FACTOR,
+            D3D12_BLEND_ONE,
+            D3D12_COLOR_WRITE_ENABLE(
+                D3D12_COLOR_WRITE_ENABLE_RED.0 | D3D12_COLOR_WRITE_ENABLE_GREEN.0,
+            ),
+        );
+        let last = Pso {
+            blend: add,
+            ..base.clone()
+        };
+        let make = |p: &Pso| p.make(&device, Host::Vulkan, &rs).expect("a pipeline");
+        let (first, last) = (make(&first), make(&last));
+        let middle_vertex = make(&middle);
+        let middle_mesh = make(&Pso {
+            vs: None,
+            ms: Some(&ms),
+            input: Vec::new(),
+            ..middle.clone()
+        });
+        let mut geometry = quad(-1.0, 1.0, 0.0, -1.0, 0.25, RED);
+        geometry.extend(tri((-1.0, 1.0), (3.0, 1.0), (-1.0, -3.0), 0.5, MESH_COLOUR));
+        geometry.extend(quad(-1.0, 1.0, 1.0, 0.0, 0.75, GREEN));
+        let (_vb, vb) = vertices(&device, &geometry);
+        let draw = |mesh: bool| -> Vec<u8> {
+            let t = render_target(&device, DXGI_FORMAT_R8G8B8A8_UNORM, SIZE, 1);
+            let views = rtvs(&device, &[&t]);
+            let depth = depth_buffer(&device, DS, SIZE);
+            let (_dh, ds) = dsv(&device, &depth, D3D12_DSV_FLAG_NONE);
+            // SAFETY: live objects.
+            drawn(&device, |list| unsafe {
+                let l6: ID3D12GraphicsCommandList6 = list.cast().expect("a list");
+                clear(list, &views, [0.0, 0.0, 0.25, 1.0]);
+                list.ClearDepthStencilView(
+                    ds,
+                    D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL,
+                    1.0,
+                    0,
+                    None,
+                );
+                list.SetGraphicsRootSignature(&rs);
+                whole(list, SIZE);
+                list.OMSetRenderTargets(1, Some(&views.handles[0]), false, Some(&ds));
+                ia(list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, &vb);
+                list.OMSetStencilRef(1);
+                list.SetPipelineState(&first);
+                list.DrawInstanced(6, 1, 0, 0);
+                list.OMSetStencilRef(0);
+                if mesh {
+                    list.SetPipelineState(&middle_mesh);
+                    l6.DispatchMesh(1, 1, 1);
+                } else {
+                    list.SetPipelineState(&middle_vertex);
+                    list.DrawInstanced(3, 1, 6, 0);
+                }
+                list.OMSetBlendFactor(Some(&[0.5, 0.25, 1.0, 1.0]));
+                list.SetPipelineState(&last);
+                list.DrawInstanced(6, 1, 9, 0);
+                read_target(&device, list, &t)
+            })
+            .pixels()
+        };
+        let (by_vertices, by_mesh) = (draw(false), draw(true));
+        assert_eq!(
+            by_mesh, by_vertices,
+            "the mesh draw differs from the vertex draw"
+        );
+        // Bottom left: the first draw's red alone (the middle fails the
+        // depth and stencil tests there); bottom right: the middle blended
+        // over the clear; top right: and the last added in red and green.
+        let (bl, br, tr) = (
+            px(&by_mesh, 16, 2, 13),
+            px(&by_mesh, 16, 13, 13),
+            px(&by_mesh, 16, 13, 2),
+        );
+        assert_eq!(bl, [255, 0, 0, 255], "bottom left");
+        let near = |a: u8, b: u8| a.abs_diff(b) <= 1;
+        // 0.5 * (0.25, 0.5, 0.75) + 0.5 * (0, 0, 0.25)
+        assert!(
+            near(br[0], 32) && near(br[1], 64) && near(br[2], 128),
+            "bottom right {br:?}"
+        );
+        // Red + 0.5 * 0 (green's red), green + 0.25 * 1: blue unwritten.
+        assert!(
+            near(tr[0], br[0]) && near(tr[1], 128) && near(tr[2], br[2]),
+            "top right {tr:?}"
+        );
+    });
+}
+
 #[test]
 fn a_foreign_pass_between_two_draws_ends_the_scope_and_every_state_is_set_again() {
     use larp_vk::ash::vk;
