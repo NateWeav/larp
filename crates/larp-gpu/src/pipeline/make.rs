@@ -1500,12 +1500,9 @@ fn listed() {
         super::manifest::load();
         let with_variant = super::created::quads();
         let [mut queued, mut variants] = [0u64; 2];
-        // What is read here is also what the first save of the list needs
-        // of the files (`super::created::seed`), so that the blobs' writer
-        // does not read and key them again; only when both read whole.
-        let read = super::blobs::dir().map(|dir| super::created::read_listed(dir, |pending| {
-            let p = shared(pending);
-            queue(&p);
+        let vulkan = crate::host::on_vulkan();
+        let mut queue_listed = |p: &Arc<Pending>| {
+            queue(p);
             queued += 1;
             // `LARP_QUAD_PREWARM=1`: also every pipeline that can take the
             // quad sample mask (the title's dithered fade-in), not only those
@@ -1523,11 +1520,28 @@ fn listed() {
             if let Some(g) = p.graphics.as_deref()
                 && (with_variant.contains(p.key()) || (quad_prewarm() && g.takes_quad_mask()))
             {
-                queue(&shared(Pending::quad_of(&p)));
+                queue(&shared(Pending::quad_of(p)));
                 variants += 1;
+            }
+        };
+        // Queued once the whole list is read, in key order ([`queued_in_key_order`]).
+        let mut later = Vec::new();
+        // What is read here is also what the first save of the list needs
+        // of the files (`super::created::seed`), so that the blobs' writer
+        // does not read and key them again; only when both read whole.
+        let read = super::blobs::dir().map(|dir| super::created::read_listed(dir, |pending| {
+            let p = shared(pending);
+            if queued_in_key_order(vulkan, p.computes()) {
+                later.push(p.clone());
+            } else {
+                queue_listed(&p);
             }
             p
         }));
+        in_key_order(&mut later);
+        for p in &later {
+            queue_listed(p);
+        }
         let without_shader = match read {
             Some(Ok(read)) => {
                 let n = read.without_shader;
@@ -1555,6 +1569,26 @@ fn listed() {
         LISTED_QUEUED.store(true, Ordering::Relaxed);
     }
     progress();
+}
+
+/// Whether [`listed`] queues a listed pipeline only once the whole list is
+/// read, in key order ([`in_key_order`]), rather than as it is read: the
+/// graphics ones on the Vulkan host. The list is in the order the title
+/// created them, and neighbours there share shaders: workers handed them in
+/// that order made the same driver library at once, one compiling and the
+/// others waiting for it. Every listed graphics pipeline made anew on 12
+/// workers took 491 s with 8.5 workers busy on average in list order, 435 s
+/// with 11.1 busy in key order (a key is a hash, so its order spreads the
+/// sharers out). Compute pipelines share no libraries and keep the list's
+/// order; on D3D12, where the driver compiles each pipeline whole, the
+/// order is as before.
+fn queued_in_key_order(vulkan: bool, computes: bool) -> bool {
+    vulkan && !computes
+}
+
+/// Sorts pipelines by key ([`queued_in_key_order`]).
+fn in_key_order(pipelines: &mut [Arc<Pending>]) {
+    pipelines.sort_by(|a, b| a.key.cmp(&b.key));
 }
 
 /// `LARP_QUAD_PREWARM=1`: [`listed`] and [`created`] also prewarm the quad
@@ -3080,6 +3114,7 @@ fn flushed(queued: u64, waited: Duration, limit: Duration) -> bool {
     waited >= limit || (queued == 0 && waited >= Duration::from_secs(1).min(limit))
 }
 
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3233,6 +3268,42 @@ mod tests {
 
     fn drained(queue: &mut Queue) -> Vec<String> {
         std::iter::from_fn(|| queue.pop(0)).map(|p| p.shaders[0].hash.clone()).collect()
+    }
+
+    #[test]
+    fn listed_graphics_pipelines_are_queued_by_key_on_vulkan_only() {
+        assert!(queued_in_key_order(true, false));
+        // Compute pipelines keep the list's order on either host, and D3D12
+        // queues every pipeline as it is read.
+        assert!(!queued_in_key_order(true, true));
+        assert!(!queued_in_key_order(false, false));
+        assert!(!queued_in_key_order(false, true));
+        // Read in the list's order (neighbours sharing a shader), queued in
+        // key order: the sharers do not reach the workers side by side.
+        let listed: Vec<Arc<Pending>> = ["a0", "a1", "a2", "b0", "b1", "b2"]
+            .iter()
+            .map(|n| pending("pixel", n))
+            .collect();
+        let mut later = listed.clone();
+        in_key_order(&mut later);
+        let mut queue = Queue::new();
+        for p in &later {
+            queue.push(p, QUEUED);
+        }
+        let mut keys: Vec<&str> = listed.iter().map(|p| p.key()).collect();
+        keys.sort_unstable();
+        let popped: Vec<String> = std::iter::from_fn(|| queue.pop(0))
+            .map(|p| p.key().to_owned())
+            .collect();
+        assert_eq!(popped, keys);
+        assert_ne!(
+            popped,
+            listed
+                .iter()
+                .map(|p| p.key().to_owned())
+                .collect::<Vec<_>>(),
+            "these keys happen to sort in the list's order: pick other names"
+        );
     }
 
     #[test]
