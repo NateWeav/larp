@@ -981,6 +981,51 @@ fn every_feature_the_layer_asks_is_answered() {
     }
 }
 
+/// Committed buffers of every heap kind and of sizes that share a block
+/// of the host's start on 256 bytes, as a constant buffer view or an
+/// acceleration structure at a buffer's start needs, on both hosts; and
+/// their bytes read back what was written, each its own.
+#[test]
+fn committed_buffers_start_on_256_bytes_and_keep_their_bytes() {
+    let sizes = [4u64, 100, 256, 1000, 4100, 70_000, 300];
+    let results = run(|_, device| {
+        let mut aligned = Vec::new();
+        for kind in [
+            D3D12_HEAP_TYPE_DEFAULT,
+            D3D12_HEAP_TYPE_UPLOAD,
+            D3D12_HEAP_TYPE_READBACK,
+        ] {
+            let state = match kind {
+                D3D12_HEAP_TYPE_UPLOAD => D3D12_RESOURCE_STATE_GENERIC_READ,
+                D3D12_HEAP_TYPE_READBACK => D3D12_RESOURCE_STATE_COPY_DEST,
+                _ => D3D12_RESOURCE_STATE_COMMON,
+            };
+            let made: Vec<_> = sizes
+                .iter()
+                .map(|&n| committed(device, kind, n, state))
+                .collect();
+            for (i, b) in made.iter().enumerate() {
+                // SAFETY: a live buffer.
+                let at = unsafe { b.GetGPUVirtualAddress() };
+                aligned.push(at % 256 == 0);
+                if kind != D3D12_HEAP_TYPE_DEFAULT {
+                    write(b, 0, &pattern(sizes[i] as usize, i as u8));
+                }
+            }
+            if kind != D3D12_HEAP_TYPE_DEFAULT {
+                for (i, b) in made.iter().enumerate() {
+                    let n = sizes[i] as usize;
+                    aligned.push(read(b, 0, n) == pattern(n, i as u8));
+                }
+            }
+        }
+        aligned
+    });
+    if let Some(all) = same("(start on 256 bytes, then bytes kept)", &results) {
+        assert!(all.iter().all(|&ok| ok), "{all:?}");
+    }
+}
+
 /// The format answers `larp-gpu` decides on, for every typed format both
 /// hosts make textures of: typed unordered access and stores (a texture's
 /// unordered view is made, or made null), sampling (the sharpener's

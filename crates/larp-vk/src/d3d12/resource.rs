@@ -27,6 +27,11 @@ use crate::d3d12::texture::{self, Image};
 /// D3D12's tile: 64 KiB (`D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES`).
 pub const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
 
+/// The least alignment of a committed buffer's address (in a piece of a
+/// shared block, [`memory::Suballocator`]).
+pub const COMMITTED_BUFFER_ALIGNMENT: u64 =
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT as u64;
+
 /// What a buffer's bytes are.
 enum Place {
     Committed {
@@ -571,12 +576,17 @@ impl Resource {
         };
         let needs = req2.memory_requirements;
         let zeroed = (flags & D3D12_HEAP_FLAG_CREATE_NOT_ZEROED).0 == 0;
+        // A committed buffer's address is one a constant buffer view and an
+        // acceleration structure may start at (256 bytes, D3D12's
+        // `CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT` and
+        // `RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT`), as on D3D12,
+        // whatever less the driver asks of a piece of a shared block.
         let made = core
             .suballoc
             .alloc(
                 core,
                 needs.size,
-                needs.alignment,
+                needs.alignment.max(COMMITTED_BUFFER_ALIGNMENT),
                 kind,
                 needs.memory_type_bits,
                 true,
