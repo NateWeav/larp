@@ -360,12 +360,13 @@ impl Queue {
     ) -> Result<(), &'static str> {
         let core = &self.device.core;
         let slot = &core.slots[self.slot];
-        if !slot.flags.contains(vk::QueueFlags::SPARSE_BINDING) {
+        if !slot.flags.contains(vk::QueueFlags::SPARSE_BINDING) && core.vk.sparse_queue().is_none()
+        {
             return Err("the queue's family does not bind sparsely");
         }
         let resource = resource
             .as_ref()
-            .and_then(|r| r.cast_object_ref::<Resource>().ok())
+            .and_then(|r| r.cast_object::<Resource>().ok())
             .filter(|r| r.is_reserved())
             .ok_or("not a reserved buffer of this device")?;
         let heap = match heap.as_ref() {
@@ -476,17 +477,13 @@ impl Queue {
         if memory_binds.is_empty() {
             return Ok(());
         }
-        let buffer_binds = [vk::SparseBufferMemoryBindInfo::default()
-            .buffer(resource.buffer)
-            .binds(&memory_binds)];
-        core.bind_sparse(self.slot, &buffer_binds)
-            .map_err(|_| "vkQueueBindSparse failed")?;
-        // The buffer holds the heaps it has tiles in; one it has none in
-        // any more goes once the binding (and all before it) has run.
+        // The buffer holds the heaps it has tiles in; one it has none in any
+        // more is kept alive with the batched bind and dropped once the
+        // flushed `vkQueueBindSparse` (and all before it) has run.
         let released = resource.remap(&binds, heap.as_ref());
-        if !released.is_empty() {
-            core.retire(move |_| drop(released));
-        }
+        let buffer = resource.buffer;
+        core.queue_sparse(self.slot, buffer, memory_binds, (resource, heap, released))
+            .map_err(|_| "vkQueueBindSparse failed")?;
         Ok(())
     }
 }

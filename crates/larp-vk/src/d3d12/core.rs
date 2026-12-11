@@ -41,6 +41,29 @@ use windows_core::HRESULT;
 use crate::d3d12::memory::Types;
 use crate::d3d12::object::hresult;
 
+/// Sparse buffer bindings accumulated by consecutive `UpdateTileMappings`
+/// calls with no submission between them, flushed together as one
+/// `vkQueueBindSparse` before the slot's next submission, quiet check, or
+/// retire.
+#[derive(Default)]
+struct PendingSparse {
+    entries: Vec<(vk::Buffer, Vec<vk::SparseMemoryBind>)>,
+    /// Objects kept alive until the batched bind has finished on the GPU
+    /// (buffers, newly bound heaps, and heaps unmapped by the batch).
+    keep: Vec<Box<dyn Send>>,
+}
+
+/// Whether any byte range in `a` overlaps any byte range in `b`.
+fn sparse_ranges_overlap(a: &[vk::SparseMemoryBind], b: &[vk::SparseMemoryBind]) -> bool {
+    a.iter().any(|x| {
+        let x_end = x.resource_offset.saturating_add(x.size);
+        b.iter().any(|y| {
+            let y_end = y.resource_offset.saturating_add(y.size);
+            x.resource_offset < y_end && y.resource_offset < x_end
+        })
+    })
+}
+
 /// One Vulkan queue and what has been submitted to it.
 pub struct Slot {
     /// The queue's place in [`crate::Device::queues`].
@@ -69,6 +92,10 @@ pub struct Slot {
     /// itself: two threads submitting to one queue submit in the order
     /// they made their submissions. Taken before the queue's own lock.
     pub order: Mutex<()>,
+    /// Consecutive sparse buffer binds waiting to be flushed together.
+    pending_sparse: Mutex<PendingSparse>,
+    /// Fast-path flag indicating `pending_sparse` is non-empty.
+    has_pending_sparse: AtomicBool,
 }
 
 /// What is to happen once the queues have run what was submitted before:
@@ -413,6 +440,8 @@ impl Core {
                 zero_waited: AtomicU64::new(0),
                 waits: Mutex::new(Vec::new()),
                 order: Mutex::new(()),
+                pending_sparse: Mutex::default(),
+                has_pending_sparse: AtomicBool::new(false),
             });
         }
         let mut families: Vec<u32> = slots.iter().map(|s| s.family).collect();
@@ -611,6 +640,7 @@ impl Core {
         commands: &[vk::CommandBuffer],
         signals: &[(vk::Semaphore, u64)],
     ) -> std::result::Result<u64, HRESULT> {
+        self.flush_sparse(slot)?;
         let zeroed = self.flush_zeroing()?;
         let s = &self.slots[slot];
         let device = self.vk.raw();
@@ -673,6 +703,70 @@ impl Core {
         })
     }
 
+    /// Enqueues sparse buffer memory binds on slot `slot` to be submitted
+    /// together as one `vkQueueBindSparse` before the slot's next submission.
+    /// If the new binds overlap an already-queued range on the same buffer,
+    /// the earlier batch is flushed first so Vulkan executes them in order.
+    pub fn queue_sparse(
+        &self,
+        slot: usize,
+        buffer: vk::Buffer,
+        binds: Vec<vk::SparseMemoryBind>,
+        keep: impl Send + 'static,
+    ) -> std::result::Result<(), HRESULT> {
+        let s = &self.slots[slot];
+        let overlap = {
+            let pending = s.pending_sparse.lock().unwrap_or_else(|e| e.into_inner());
+            pending
+                .entries
+                .iter()
+                .any(|(b, existing)| *b == buffer && sparse_ranges_overlap(existing, &binds))
+        };
+        if overlap {
+            self.flush_sparse(slot)?;
+        }
+        let mut pending = s.pending_sparse.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, existing)) = pending.entries.iter_mut().find(|(b, _)| *b == buffer) {
+            existing.extend(binds);
+        } else {
+            pending.entries.push((buffer, binds));
+        }
+        pending.keep.push(Box::new(keep));
+        s.has_pending_sparse.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    /// Flushes any batched sparse binds accumulated on slot `slot` in a single
+    /// `vkQueueBindSparse` call on the dedicated sparse queue (or the slot's
+    /// queue if no dedicated sparse queue exists).
+    pub fn flush_sparse(&self, slot: usize) -> std::result::Result<(), HRESULT> {
+        let s = &self.slots[slot];
+        if !s.has_pending_sparse.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let pending = {
+            let mut guard = s.pending_sparse.lock().unwrap_or_else(|e| e.into_inner());
+            s.has_pending_sparse.store(false, Ordering::Release);
+            std::mem::take(&mut *guard)
+        };
+        if pending.entries.is_empty() {
+            return Ok(());
+        }
+        let buffer_binds: Vec<vk::SparseBufferMemoryBindInfo> = pending
+            .entries
+            .iter()
+            .map(|(buffer, binds)| {
+                vk::SparseBufferMemoryBindInfo::default()
+                    .buffer(*buffer)
+                    .binds(binds)
+            })
+            .collect();
+        let res = self.bind_sparse_now(slot, &buffer_binds);
+        let keep = pending.keep;
+        self.retire(move |_| drop(keep));
+        res
+    }
+
     /// Binds memory to sparse buffers on slot `slot`, after everything
     /// submitted to it before and before everything submitted after
     /// ([`Slot::bound`]), as `UpdateTileMappings` is on D3D12.
@@ -681,14 +775,32 @@ impl Core {
         slot: usize,
         binds: &[vk::SparseBufferMemoryBindInfo],
     ) -> std::result::Result<(), HRESULT> {
+        self.flush_sparse(slot)?;
+        self.bind_sparse_now(slot, binds)
+    }
+
+    fn bind_sparse_now(
+        &self,
+        slot: usize,
+        binds: &[vk::SparseBufferMemoryBindInfo],
+    ) -> std::result::Result<(), HRESULT> {
         let zeroed = self.flush_zeroing()?;
         let s = &self.slots[slot];
         let device = self.vk.raw();
-        self.vk.queues()[s.queue].with(|queue| {
+        let sparse_q = self.vk.sparse_queue();
+        // Serialize `s.submitted` / `s.bound` updates under the slot's queue
+        // lock, while submitting `vkQueueBindSparse` to the dedicated sparse
+        // `VkQueue` when available so AMD's driver does not drain the
+        // rendering queue.
+        self.vk.queues()[s.queue].with(|slot_queue| {
             let before = s.submitted.load(Ordering::Relaxed);
             let value = before + 1;
-            let mut waits = vec![s.timeline];
-            let mut wait_values = vec![before];
+            let mut waits = Vec::with_capacity(2);
+            let mut wait_values = Vec::with_capacity(2);
+            if before > 0 {
+                waits.push(s.timeline);
+                wait_values.push(before);
+            }
             if zeroed > s.zero_waited.load(Ordering::Relaxed) {
                 waits.push(self.zeroing_timeline());
                 wait_values.push(zeroed);
@@ -703,10 +815,19 @@ impl Core {
                 .buffer_binds(binds)
                 .signal_semaphores(&signals)
                 .push_next(&mut values);
-            // SAFETY: the queue is held and supports sparse binding (the
-            // caller checks); every handle is live.
-            unsafe { device.queue_bind_sparse(queue, &[info], vk::Fence::null()) }
-                .map_err(|r| self.failed(r))?;
+            let submitted = match sparse_q {
+                Some(sq) => sq.with(|q| {
+                    // SAFETY: dedicated sparse queue held; timeline semaphores
+                    // keep strict slot ordering; every handle is live.
+                    unsafe { device.queue_bind_sparse(q, &[info], vk::Fence::null()) }
+                }),
+                None => {
+                    // SAFETY: the slot's queue is held and supports sparse
+                    // binding (the caller checks); every handle is live.
+                    unsafe { device.queue_bind_sparse(slot_queue, &[info], vk::Fence::null()) }
+                }
+            };
+            submitted.map_err(|r| self.failed(r))?;
             s.submitted.store(value, Ordering::Release);
             s.bound.store(value, Ordering::Relaxed);
             s.zero_waited.fetch_max(zeroed, Ordering::Relaxed);
@@ -937,6 +1058,13 @@ impl Core {
     /// fence value not reached yet. `None` where one does: work ordered
     /// after it could wait for a signal only later work gives.
     fn quiet(&self) -> Option<Vec<u64>> {
+        if self
+            .slots
+            .iter()
+            .any(|s| s.has_pending_sparse.load(Ordering::Acquire))
+        {
+            return None;
+        }
         let device = self.vk.raw();
         let mut out = Vec::with_capacity(self.slots.len());
         for s in &self.slots {
@@ -1228,6 +1356,10 @@ impl Drop for Core {
             let _ = thread.join();
         }
         let _ = self.vk.wait_idle();
+        for s in &self.slots {
+            s.has_pending_sparse.store(false, Ordering::Relaxed);
+            *s.pending_sparse.lock().unwrap_or_else(|e| e.into_inner()) = PendingSparse::default();
+        }
         let device = self.vk.raw();
         // What is due runs now, the queues being idle; running it may add
         // more (a heap's last placed buffer lets the heap go).

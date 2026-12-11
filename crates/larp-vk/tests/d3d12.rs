@@ -1347,3 +1347,135 @@ fn suballocated_committed_resources_share_blocks_zero_and_reuse() {
         assert_eq!(of(What::Buffers), base_buf);
     });
 }
+
+/// Consecutive `UpdateTileMappings` on disjoint tiles batch into one sparse
+/// submission, while an overlapping remap flushes in order so the second
+/// mapping wins — verified on both hosts and under Vulkan sync validation.
+#[test]
+fn consecutive_tile_mappings_batch_and_preserve_overlapping_order() {
+    const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
+    let results = run(|_, device| {
+        let mut opt = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+        unsafe {
+            device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS,
+                (&raw mut opt).cast(),
+                size_of_val(&opt) as u32,
+            )
+        }
+        .ok()?;
+        if opt.TiledResourcesTier.0 < D3D12_TILED_RESOURCES_TIER_1.0 {
+            return None;
+        }
+        let mut reserved: Option<ID3D12Resource> = None;
+        unsafe {
+            device.CreateReservedResource(
+                &buffer_desc(4 * TILE, D3D12_RESOURCE_FLAG_NONE),
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut reserved,
+            )
+        }
+        .ok()?;
+        let reserved = reserved.unwrap();
+        let hdesc = D3D12_HEAP_DESC {
+            SizeInBytes: 4 * TILE,
+            Properties: heap(D3D12_HEAP_TYPE_DEFAULT),
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        };
+        let mut h: Option<ID3D12Heap> = None;
+        unsafe { device.CreateHeap(&hdesc, &mut h) }.ok()?;
+        let h = h.unwrap();
+        let mut whole: Option<ID3D12Resource> = None;
+        unsafe {
+            device.CreatePlacedResource(
+                &h,
+                0,
+                &buffer_desc(4 * TILE, D3D12_RESOURCE_FLAG_NONE),
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut whole,
+            )
+        }
+        .ok()?;
+        let whole = whole.unwrap();
+        // Fill heap tiles 0..4 with distinct patterns 0x11, 0x22, 0x33, 0x44.
+        let up = committed(
+            device,
+            D3D12_HEAP_TYPE_UPLOAD,
+            4 * TILE,
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+        );
+        let rb = committed(
+            device,
+            D3D12_HEAP_TYPE_READBACK,
+            2 * TILE,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        );
+        let mut init = Vec::with_capacity(4 * TILE as usize);
+        for pat in [0x11u8, 0x22, 0x33, 0x44] {
+            init.extend(std::iter::repeat_n(pat, TILE as usize));
+        }
+        write(&up, 0, &init);
+        let q = queue(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+        let f = fence(device, 0);
+        let (_a0, l0) = list(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+        unsafe { l0.CopyBufferRegion(&whole, 0, &up, 0, 4 * TILE) };
+        submit(&q, &l0, &f, 1);
+
+        // Three consecutive UpdateTileMappings with no submission between:
+        // 1) tile 0 -> heap tile 0 (0x11)
+        // 2) tile 1 -> heap tile 1 (0x22) [disjoint -> batches with 1]
+        // 3) tile 0 -> heap tile 3 (0x44) [overlaps 1 -> must flush first so 0x44 wins]
+        let map_one = |buf_tile: u32, heap_tile: u32| {
+            let c = [D3D12_TILED_RESOURCE_COORDINATE {
+                X: buf_tile,
+                Y: 0,
+                Z: 0,
+                Subresource: 0,
+            }];
+            let s = [D3D12_TILE_REGION_SIZE {
+                NumTiles: 1,
+                ..Default::default()
+            }];
+            let fl = [D3D12_TILE_RANGE_FLAG_NONE];
+            let off = [heap_tile];
+            let cnt = [1u32];
+            unsafe {
+                q.UpdateTileMappings(
+                    &reserved,
+                    1,
+                    Some(c.as_ptr()),
+                    Some(s.as_ptr()),
+                    &h,
+                    1,
+                    Some(fl.as_ptr()),
+                    Some(off.as_ptr()),
+                    Some(cnt.as_ptr()),
+                    D3D12_TILE_MAPPING_FLAG_NONE,
+                );
+            }
+        };
+        map_one(0, 0);
+        map_one(1, 1);
+        map_one(0, 3);
+
+        let (_a1, l1) = list(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+        unsafe { l1.CopyBufferRegion(&rb, 0, &reserved, 0, 2 * TILE) };
+        submit(&q, &l1, &f, 2);
+        wait(&f, 2);
+        let out = read(&rb, 0, 2 * TILE as usize);
+        let t0 = out[0];
+        let t1 = out[TILE as usize];
+        Some((
+            t0,
+            t1,
+            out[..TILE as usize].iter().all(|&b| b == t0),
+            out[TILE as usize..].iter().all(|&b| b == t1),
+        ))
+    });
+    if let Some(Some(r)) = same("(tile0, tile1, uniform0, uniform1)", &results) {
+        assert_eq!(r, (0x44, 0x22, true, true));
+    }
+}

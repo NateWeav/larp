@@ -62,6 +62,9 @@ pub struct Device {
     queues: Vec<Queue>,
     /// The queues vendor SDKs asked for, one per request.
     vendor_queues: Vec<Option<Queue>>,
+    /// Dedicated queue for `vkQueueBindSparse`, taken from a spare queue of a
+    /// `SPARSE_BINDING` family so sparse binds do not drain the rendering queue.
+    sparse_queue: Option<Queue>,
     /// What of the vendor [`Requirements`] the device was made with.
     granted: Granted,
     /// `VK_EXT_debug_utils`'s device functions: names and labels.
@@ -358,6 +361,43 @@ impl Device {
                 None => priorities.push((family, vec![request.priority])),
             }
         }
+        // Reserve a spare queue for `vkQueueBindSparse` when available,
+        // preferring a non-graphics `SPARSE_BINDING` family so sparse binds
+        // neither drain the graphics queue nor share its command processor.
+        let sparse_place = if c.sparse_binding {
+            let pick = |allow_graphics: bool| -> Option<(u32, u32)> {
+                for (i, f) in families.iter().enumerate() {
+                    let family = i as u32;
+                    if !f.queue_flags.contains(vk::QueueFlags::SPARSE_BINDING) {
+                        continue;
+                    }
+                    if !allow_graphics && f.queue_flags.contains(vk::QueueFlags::GRAPHICS) {
+                        continue;
+                    }
+                    let used = priorities
+                        .iter()
+                        .find(|(fam, _)| *fam == family)
+                        .map_or(0, |(_, list)| list.len() as u32);
+                    if used < f.queue_count {
+                        return Some((family, used));
+                    }
+                }
+                None
+            };
+            let chosen = pick(false).or_else(|| pick(true));
+            if let Some((family, index)) = chosen {
+                match priorities.iter_mut().find(|(f, _)| *f == family) {
+                    Some((_, list)) => {
+                        debug_assert_eq!(list.len(), index as usize);
+                        list.push(1.0);
+                    }
+                    None => priorities.push((family, vec![1.0])),
+                }
+            }
+            chosen
+        } else {
+            None
+        };
         let queue_infos: Vec<vk::DeviceQueueCreateInfo> = priorities
             .iter()
             .map(|(family, list)| {
@@ -453,6 +493,7 @@ impl Device {
             .iter()
             .map(|p| p.map(|(family, index)| get(family, index)))
             .collect();
+        let sparse_queue = sparse_place.map(|(family, index)| get(family, index));
         let debug_utils = instance
             .debug_utils
             .then(|| ash::ext::debug_utils::Device::new(ash_instance, &raw));
@@ -491,6 +532,7 @@ impl Device {
             queue_family,
             queues,
             vendor_queues,
+            sparse_queue,
             granted,
             debug_utils,
             calibration,
@@ -533,6 +575,12 @@ impl Device {
     /// Every queue of the device ([`queue_plan`]).
     pub fn queues(&self) -> &[Queue] {
         &self.queues
+    }
+
+    /// Dedicated queue for sparse bindings, where the device had a spare
+    /// `SPARSE_BINDING` queue.
+    pub fn sparse_queue(&self) -> Option<&Queue> {
+        self.sparse_queue.as_ref()
     }
 
     /// `VK_EXT_debug_utils`' device functions (labels in command buffers
