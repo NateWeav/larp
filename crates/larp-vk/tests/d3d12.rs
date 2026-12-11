@@ -1209,3 +1209,141 @@ fn memory_held_is_counted_by_where_it_lies() {
         assert_eq!(of_place(Kind::Card), card);
     });
 }
+
+/// Many small committed buffers and textures share a single backing block per
+/// kind, zero-initialise their slices, and reuse freed slices cleanly under
+/// synchronization validation.
+#[test]
+fn suballocated_committed_resources_share_blocks_zero_and_reuse() {
+    use larp_vk::d3d12::memory::live::{What, of};
+    on_vulkan_alone_synced(|device| {
+        let base_buf = of(What::Buffers);
+        let base_img = of(What::Images);
+        let q = queue(&device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+        let f = fence(&device, 0);
+
+        // 32 committed DEFAULT buffers of 64 KiB each share 1 backing block.
+        let mut bufs: Vec<ID3D12Resource> = (0..32)
+            .map(|_| {
+                committed(
+                    &device,
+                    D3D12_HEAP_TYPE_DEFAULT,
+                    64 << 10,
+                    D3D12_RESOURCE_STATE_COMMON,
+                )
+            })
+            .collect();
+        assert_eq!(
+            of(What::Buffers).1,
+            base_buf.1 + 1,
+            "32 small committed buffers should share one Vulkan memory block"
+        );
+
+        // Verify a newly committed DEFAULT buffer is zeroed by reading it back.
+        let rb = committed(
+            &device,
+            D3D12_HEAP_TYPE_READBACK,
+            64 << 10,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        );
+        let up = committed(
+            &device,
+            D3D12_HEAP_TYPE_UPLOAD,
+            64 << 10,
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+        );
+        write(&up, 0, &vec![0xABu8; 64 << 10]);
+        let (_a, l) = list(&device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+        unsafe {
+            // Read zeroed bufs[0] into rb, transition, then overwrite bufs[0] with 0xAB.
+            l.CopyBufferRegion(&rb, 0, &bufs[0], 0, 64 << 10);
+            let mut b = D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                ..Default::default()
+            };
+            b.Anonymous.Transition =
+                std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                    pResource: std::mem::ManuallyDrop::new(Some(bufs[0].clone())),
+                    Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    StateBefore: D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    StateAfter: D3D12_RESOURCE_STATE_COPY_DEST,
+                });
+            l.ResourceBarrier(&[b.clone()]);
+            std::mem::ManuallyDrop::drop(&mut (*b.Anonymous.Transition).pResource);
+            l.CopyBufferRegion(&bufs[0], 0, &up, 0, 64 << 10);
+        }
+        submit(&q, &l, &f, 1);
+        wait(&f, 1);
+        assert!(
+            read(&rb, 0, 64 << 10).iter().all(|&b| b == 0),
+            "suballocated committed buffer must be zeroed"
+        );
+
+        // Drop bufs[0] and allocate a new committed buffer (reusing the freed
+        // dirty slice): it must be zeroed again.
+        bufs.remove(0);
+        let reused = committed(
+            &device,
+            D3D12_HEAP_TYPE_DEFAULT,
+            64 << 10,
+            D3D12_RESOURCE_STATE_COMMON,
+        );
+        let (_a2, l2) = list(&device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+        unsafe {
+            l2.CopyBufferRegion(&rb, 0, &reused, 0, 64 << 10);
+        }
+        submit(&q, &l2, &f, 2);
+        wait(&f, 2);
+        assert!(
+            read(&rb, 0, 64 << 10).iter().all(|&b| b == 0),
+            "reused suballocated committed buffer must be zeroed"
+        );
+
+        // 16 committed 2D textures share 1 image backing block.
+        let tex_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 256,
+            Height: 256,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+            Alignment: 0,
+        };
+        let texs: Vec<ID3D12Resource> = (0..16)
+            .map(|_| {
+                let mut r: Option<ID3D12Resource> = None;
+                unsafe {
+                    device.CreateCommittedResource(
+                        &heap(D3D12_HEAP_TYPE_DEFAULT),
+                        D3D12_HEAP_FLAG_NONE,
+                        &tex_desc,
+                        D3D12_RESOURCE_STATE_COMMON,
+                        None,
+                        &mut r,
+                    )
+                }
+                .unwrap();
+                r.unwrap()
+            })
+            .collect();
+        assert_eq!(
+            of(What::Images).1,
+            base_img.1 + 1,
+            "16 small committed textures should share one Vulkan memory block"
+        );
+
+        drop(texs);
+        drop(reused);
+        drop(bufs);
+        drop(rb);
+        drop(up);
+        assert_eq!(of(What::Images), base_img);
+        assert_eq!(of(What::Buffers), base_buf);
+    });
+}

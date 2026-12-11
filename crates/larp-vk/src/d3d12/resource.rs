@@ -20,7 +20,7 @@ use windows_core::{ComObject, HRESULT, Interface, implement};
 
 use crate::d3d12::core::Core;
 use crate::d3d12::device::Device;
-use crate::d3d12::memory::{self, Heap, Memory};
+use crate::d3d12::memory::{self, Backing, Heap};
 use crate::d3d12::object::{Base, device_child, stub};
 use crate::d3d12::texture::{self, Image};
 
@@ -32,7 +32,7 @@ enum Place {
     Committed {
         props: D3D12_HEAP_PROPERTIES,
         flags: D3D12_HEAP_FLAGS,
-        memory: Option<Memory>,
+        memory: Option<Backing>,
     },
     Placed {
         heap: ComObject<Heap>,
@@ -363,17 +363,53 @@ impl Resource {
         let kind = memory::kind(props, core.memory.uma)?;
         let plan = texture::plan(&device.textures, desc, castable)?;
         let image = Self::make_image(core, &plan)?;
-        // SAFETY: the image was just made.
-        let needs = unsafe { core.vk.raw().get_image_memory_requirements(image) };
+        let mut dedicated = vk::MemoryDedicatedRequirements::default();
+        let mut req2 = vk::MemoryRequirements2::default().push_next(&mut dedicated);
+        let req_info = vk::ImageMemoryRequirementsInfo2::default().image(image);
+        // SAFETY: the image was just made; Vulkan 1.1 core.
+        unsafe {
+            core.vk
+                .raw()
+                .get_image_memory_requirements2(&req_info, &mut req2)
+        };
+        let needs = req2.memory_requirements;
         let zeroed = (flags & D3D12_HEAP_FLAG_CREATE_NOT_ZEROED).0 == 0;
         let made = core
-            .allocate(needs.size, kind, needs.memory_type_bits, zeroed)
-            .map(|m| m.tagged(crate::d3d12::memory::live::What::Images))
-            .and_then(|memory| {
-                // SAFETY: memory of a type the image takes, at 0.
-                unsafe { core.vk.raw().bind_image_memory(image, memory.raw, 0) }
-                    .map(|()| memory)
-                    .map_err(|r| core.failed(r))
+            .suballoc
+            .alloc(
+                core,
+                needs.size,
+                needs.alignment,
+                kind,
+                needs.memory_type_bits,
+                false,
+                zeroed,
+                dedicated.requires_dedicated_allocation == vk::TRUE,
+            )
+            .and_then(|backing| {
+                // SAFETY: memory of a type the image takes, at its aligned offset.
+                match unsafe {
+                    core.vk
+                        .raw()
+                        .bind_image_memory(image, backing.raw(), backing.offset())
+                } {
+                    Ok(()) => Ok(backing),
+                    Err(r) => {
+                        match backing {
+                            Backing::Dedicated(m) => {
+                                core.forget_zero(m.raw);
+                                // SAFETY: never bound or used.
+                                unsafe { core.vk.raw().free_memory(m.raw, None) };
+                            }
+                            Backing::Suballocated(s) => {
+                                core.forget_zero_range(s.raw, s.offset, s.size);
+                                // SAFETY: never bound or used.
+                                unsafe { core.suballoc.free(s, core.vk.raw()) };
+                            }
+                        }
+                        Err(core.failed(r))
+                    }
+                }
             });
         let memory = match made {
             Ok(memory) => memory,
@@ -523,16 +559,54 @@ impl Resource {
         }
         let core = &device.core;
         let kind = memory::kind(props, core.memory.uma)?;
-        let (buffer, needs) = core.make_buffer(desc.Width, false)?;
+        let (buffer, _) = core.make_buffer(desc.Width, false)?;
+        let mut dedicated = vk::MemoryDedicatedRequirements::default();
+        let mut req2 = vk::MemoryRequirements2::default().push_next(&mut dedicated);
+        let req_info = vk::BufferMemoryRequirementsInfo2::default().buffer(buffer);
+        // SAFETY: the buffer was just made; Vulkan 1.1 core.
+        unsafe {
+            core.vk
+                .raw()
+                .get_buffer_memory_requirements2(&req_info, &mut req2)
+        };
+        let needs = req2.memory_requirements;
         let zeroed = (flags & D3D12_HEAP_FLAG_CREATE_NOT_ZEROED).0 == 0;
         let made = core
-            .allocate(needs.size, kind, needs.memory_type_bits, zeroed)
-            .map(|m| m.tagged(crate::d3d12::memory::live::What::Buffers))
-            .and_then(|memory| {
-                // SAFETY: memory of a type the buffer takes, at 0.
-                unsafe { core.vk.raw().bind_buffer_memory(buffer, memory.raw, 0) }
-                    .map(|()| memory)
-                    .map_err(|r| core.failed(r))
+            .suballoc
+            .alloc(
+                core,
+                needs.size,
+                needs.alignment,
+                kind,
+                needs.memory_type_bits,
+                true,
+                zeroed,
+                dedicated.requires_dedicated_allocation == vk::TRUE,
+            )
+            .and_then(|backing| {
+                // SAFETY: memory of a type the buffer takes, at its aligned offset.
+                match unsafe {
+                    core.vk
+                        .raw()
+                        .bind_buffer_memory(buffer, backing.raw(), backing.offset())
+                } {
+                    Ok(()) => Ok(backing),
+                    Err(r) => {
+                        match backing {
+                            Backing::Dedicated(m) => {
+                                core.forget_zero(m.raw);
+                                // SAFETY: never bound or used.
+                                unsafe { core.vk.raw().free_memory(m.raw, None) };
+                            }
+                            Backing::Suballocated(s) => {
+                                core.forget_zero_range(s.raw, s.offset, s.size);
+                                // SAFETY: never bound or used.
+                                unsafe { core.suballoc.free(s, core.vk.raw()) };
+                            }
+                        }
+                        Err(core.failed(r))
+                    }
+                }
             });
         let memory = match made {
             Ok(memory) => memory,
@@ -542,11 +616,12 @@ impl Resource {
                 return Err(e.into());
             }
         };
+        let ptr = memory.ptr();
         Ok(Self::new(
             device,
             desc,
             buffer,
-            memory.ptr,
+            ptr,
             // A committed buffer's heap takes buffers alone, as D3D12 says
             // of it (`GetHeapProperties`).
             Place::Committed {
@@ -823,10 +898,18 @@ impl Drop for Resource {
                     .take_all(),
             ),
         };
-        let memory = memory.map(|m| {
-            core.forget_zero(m.raw);
-            m.raw
-        });
+        let suballoc = core.suballoc.clone();
+        let backing = match memory {
+            Some(Backing::Dedicated(m)) => {
+                core.forget_zero(m.raw);
+                Some(Ok(m.raw))
+            }
+            Some(Backing::Suballocated(s)) => {
+                core.forget_zero_range(s.raw, s.offset, s.size);
+                Some(Err(s))
+            }
+            None => None,
+        };
         if image != vk::Image::null() {
             core.forget_image(image);
         }
@@ -850,8 +933,10 @@ impl Drop for Resource {
                 if buffer != vk::Buffer::null() {
                     device.destroy_buffer(buffer, None);
                 }
-                if let Some(memory) = memory {
-                    device.free_memory(memory, None);
+                match backing {
+                    Some(Ok(raw)) => device.free_memory(raw, None),
+                    Some(Err(sub)) => suballoc.free(sub, device),
+                    None => {}
                 }
             }
             drop(private);

@@ -24,6 +24,10 @@
 //! Memory the CPU sees is mapped whole once when it is made and stays
 //! mapped until it is freed: `Map` hands out pointers into it.
 
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
 use ash::vk;
 use windows::Win32::Foundation::E_INVALIDARG;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -34,7 +38,7 @@ use crate::d3d12::device::Device;
 use crate::d3d12::object::{Base, device_child, stub};
 
 /// Where a D3D12 heap's memory is, as this host makes it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
     /// The card's own memory; the CPU does not map it.
     Card,
@@ -464,6 +468,428 @@ impl Core {
     }
 }
 
+// ---------------------------------------------------------------------
+// Suballocator for committed resources.
+
+/// Largest committed resource suballocated from a shared block (8 MiB).
+/// Larger resources get a dedicated `vkAllocateMemory` so one large object
+/// never pins a whole block or fragments it.
+const SUBALLOC_MAX: u64 = 8 << 20;
+
+/// Block size for device-local (`Kind::Card`) committed pools (64 MiB).
+const BLOCK_CARD: u64 = 64 << 20;
+
+/// Block size for host-visible / mapped committed pools (16 MiB).
+const BLOCK_OTHER: u64 = 16 << 20;
+
+fn block_size_for(kind: Kind) -> u64 {
+    if kind == Kind::Card {
+        BLOCK_CARD
+    } else {
+        BLOCK_OTHER
+    }
+}
+
+/// Pool key: memory type, heap kind, and whether the pool serves linear
+/// resources (buffers) or optimal images. Keeping linear and optimal
+/// resources in separate blocks satisfies `bufferImageGranularity`
+/// unconditionally.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct BucketKey {
+    type_index: u32,
+    kind: Kind,
+    linear: bool,
+}
+
+/// One slice taken from a [`Suballocator`] block.
+pub struct Suballocation {
+    pub raw: vk::DeviceMemory,
+    pub offset: u64,
+    pub size: u64,
+    pub ptr: *mut u8,
+    key: BucketKey,
+    block: u64,
+    fill_buffer: vk::Buffer,
+}
+
+// SAFETY: `ptr` points into memory mapped for the block's life; writes
+// through it are the title's to order, as on D3D12.
+unsafe impl Send for Suballocation {}
+// SAFETY: as above.
+unsafe impl Sync for Suballocation {}
+
+/// Backing memory of a committed resource: either a dedicated Vulkan
+/// allocation or a slice of a shared block.
+pub enum Backing {
+    Dedicated(Memory),
+    Suballocated(Suballocation),
+}
+
+impl Backing {
+    pub fn raw(&self) -> vk::DeviceMemory {
+        match self {
+            Backing::Dedicated(m) => m.raw,
+            Backing::Suballocated(s) => s.raw,
+        }
+    }
+
+    pub fn offset(&self) -> u64 {
+        match self {
+            Backing::Dedicated(_) => 0,
+            Backing::Suballocated(s) => s.offset,
+        }
+    }
+
+    pub fn ptr(&self) -> *mut u8 {
+        match self {
+            Backing::Dedicated(m) => m.ptr,
+            Backing::Suballocated(s) => s.ptr,
+        }
+    }
+}
+
+/// One backing `VkDeviceMemory` block managed by [`Suballocator`].
+struct Block {
+    id: u64,
+    raw: vk::DeviceMemory,
+    size: u64,
+    ptr: *mut u8,
+    /// Whole-block `TRANSFER_DST` buffer for zero-filling device-local
+    /// buffer suballocations without per-allocation buffer creation.
+    fill_buffer: vk::Buffer,
+    _live: live::Held,
+    /// Free ranges as `offset -> length`, coalesced on return.
+    free: BTreeMap<u64, u64>,
+    free_bytes: u64,
+}
+
+// SAFETY: `ptr` points into memory mapped for the block's life; blocks are
+// only accessed under their bucket mutex.
+unsafe impl Send for Block {}
+
+impl Block {
+    fn empty(&self) -> bool {
+        self.free_bytes == self.size
+    }
+
+    /// Takes an aligned range of `size` bytes from the first free run that
+    /// fits it; returns its offset.
+    fn take(&mut self, size: u64, align: u64) -> Option<u64> {
+        if self.free_bytes < size {
+            return None;
+        }
+        let align = align.max(1);
+        let found = self.free.iter().find_map(|(&at, &len)| {
+            let aligned = at.next_multiple_of(align);
+            let end = aligned.checked_add(size)?;
+            (end <= at + len).then_some((at, len, aligned, end))
+        });
+        let (at, len, aligned, end) = found?;
+        self.free.remove(&at);
+        if aligned > at {
+            self.free.insert(at, aligned - at);
+        }
+        if end < at + len {
+            self.free.insert(end, (at + len) - end);
+        }
+        self.free_bytes -= size;
+        Some(aligned)
+    }
+
+    /// Returns `[at, at + len)` to the free map, coalescing with touching
+    /// neighbours.
+    fn give(&mut self, mut at: u64, mut len: u64) {
+        self.free_bytes += len;
+        if let Some((&prev_at, &prev_len)) = self.free.range(..at).next_back()
+            && prev_at + prev_len == at
+        {
+            self.free.remove(&prev_at);
+            at = prev_at;
+            len += prev_len;
+        }
+        if let Some(&next_len) = self.free.get(&(at + len)) {
+            self.free.remove(&(at + len));
+            len += next_len;
+        }
+        self.free.insert(at, len);
+    }
+
+    /// Destroys the block's Vulkan handles.
+    ///
+    /// # Safety
+    /// No resource bound to this block may still be alive or in flight.
+    unsafe fn destroy(self, device: &ash::Device) {
+        if self.fill_buffer != vk::Buffer::null() {
+            // SAFETY: the caller's word.
+            unsafe { device.destroy_buffer(self.fill_buffer, None) };
+        }
+        // SAFETY: the caller's word; freeing unmaps.
+        unsafe { device.free_memory(self.raw, None) };
+    }
+}
+
+#[derive(Default)]
+struct Bucket {
+    blocks: Vec<Block>,
+}
+
+/// Pool of shared `VkDeviceMemory` blocks for small and medium committed
+/// resources. Avoids per-resource WDDM `vkAllocateMemory` overhead (which
+/// stalls streaming bursts and contends with sparse tile binds on AMD's
+/// Windows driver) and avoids AMD's 256 KiB rounding on >=64 KiB allocations.
+#[derive(Default)]
+pub struct Suballocator {
+    buckets: Mutex<HashMap<BucketKey, Arc<Mutex<Bucket>>>>,
+    next_id: AtomicU64,
+}
+
+impl Suballocator {
+    fn bucket(&self, key: BucketKey) -> Arc<Mutex<Bucket>> {
+        let mut map = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+        map.entry(key)
+            .or_insert_with(|| Arc::new(Mutex::new(Bucket::default())))
+            .clone()
+    }
+
+    /// Allocates backing memory for a committed buffer (`linear = true`) or
+    /// committed texture (`linear = false`). Falls back to a dedicated
+    /// allocation when required, larger than [`SUBALLOC_MAX`], or if a new
+    /// block cannot be allocated.
+    #[allow(clippy::too_many_arguments)]
+    pub fn alloc(
+        &self,
+        core: &Core,
+        size: u64,
+        align: u64,
+        kind: Kind,
+        bits: u32,
+        linear: bool,
+        zeroed: bool,
+        requires_dedicated: bool,
+    ) -> Result<Backing, HRESULT> {
+        let what = if linear {
+            live::What::Buffers
+        } else {
+            live::What::Images
+        };
+        let type_index = core.memory.choose(kind, bits).ok_or(E_INVALIDARG)?;
+        let block_size = block_size_for(kind);
+        let align = align.max(4);
+        let alloc_size = size.max(4).next_multiple_of(4);
+        if requires_dedicated || alloc_size > SUBALLOC_MAX || align > block_size {
+            let mem = core.allocate(size, kind, bits, zeroed)?.tagged(what);
+            return Ok(Backing::Dedicated(mem));
+        }
+
+        let key = BucketKey {
+            type_index,
+            kind,
+            linear,
+        };
+        let bucket = self.bucket(key);
+
+        // Fast path: take a slice from an existing block.
+        let taken = {
+            let mut b = bucket.lock().unwrap_or_else(|e| e.into_inner());
+            b.blocks.iter_mut().find_map(|blk| {
+                let offset = blk.take(alloc_size, align)?;
+                let ptr = if blk.ptr.is_null() {
+                    std::ptr::null_mut()
+                } else {
+                    // SAFETY: `[offset, offset + alloc_size)` lies inside the block's mapping.
+                    unsafe { blk.ptr.add(offset as usize) }
+                };
+                Some(Suballocation {
+                    raw: blk.raw,
+                    offset,
+                    size: alloc_size,
+                    ptr,
+                    key,
+                    block: blk.id,
+                    fill_buffer: blk.fill_buffer,
+                })
+            })
+        };
+
+        let sub = match taken {
+            Some(sub) => sub,
+            None => {
+                // Slow path: allocate a new block outside the bucket lock.
+                match self.make_block(core, key, block_size, what) {
+                    Ok(mut blk) => {
+                        let offset = blk
+                            .take(alloc_size, align)
+                            .expect("a fresh block fits alloc_size at 0");
+                        let ptr = if blk.ptr.is_null() {
+                            std::ptr::null_mut()
+                        } else {
+                            // SAFETY: inside the fresh block's mapping.
+                            unsafe { blk.ptr.add(offset as usize) }
+                        };
+                        let sub = Suballocation {
+                            raw: blk.raw,
+                            offset,
+                            size: alloc_size,
+                            ptr,
+                            key,
+                            block: blk.id,
+                            fill_buffer: blk.fill_buffer,
+                        };
+                        bucket
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .blocks
+                            .push(blk);
+                        sub
+                    }
+                    Err(_) => {
+                        // Near memory exhaustion a 64 MiB block may fail even
+                        // when a smaller dedicated allocation succeeds.
+                        let mem = core.allocate(size, kind, bits, zeroed)?.tagged(what);
+                        return Ok(Backing::Dedicated(mem));
+                    }
+                }
+            }
+        };
+
+        if zeroed {
+            if !sub.ptr.is_null() {
+                // SAFETY: `size` bytes of mapped memory owned by this slice.
+                unsafe { std::ptr::write_bytes(sub.ptr, 0, size as usize) };
+            } else if linear && sub.fill_buffer != vk::Buffer::null() {
+                core.zero_range(sub.raw, sub.fill_buffer, sub.offset, sub.size);
+            }
+        }
+        Ok(Backing::Suballocated(sub))
+    }
+
+    fn make_block(
+        &self,
+        core: &Core,
+        key: BucketKey,
+        block_size: u64,
+        what: live::What,
+    ) -> Result<Block, HRESULT> {
+        let device = core.vk.raw();
+        let mut flags =
+            vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+        let info = vk::MemoryAllocateInfo::default()
+            .allocation_size(block_size)
+            .memory_type_index(key.type_index)
+            .push_next(&mut flags);
+        // SAFETY: a live device; the memory type exists.
+        let raw = unsafe { device.allocate_memory(&info, None) }.map_err(|r| core.failed(r))?;
+        let mut ptr = std::ptr::null_mut();
+        if key.kind.mapped() {
+            // SAFETY: memory of a host-visible type, mapped once, whole.
+            match unsafe { device.map_memory(raw, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) }
+            {
+                Ok(p) => ptr = p.cast(),
+                Err(r) => {
+                    // SAFETY: just made, not in use.
+                    unsafe { device.free_memory(raw, None) };
+                    return Err(core.failed(r));
+                }
+            }
+        }
+        let mut fill_buffer = vk::Buffer::null();
+        if !key.kind.mapped() && key.linear && (core.buffer_bits & (1 << key.type_index) != 0) {
+            let mut families = Vec::new();
+            let binfo = core.buffer_info(block_size, false, &mut families);
+            // SAFETY: a live device; the buffer covers the block for zero fills.
+            unsafe {
+                if let Ok(buf) = device.create_buffer(&binfo, None) {
+                    if device.bind_buffer_memory(buf, raw, 0).is_ok() {
+                        fill_buffer = buf;
+                    } else {
+                        device.destroy_buffer(buf, None);
+                    }
+                }
+            }
+        }
+        let mut live = live::Held::new(block_size, key.kind);
+        live.retag(what);
+        let mut free = BTreeMap::new();
+        free.insert(0, block_size);
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        Ok(Block {
+            id,
+            raw,
+            size: block_size,
+            ptr,
+            fill_buffer,
+            _live: live,
+            free,
+            free_bytes: block_size,
+        })
+    }
+
+    /// Returns a suballocation after its resource is destroyed and no GPU
+    /// work references it. Frees the block when it becomes empty and another
+    /// empty spare block is already kept in the bucket.
+    ///
+    /// # Safety
+    /// No resource bound to `sub` may still be alive or in flight.
+    pub unsafe fn free(&self, sub: Suballocation, device: &ash::Device) {
+        let bucket = {
+            let map = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+            map.get(&sub.key).cloned()
+        };
+        let Some(bucket) = bucket else {
+            return;
+        };
+        let dropped = {
+            let mut b = bucket.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(pos) = b.blocks.iter().position(|blk| blk.id == sub.block) else {
+                return;
+            };
+            b.blocks[pos].give(sub.offset, sub.size);
+            let is_empty = b.blocks[pos].empty();
+            // Free an empty block immediately if it is the bucket's only block
+            // (the bucket is completely unused) or if another empty spare block
+            // is already kept alongside active blocks.
+            let drop_block = is_empty
+                && (b.blocks.len() == 1
+                    || b.blocks
+                        .iter()
+                        .enumerate()
+                        .any(|(i, blk)| i != pos && blk.empty()));
+            if drop_block {
+                Some(b.blocks.remove(pos))
+            } else {
+                None
+            }
+        };
+        if let Some(blk) = dropped {
+            // SAFETY: empty block, every resource on it was retired and
+            // destroyed before returning its slice.
+            unsafe { blk.destroy(device) };
+        }
+    }
+
+    /// Frees every block held, at device teardown after the device is idle.
+    ///
+    /// # Safety
+    /// The device is idle and all resources using these blocks are destroyed.
+    pub unsafe fn clear(&self, device: &ash::Device) {
+        let buckets: Vec<Arc<Mutex<Bucket>>> = self
+            .buckets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain()
+            .map(|(_, b)| b)
+            .collect();
+        for bucket in buckets {
+            let blocks =
+                std::mem::take(&mut bucket.lock().unwrap_or_else(|e| e.into_inner()).blocks);
+            for blk in blocks {
+                // SAFETY: the caller's word.
+                unsafe { blk.destroy(device) };
+            }
+        }
+    }
+}
+
 /// `ID3D12Heap`: one allocation, in which placed resources lie.
 #[implement(ID3D12Heap1, Agile = false)]
 pub struct Heap {
@@ -789,5 +1215,40 @@ mod range_tests {
         assert_eq!(used, [(0, 250), (500, 510), (1000, 1010)]);
         assert!(!note_range(&mut used, 0, 2000));
         assert_eq!(used, [(0, 2000)]);
+    }
+
+    #[test]
+    fn suballocator_block_aligns_splits_and_coalesces_free_ranges() {
+        use super::{Block, Kind, live};
+        use ash::vk;
+        use std::collections::BTreeMap;
+
+        let mut free = BTreeMap::new();
+        free.insert(0, 1024);
+        let mut blk = Block {
+            id: 0,
+            raw: vk::DeviceMemory::null(),
+            size: 1024,
+            ptr: std::ptr::null_mut(),
+            fill_buffer: vk::Buffer::null(),
+            _live: live::Held::new(0, Kind::Card),
+            free,
+            free_bytes: 1024,
+        };
+        assert!(blk.empty());
+        // Take 100 at 0, then 128 aligned to 256 -> skips [100..256), lands at 256.
+        assert_eq!(blk.take(100, 4), Some(0));
+        assert_eq!(blk.take(128, 256), Some(256));
+        assert_eq!(blk.free_bytes, 1024 - 228);
+        // The prefix gap [100..256) serves a 64-byte allocation aligned to 64 at 128.
+        assert_eq!(blk.take(64, 64), Some(128));
+        assert_eq!(blk.take(700, 4), None);
+        // Returning all slices in scrambled order coalesces back to one full range.
+        blk.give(256, 128);
+        blk.give(0, 100);
+        blk.give(128, 64);
+        assert!(blk.empty());
+        assert_eq!(blk.free.len(), 1);
+        assert_eq!(blk.free.get(&0), Some(&1024));
     }
 }

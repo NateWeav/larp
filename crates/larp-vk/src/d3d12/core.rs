@@ -233,14 +233,23 @@ impl Isolate {
     }
 }
 
+/// One pending zero fill on a buffer range.
+struct ZeroFill {
+    memory: vk::DeviceMemory,
+    buffer: vk::Buffer,
+    offset: u64,
+    size: u64,
+    destroy_buffer: bool,
+}
+
 /// Memory waiting to be filled with zeros ([`Core::zero`]).
 struct Zeroing {
     pool: vk::CommandPool,
     timeline: vk::Semaphore,
     /// The value of the last fill submitted.
     flushed: u64,
-    /// The memory to fill, through a buffer made over it.
-    pending: Vec<(vk::DeviceMemory, vk::Buffer, u64)>,
+    /// The memory ranges to fill, through a buffer bound over them.
+    pending: Vec<ZeroFill>,
     /// New textures to bring out of `UNDEFINED` ([`Core::init_image`]),
     /// and whether to clear each to zeros.
     images: Vec<(Arc<crate::d3d12::texture::Image>, bool)>,
@@ -306,6 +315,8 @@ pub struct Core {
     /// The scratch buffers of copies through one, kept for reuse
     /// ([`crate::d3d12::convert24::ScratchPool`]).
     pub(crate) scratch: Arc<crate::d3d12::convert24::ScratchPool>,
+    /// Shared-block suballocator for small and medium committed resources.
+    pub(crate) suballoc: Arc<crate::d3d12::memory::Suballocator>,
     /// Lists executed again while an earlier run of theirs was still
     /// pending, and the microseconds their submissions waited for it
     /// ([`Core::wait_runs`]), counted for the log.
@@ -463,6 +474,7 @@ impl Core {
             crumbs: None,
             isolate: Isolate::from_env(),
             scratch: Arc::default(),
+            suballoc: Arc::default(),
             reruns: Default::default(),
             queue_counts: QueueCounts::default(),
         };
@@ -816,20 +828,52 @@ impl Core {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .pending
-            .push((memory, buffer, size));
+            .push(ZeroFill {
+                memory,
+                buffer,
+                offset: 0,
+                size,
+                destroy_buffer: true,
+            });
         true
+    }
+
+    /// Fills `[offset, offset + size)` of `buffer` (a block's persistent
+    /// `TRANSFER_DST` buffer on `memory`) with zeros before any queue runs
+    /// what is submitted next.
+    pub fn zero_range(&self, memory: vk::DeviceMemory, buffer: vk::Buffer, offset: u64, size: u64) {
+        self.zeroing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending
+            .push(ZeroFill {
+                memory,
+                buffer,
+                offset,
+                size,
+                destroy_buffer: false,
+            });
     }
 
     /// Forgets the fill of `memory` that is not submitted yet: the memory
     /// is being given back.
     pub fn forget_zero(&self, memory: vk::DeviceMemory) {
         let mut zeroing = self.zeroing.lock().unwrap_or_else(|e| e.into_inner());
-        zeroing.pending.retain(|&(m, buffer, _)| {
-            if m == memory {
+        zeroing.pending.retain(|f| {
+            if f.memory == memory && f.destroy_buffer {
                 // SAFETY: the buffer was never submitted.
-                unsafe { self.vk.raw().destroy_buffer(buffer, None) };
+                unsafe { self.vk.raw().destroy_buffer(f.buffer, None) };
             }
-            m != memory
+            f.memory != memory
+        });
+    }
+
+    /// Forgets an unsubmitted range fill on a suballocated slice that is
+    /// being given back.
+    pub fn forget_zero_range(&self, memory: vk::DeviceMemory, offset: u64, size: u64) {
+        let mut zeroing = self.zeroing.lock().unwrap_or_else(|e| e.into_inner());
+        zeroing.pending.retain(|f| {
+            !(f.memory == memory && !f.destroy_buffer && f.offset == offset && f.size == size)
         });
     }
 
@@ -1014,8 +1058,8 @@ impl Core {
                         .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
                 )
                 .map_err(|r| self.failed(r))?;
-            for &(_, buffer, size) in &pending {
-                device.cmd_fill_buffer(command, buffer, 0, size & !3, 0);
+            for f in &pending {
+                device.cmd_fill_buffer(command, f.buffer, f.offset, f.size & !3, 0);
             }
             let barrier = [vk::MemoryBarrier2::default()
                 .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
@@ -1064,8 +1108,15 @@ impl Core {
         })?;
         z.flushed = value;
         self.zero_flushed.store(value, Ordering::Release);
-        z.in_flight
-            .push((value, command, pending.into_iter().map(|p| p.1).collect()));
+        z.in_flight.push((
+            value,
+            command,
+            pending
+                .into_iter()
+                .filter(|f| f.destroy_buffer)
+                .map(|f| f.buffer)
+                .collect(),
+        ));
         Ok(value)
     }
 }
@@ -1192,6 +1243,9 @@ impl Drop for Core {
         // SAFETY: the device is idle, and every scratch buffer given back
         // is in the pool now.
         unsafe { self.scratch.clear(device) };
+        // SAFETY: the device is idle and all retired resources have returned
+        // their slices to the suballocator above.
+        unsafe { self.suballoc.clear(device) };
         if let Some(c) = self.crumbs.take() {
             // SAFETY: the device is idle: no marker is still to be written.
             unsafe { c.destroy(device) };
@@ -1199,8 +1253,10 @@ impl Drop for Core {
         let z = self.zeroing.get_mut().unwrap_or_else(|e| e.into_inner());
         // SAFETY: the device is idle and nothing else holds these.
         unsafe {
-            for &(_, buffer, _) in &z.pending {
-                device.destroy_buffer(buffer, None);
+            for f in &z.pending {
+                if f.destroy_buffer {
+                    device.destroy_buffer(f.buffer, None);
+                }
             }
             for (_, _, buffers) in &z.in_flight {
                 for &b in buffers {
