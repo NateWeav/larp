@@ -1818,3 +1818,50 @@ fn copies_through_a_buffer_in_one_list_have_no_hazard() {
         copies_through_a_buffer_in_one_list(&device);
     });
 }
+
+/// A compressed texture made where another texture's memory was reads as
+/// zeros, as a new committed texture does on D3D12: committed textures
+/// share blocks of memory on the Vulkan host, a compressed format cannot
+/// be cleared as an image, and the second texture here takes the piece
+/// the first one filled and let go (a third keeps their block alive).
+#[test]
+fn a_compressed_texture_made_where_another_was_reads_as_zeros() {
+    let desc = tex(T2, 256, 256, 1, 1, DXGI_FORMAT_BC1_UNORM, NONE);
+    let results = run(|_, device| {
+        let keeper = texture(device, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None);
+        let first = texture(device, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None);
+        round_trip(device, &first, &desc);
+        drop(first);
+        let second = texture(device, &desc, D3D12_RESOURCE_STATE_COPY_SOURCE, None);
+        let f = footprints(device, &desc);
+        let back = committed(
+            device,
+            D3D12_HEAP_TYPE_READBACK,
+            f.total,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        );
+        run_list(device, |l| {
+            copy_region(
+                l,
+                at_footprint(&back, f.placed[0]),
+                (0, 0, 0),
+                at_sub(&second, 0),
+                None,
+            );
+        });
+        drop(keeper);
+        let got = read(&back, 0, f.total as usize);
+        let pitch = f.placed[0].Footprint.RowPitch as usize;
+        (0..f.rows[0] as usize)
+            .flat_map(|r| got[r * pitch..r * pitch + f.row_bytes[0] as usize].to_vec())
+            .collect::<Vec<u8>>()
+    });
+    if let Some(bytes) = same_bytes("a new compressed texture on used memory", &results) {
+        assert!(
+            bytes.iter().all(|&b| b == 0),
+            "{} of {} bytes are not zero",
+            bytes.iter().filter(|&&b| b != 0).count(),
+            bytes.len()
+        );
+    }
+}

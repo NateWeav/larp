@@ -555,7 +555,8 @@ struct Block {
     size: u64,
     ptr: *mut u8,
     /// Whole-block `TRANSFER_DST` buffer for zero-filling device-local
-    /// buffer suballocations without per-allocation buffer creation.
+    /// suballocations (buffers' and textures') without per-allocation
+    /// buffer creation; null where the memory type takes no buffer.
     fill_buffer: vk::Buffer,
     _live: live::Held,
     /// Free ranges as `offset -> length`, coalesced on return.
@@ -756,7 +757,12 @@ impl Suballocator {
             if !sub.ptr.is_null() {
                 // SAFETY: `size` bytes of mapped memory owned by this slice.
                 unsafe { std::ptr::write_bytes(sub.ptr, 0, size as usize) };
-            } else if linear && sub.fill_buffer != vk::Buffer::null() {
+            } else if sub.fill_buffer != vk::Buffer::null() {
+                // A texture's piece too, as `Core::allocate` fills a
+                // texture's own memory: a piece holds what the resource
+                // before it left there, and a texture that cannot be
+                // cleared as an image (a compressed format) would read
+                // that instead of zeros.
                 core.zero_range(sub.raw, sub.fill_buffer, sub.offset, sub.size);
             }
         }
@@ -793,7 +799,7 @@ impl Suballocator {
             }
         }
         let mut fill_buffer = vk::Buffer::null();
-        if !key.kind.mapped() && key.linear && (core.buffer_bits & (1 << key.type_index) != 0) {
+        if !key.kind.mapped() && (core.buffer_bits & (1 << key.type_index) != 0) {
             let mut families = Vec::new();
             let binfo = core.buffer_info(block_size, false, &mut families);
             // SAFETY: a live device; the buffer covers the block for zero fills.
