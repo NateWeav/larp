@@ -492,7 +492,13 @@ pub fn support(
     if optimal.contains(F::DEPTH_STENCIL_ATTACHMENT) {
         one |= D3D12_FORMAT_SUPPORT1_DEPTH_STENCIL.0;
     }
-    if optimal.contains(F::STORAGE_IMAGE) || buffer.contains(F::STORAGE_TEXEL_BUFFER) {
+    // D3D12's typed unordered access is one answer for textures and
+    // buffers: a format the card stores to only as a texel buffer (the
+    // 32-bit RGB ones) has none, and neither have B8G8R8X8_UNORM (88) and
+    // A4B4G4R4_UNORM (191), which real D3D12 refuses on cards whose
+    // Vulkan driver stores to them. `larp-gpu` makes a texture's unordered
+    // view null where this says no (`typed_store`), as on D3D12.
+    if optimal.contains(F::STORAGE_IMAGE) && !matches!(format.0, 88 | 191) {
         one |= D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0;
         two |= D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE.0;
         if optimal.contains(F::STORAGE_READ_WITHOUT_FORMAT) {
@@ -851,6 +857,32 @@ mod tests {
         assert_eq!(one.0 & both, both);
         assert_ne!(two.0 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE.0, 0);
         assert_eq!(two.0 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD.0, 0);
+    }
+
+    #[test]
+    fn typed_unordered_access_is_claimed_only_where_d3d12_has_it() {
+        use vk::FormatFeatureFlags2 as F;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        let uav = D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0;
+        let store = D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE.0;
+        // Stored to as a texel buffer alone: no typed unordered access.
+        let (one, two) = support(
+            F::SAMPLED_IMAGE,
+            F::STORAGE_TEXEL_BUFFER | F::UNIFORM_TEXEL_BUFFER,
+            DXGI_FORMAT_R32G32B32_FLOAT,
+        );
+        assert_eq!((one.0 & uav, two.0 & store), (0, 0));
+        // Formats D3D12 refuses whatever the Vulkan driver stores to.
+        for f in [DXGI_FORMAT_B8G8R8X8_UNORM, DXGI_FORMAT_A4B4G4R4_UNORM] {
+            let (one, two) = support(F::SAMPLED_IMAGE | F::STORAGE_IMAGE, F::empty(), f);
+            assert_eq!((one.0 & uav, two.0 & store), (0, 0), "{f:?}");
+        }
+        let (one, two) = support(
+            F::SAMPLED_IMAGE | F::STORAGE_IMAGE,
+            F::empty(),
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+        );
+        assert_eq!((one.0 & uav, two.0 & store), (uav, store));
     }
 
     #[test]

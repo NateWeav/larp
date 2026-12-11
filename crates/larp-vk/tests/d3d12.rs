@@ -981,6 +981,70 @@ fn every_feature_the_layer_asks_is_answered() {
     }
 }
 
+/// The format answers `larp-gpu` decides on, for every typed format both
+/// hosts make textures of: typed unordered access and stores (a texture's
+/// unordered view is made, or made null), sampling (the sharpener's
+/// output), rendering (a stand-in for a format the host does not render
+/// to). Typeless formats are left out (the layer asks of typed ones only)
+/// and so are depth formats (Vulkan samples them, D3D12 only through a
+/// colour view; the layer asks neither). Before, the Vulkan host claimed
+/// typed unordered access for the 32-bit RGB formats (stored to as texel
+/// buffers only), B8G8R8X8_UNORM and A4B4G4R4_UNORM.
+#[test]
+fn the_format_answers_the_layer_decides_on_match() {
+    let asked = D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0
+        | D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE.0
+        | D3D12_FORMAT_SUPPORT1_RENDER_TARGET.0;
+    let store = D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE.0;
+    let results = run(|_, device| {
+        (1..=191)
+            .map(|f| {
+                let mut s = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
+                    Format: DXGI_FORMAT(f),
+                    ..Default::default()
+                };
+                // SAFETY: a plain query into `s`, of its size.
+                let asked_ok = unsafe {
+                    device.CheckFeatureSupport(
+                        D3D12_FEATURE_FORMAT_SUPPORT,
+                        (&raw mut s).cast(),
+                        size_of_val(&s) as u32,
+                    )
+                };
+                let texture = s.Support1.0 & D3D12_FORMAT_SUPPORT1_TEXTURE2D.0 != 0;
+                (
+                    f,
+                    asked_ok.is_ok() && texture,
+                    s.Support1.0 & asked,
+                    s.Support2.0 & store,
+                )
+            })
+            .collect::<Vec<_>>()
+    });
+    let [(_, theirs), (_, ours)] = &results[..] else {
+        return;
+    };
+    let mut differ = Vec::new();
+    for (t, o) in theirs.iter().zip(ours) {
+        let f = DXGI_FORMAT(t.0);
+        let info = larp_vk::convert::format::info(f);
+        let typeless = larp_vk::convert::format::family(f) == Some(f);
+        let depth = !info
+            .aspects
+            .contains(larp_vk::ash::vk::ImageAspectFlags::COLOR);
+        // Both hosts make textures of it (the video formats are not made
+        // on Vulkan).
+        let both = t.1 && info.supported();
+        if both && !typeless && !depth && (t.2, t.3) != (o.2, o.3) {
+            differ.push(format!(
+                "{}: d3d12 {:#x}/{:#x}, vulkan {:#x}/{:#x}",
+                t.0, t.2, t.3, o.2, o.3
+            ));
+        }
+    }
+    assert!(differ.is_empty(), "format answers differ: {differ:#?}");
+}
+
 #[test]
 fn every_interface_version_the_layer_casts_to_is_answered() {
     let results = run(|_, device| {
