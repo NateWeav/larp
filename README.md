@@ -1,4 +1,51 @@
+# larp-vk
+
+**larp-vk** is a fork of [LarpCity](https://github.com/larpcity/larp) (`larp`) with a second host graphics API: the layer can run the title on **Vulkan** instead of D3D12, through a new crate, `crates/larp-vk`, that implements the D3D12 and DXGI interfaces the layer uses on Vulkan 1.3. Everything else is LarpCity: the same program (`larp.exe`), the same `Larp\` folder, settings, saves and `LARP_*` variables. The LarpCity documentation below applies unchanged except where this section says otherwise.
+
+## The Vulkan host
+
+- **Default on AMD Radeon cards on Windows.** With `LARP_HOST` unset, `larp run` takes the Vulkan host on an AMD card and D3D12 on every other card and under Wine/Proton. `LARP_HOST=d3d12` or `LARP_HOST=vulkan` names the host outright. The log's `host API:` line says which host a run took and why.
+- **Fast linking.** Graphics pipelines are built from per-stage libraries (`VK_EXT_graphics_pipeline_library`): a pipeline whose stages are already compiled is linked in well under a millisecond and drawn at once, and an optimised link replaces it from a background thread. Compiled libraries and links are kept in `cache\pipelines\vulkan-v1-*`, apart from the D3D12 blobs, and scoped per adapter and driver.
+- **AMD features.** FSR upscaling, FSR frame generation and Anti-Lag 2 run through AMD's Vulkan FidelityFX runtime.
+- **Not on the Vulkan host:** DLSS, DLSS frame generation, Streamline, Reflex through NVAPI, Aftermath, DittoSR, the MFG unlocker, PIX and the D3D12 debug layer. Each is said once in the log. This is why NVIDIA cards stay on D3D12 by default; the host itself is vendor-neutral, but it has only been run on AMD hardware.
+
+### What an AMD card needs for the default to apply
+
+The Vulkan host is taken by default only when the run has everything it needs; otherwise the run stays on D3D12 and the log names what is missing.
+
+| Needed | Where |
+|---|---|
+| A driver with Vulkan 1.3 and the features the host uses | Any current Radeon driver for a card that runs the title |
+| SPIR-V replacement shaders (`<hash>.<stage>.spv`) | `bin\shader-replace\`. A source build writes them to `target\shader-replace\` beside the DXIL ones; a package made for D3D12 has DXIL only |
+| The Vulkan FidelityFX runtime, wherever the D3D12 one is present | `bin\fsr\` (or `LARP_FSR_PATH`): `amd_fidelityfx_loader_vk.dll`, `amd_fidelityfx_upscaler_vk.dll`, `amd_fidelityfx_framegeneration_vk.dll` from AMD's FidelityFX SDK 2.4 or later. They may sit beside the `_dx12` files |
+
+The first start on the Vulkan host compiles every pipeline in the driver, as a first D3D12 start does; later starts load them from the cache. The D3D12 pipeline blobs of an existing `cache\` folder are left alone, so going back with `LARP_HOST=d3d12` costs nothing.
+
+### How it compares with D3D12
+
+Measured on one machine (Radeon RX 9070 XT, Windows 11, 12 threads, 32 GB), same build, scripted sessions of about 17 minutes, four or more per host:
+
+| | Vulkan | D3D12 |
+|---|---|---|
+| Frames over 50 ms in the heaviest 200 s (streaming into a new area), 30 fps cap | 16–27 | 8–23 |
+| 99th-percentile frame time there | 37.0–39.4 ms | 37.2–40.0 ms |
+| Card memory late in the session | 12.15–12.42 GB | 12.35–12.56 GB |
+| Process memory late in the session | 9.9–10.1 GB | 10.3–10.4 GB |
+| First start, every cache empty, to input | about 15 min (12 workers) | about 19 min (8 workers; one start) |
+
+Those sessions ran at a 30 fps cap, where both hosts have headroom. Frame rate with the cap off has not been compared, and nothing here has been run on NVIDIA or Intel hardware or under Wine/Proton.
+
+### Building it
+
+As LarpCity ([Building from Source](#building-from-source)), plus the [Vulkan SDK](https://vulkan.lunarg.com/) with `VULKAN_SDK` set: the build compiles the replacement shaders and the layer's own passes to SPIR-V with the SDK's `dxc`. The differential tests in `crates/larp-vk/tests` run each case on a real D3D12 device and on the Vulkan host and compare the results.
+
+`LARP_VK_VALIDATION=1` turns the Khronos validation layer on; the other `LARP_VK_*` switches are in [docs/environment-variables.md](docs/environment-variables.md).
+
+---
+
 # LarpCity (`larp`)
+
+> The rest of this file is LarpCity's own README. Its links, releases and issue tracker are LarpCity's; the release packages there are built for D3D12.
 
 [![CI](https://github.com/larpcity/larp/actions/workflows/ci.yml/badge.svg)](https://github.com/larpcity/larp/actions/workflows/ci.yml)
 [![Latest Release](https://img.shields.io/github/v/release/larpcity/larp?label=latest%20stable)](https://github.com/larpcity/larp/releases/latest)
