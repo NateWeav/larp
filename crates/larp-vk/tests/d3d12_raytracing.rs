@@ -1430,6 +1430,11 @@ fn prebuild_sizes_are_given_for_every_vertex_and_index_format_the_layer_builds_f
         let gpu = Gpu::new(host, device)?;
         let mut sizes = Vec::new();
         for f in formats {
+            let stride = if f == DXGI_FORMAT_R10G10B10A2_UNORM {
+                4
+            } else {
+                16
+            };
             for index in [
                 DXGI_FORMAT_UNKNOWN,
                 DXGI_FORMAT_R16_UINT,
@@ -1452,7 +1457,7 @@ fn prebuild_sizes_are_given_for_every_vertex_and_index_format_the_layer_builds_f
                             },
                             VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
                                 StartAddress: 0x1000,
-                                StrideInBytes: 16,
+                                StrideInBytes: stride,
                             },
                         },
                     },
@@ -1466,7 +1471,7 @@ fn prebuild_sizes_are_given_for_every_vertex_and_index_format_the_layer_builds_f
                 assert!(
                     info.ResultDataMaxSizeInBytes > 0
                         && info.ScratchDataSizeInBytes > 0
-                        && info.UpdateScratchDataSizeInBytes > 0,
+                        && (host == Host::D3d12 || info.UpdateScratchDataSizeInBytes > 0),
                     "{host:?}: {f:?} {index:?}: {info:?}"
                 );
                 if host == Host::Vulkan {

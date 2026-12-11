@@ -399,6 +399,16 @@ fn an_allocation_info_read_through_the_address_returned_is_the_one_the_device_gi
 /// The folder of the `windows` crate's source this crate is built with,
 /// as `cargo metadata` says.
 fn windows_source() -> std::path::PathBuf {
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let version = std::process::Command::new(rustc)
+        .arg("-vV")
+        .output()
+        .expect("rustc -vV");
+    let version = String::from_utf8(version.stdout).expect("rustc version");
+    let host = version
+        .lines()
+        .find_map(|line| line.strip_prefix("host: "))
+        .expect("rustc host triple");
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     let out = std::process::Command::new(cargo)
         .args([
@@ -406,12 +416,18 @@ fn windows_source() -> std::path::PathBuf {
             "--format-version",
             "1",
             "--offline",
+            "--filter-platform",
+            host,
             "--manifest-path",
         ])
         .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))
         .output()
         .expect("cargo metadata");
-    assert!(out.status.success(), "cargo metadata failed");
+    assert!(
+        out.status.success(),
+        "cargo metadata failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let json = String::from_utf8(out.stdout).expect("cargo metadata's JSON");
     let package = json
         .find(r#""name":"windows","version":""#)
