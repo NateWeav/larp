@@ -142,6 +142,26 @@ pub fn create_device(options: &Options) -> Result<ID3D12Device> {
     create_device_with(options, &crate::pipeline::EngineOptions::default())
 }
 
+/// Whether the host runs on the adapter with this LUID, asked without making
+/// a device: `Err` says why not (no Vulkan loader, no Vulkan adapter with the
+/// LUID, or what the adapter lacks, by name). `requirements` as
+/// [`Options::requirements`]. What decides the host before it is made asks
+/// this, so that a card the host cannot run on is never sent here.
+pub fn runs_on(luid: [u8; 8], requirements: &crate::vendor::Requirements) -> Result<()> {
+    let instance = Instance::with_requirements(false, requirements)?;
+    let adapter = instance
+        .adapters()?
+        .into_iter()
+        .find(|a| a.luid == Some(luid))
+        .context("no Vulkan adapter has that LUID")?;
+    let missing = adapter.caps.missing();
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        anyhow::bail!("{} lacks {}", adapter.name, missing.join(", "))
+    }
+}
+
 /// [`create_device`] with the pipeline engine forced to other choices
 /// than the device's (tests and measurements: descriptor sets in place of
 /// descriptor buffers, fewer dynamic states, a link mode). The engine's

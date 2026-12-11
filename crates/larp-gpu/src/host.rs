@@ -14197,46 +14197,138 @@ unsafe extern "system" {
 /// The host graphics API the layer runs the title's commands on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HostApi {
-    /// The system's D3D12 (or vkd3d-proton's under Wine): the default.
+    /// The system's D3D12 (or vkd3d-proton's under Wine).
     D3d12,
     /// Vulkan, through `larp_vk`'s D3D12 objects.
     Vulkan,
 }
 
-/// `LARP_HOST`'s value as a host: `vulkan` is Vulkan, unset, empty or
-/// `d3d12` is D3D12 (case and surrounding whitespace ignored); any other
-/// value is D3D12 too, and `Err` carries it for the warning.
-fn host_api_from(value: Option<&str>) -> Result<HostApi, String> {
-    let Some(value) = value else { return Ok(HostApi::D3d12) };
+/// `LARP_HOST`'s value as a host: `vulkan` is Vulkan, `d3d12` is D3D12 (case
+/// and surrounding whitespace ignored), unset or empty names none (`None`:
+/// [`host_api`] decides). Any other value is an `Err` that carries it for
+/// the warning, and D3D12 is used.
+fn host_api_from(value: Option<&str>) -> Result<Option<HostApi>, String> {
+    let Some(value) = value else { return Ok(None) };
     match value.trim().to_ascii_lowercase().as_str() {
-        "" | "d3d12" => Ok(HostApi::D3d12),
-        "vulkan" => Ok(HostApi::Vulkan),
+        "" => Ok(None),
+        "d3d12" => Ok(Some(HostApi::D3d12)),
+        "vulkan" => Ok(Some(HostApi::Vulkan)),
         _ => Err(value.to_owned()),
     }
 }
 
-/// `LARP_HOST`: which host API this run uses, read once and said once. Every
-/// choice that differs between the hosts asks this (or [`on_vulkan`]), so the
-/// whole run sees one answer, settled before the host device is made.
+/// Whether a run with no host named takes the one its card runs best on
+/// ([`host_by_card`]) rather than D3D12: set by `larp run` at its start
+/// ([`choose_host_by_card`]). The offline tools and the tests, which never
+/// set it, stay on D3D12 on every machine.
+static BY_CARD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// For `larp run`, before anything asks for the host: with `LARP_HOST` unset
+/// the host is chosen by the card ([`host_by_card`]).
+pub fn choose_host_by_card() {
+    BY_CARD.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The host of a run that named none, by its card: Vulkan on an AMD card
+/// on Windows where the run has everything the Vulkan host needs (`ready`:
+/// the card runs it, and the package's replacement shaders and FSR runtime
+/// serve it), D3D12 everywhere else. With the host, why an AMD card stays on
+/// D3D12, for the log. `ready` is asked only for an AMD card on Windows.
+///
+/// AMD first because that is where the Vulkan host was measured against
+/// D3D12 (frame times, memory, a first start with every cache empty) and
+/// where D3D12's driver loses its device in the title; NVIDIA's features
+/// that take a D3D12 device (DLSS, Reflex, Streamline) have no Vulkan path
+/// here, and under Wine D3D12 is Vulkan already.
+fn default_host(amd: bool, wine: bool, ready: impl FnOnce() -> Result<(), String>) -> (HostApi, Option<String>) {
+    if !amd {
+        return (HostApi::D3d12, None);
+    }
+    if wine {
+        return (HostApi::D3d12, Some("under Wine".to_owned()));
+    }
+    match ready() {
+        Ok(()) => (HostApi::Vulkan, None),
+        Err(why) => (HostApi::D3d12, Some(why)),
+    }
+}
+
+/// The vendor and LUID of the adapter a host device is looked for on first:
+/// DXGI's first high-performance one that is not software, as
+/// [`create_host_device`] and [`create_vulkan_device`] enumerate them.
+fn first_adapter() -> Option<(u32, [u8; 8])> {
+    // SAFETY: plain DXGI enumeration.
+    unsafe {
+        let factory = CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+        let mut idx = 0u32;
+        while let Ok(adapter) =
+            factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(idx, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)
+        {
+            idx += 1;
+            let Ok(desc) = adapter.GetDesc1() else { continue };
+            if desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 {
+                continue;
+            }
+            let mut luid = [0u8; 8];
+            luid[..4].copy_from_slice(&desc.AdapterLuid.LowPart.to_le_bytes());
+            luid[4..].copy_from_slice(&desc.AdapterLuid.HighPart.to_le_bytes());
+            return Some((desc.VendorId, luid));
+        }
+        None
+    }
+}
+
+/// AMD's PCI vendor id.
+const VENDOR_AMD: u32 = 0x1002;
+
+/// [`default_host`] for this machine and run, said in the log.
+fn host_by_card() -> HostApi {
+    let first = first_adapter();
+    let amd = first.is_some_and(|(vendor, _)| vendor == VENDOR_AMD);
+    let (api, why) = default_host(amd, on_wine(), || {
+        crate::shader_replace::serves_vulkan()?;
+        crate::ffx::serves_vulkan()?;
+        let (_, luid) = first.ok_or("no adapter")?;
+        larp_vk::d3d12::runs_on(luid, &larp_vk::vendor::amd::all()).map_err(|e| format!("{e:#}"))
+    });
+    match (api, why) {
+        (HostApi::Vulkan, _) => {
+            tracing::info!("host API: Vulkan (the default on an AMD card; LARP_HOST=d3d12 for D3D12)")
+        }
+        (HostApi::D3d12, Some(why)) => tracing::info!(
+            "host API: D3D12 (an AMD card, but not on the Vulkan host: {why}; LARP_HOST=vulkan for Vulkan all the same)"
+        ),
+        (HostApi::D3d12, None) => tracing::info!("host API: D3D12 (the default; LARP_HOST=vulkan for Vulkan)"),
+    }
+    api
+}
+
+/// Which host API this run uses, settled once and said once: the one
+/// `LARP_HOST` names, else, in `larp run`, the card's ([`host_by_card`]),
+/// else D3D12. Every choice that differs between the hosts asks this (or
+/// [`on_vulkan`]), so the whole run sees one answer, settled before the host
+/// device is made.
 pub(crate) fn host_api() -> HostApi {
     static API: OnceLock<HostApi> = OnceLock::new();
-    *API.get_or_init(|| {
-        let api = match host_api_from(std::env::var("LARP_HOST").ok().as_deref()) {
-            Ok(api) => api,
-            Err(value) => {
-                tracing::warn!("LARP_HOST: {value:?} is no host (d3d12 or vulkan), D3D12 is used");
-                HostApi::D3d12
-            }
-        };
-        match api {
-            HostApi::D3d12 => tracing::info!("host API: D3D12 (LARP_HOST)"),
-            HostApi::Vulkan => tracing::info!("host API: Vulkan (LARP_HOST=vulkan)"),
+    *API.get_or_init(|| match host_api_from(std::env::var("LARP_HOST").ok().as_deref()) {
+        Ok(Some(HostApi::D3d12)) => {
+            tracing::info!("host API: D3D12 (LARP_HOST=d3d12)");
+            HostApi::D3d12
         }
-        api
+        Ok(Some(HostApi::Vulkan)) => {
+            tracing::info!("host API: Vulkan (LARP_HOST=vulkan)");
+            HostApi::Vulkan
+        }
+        Ok(None) if BY_CARD.load(std::sync::atomic::Ordering::Relaxed) => host_by_card(),
+        Ok(None) => HostApi::D3d12,
+        Err(value) => {
+            tracing::warn!("LARP_HOST: {value:?} is no host (d3d12 or vulkan), D3D12 is used");
+            HostApi::D3d12
+        }
     })
 }
 
-/// Whether the host is Vulkan (`LARP_HOST=vulkan`, [`host_api`]): the host
+/// Whether the host is Vulkan ([`host_api`]): the host
 /// device is `larp_vk`'s, its pipelines take SPIR-V, its swap chain is its
 /// own, and what is handed a real D3D12 device (vendor SDKs, PIX, the debug
 /// layer) is off.
@@ -14349,17 +14441,43 @@ pub(crate) fn vulkan_pipeline_counts(now: bool) {
 
 #[cfg(test)]
 mod host_api_tests {
-    use super::{HostApi, host_api_from};
+    use super::{HostApi, default_host, host_api_from};
 
     #[test]
-    fn host_api_is_d3d12_unless_vulkan_is_named() {
-        assert_eq!(host_api_from(None), Ok(HostApi::D3d12));
-        assert_eq!(host_api_from(Some("")), Ok(HostApi::D3d12));
-        assert_eq!(host_api_from(Some("d3d12")), Ok(HostApi::D3d12));
-        assert_eq!(host_api_from(Some(" D3D12 ")), Ok(HostApi::D3d12));
-        assert_eq!(host_api_from(Some("vulkan")), Ok(HostApi::Vulkan));
-        assert_eq!(host_api_from(Some("Vulkan ")), Ok(HostApi::Vulkan));
+    fn host_api_is_the_one_named_and_none_when_none_is() {
+        assert_eq!(host_api_from(None), Ok(None));
+        assert_eq!(host_api_from(Some("")), Ok(None));
+        assert_eq!(host_api_from(Some("  ")), Ok(None));
+        assert_eq!(host_api_from(Some("d3d12")), Ok(Some(HostApi::D3d12)));
+        assert_eq!(host_api_from(Some(" D3D12 ")), Ok(Some(HostApi::D3d12)));
+        assert_eq!(host_api_from(Some("vulkan")), Ok(Some(HostApi::Vulkan)));
+        assert_eq!(host_api_from(Some("Vulkan ")), Ok(Some(HostApi::Vulkan)));
         assert_eq!(host_api_from(Some("vk")), Err("vk".to_owned()));
+    }
+
+    #[test]
+    fn the_default_host_is_vulkan_only_on_an_amd_card_on_windows_that_is_ready_for_it() {
+        let ready = || Ok(());
+        assert_eq!(default_host(true, false, ready), (HostApi::Vulkan, None));
+        // Another vendor's card stays on D3D12, and is never asked whether it is ready.
+        let never = || -> Result<(), String> { panic!("asked of a card that is not AMD's") };
+        assert_eq!(default_host(false, false, never), (HostApi::D3d12, None));
+        assert_eq!(default_host(false, true, never), (HostApi::D3d12, None));
+        // Under Wine D3D12 is Vulkan already.
+        let never = || -> Result<(), String> { panic!("asked under Wine") };
+        assert_eq!(default_host(true, true, never), (HostApi::D3d12, Some("under Wine".to_owned())));
+        // An AMD card whose run lacks something stays on D3D12 and says what.
+        let lacks = || Err("no SPIR-V replacement shaders".to_owned());
+        assert_eq!(
+            default_host(true, false, lacks),
+            (HostApi::D3d12, Some("no SPIR-V replacement shaders".to_owned()))
+        );
+    }
+
+    #[test]
+    fn a_run_that_did_not_ask_for_the_card_s_host_is_not_given_it() {
+        // Only `larp run` sets it: the offline tools and these tests stay on D3D12.
+        assert!(!super::BY_CARD.load(std::sync::atomic::Ordering::Relaxed));
     }
 }
 

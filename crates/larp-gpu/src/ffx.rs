@@ -700,6 +700,32 @@ fn vk_loader_in(folder: &str, named: bool) -> Result<String, String> {
     }
 }
 
+/// Whether this run's FidelityFX folder serves the Vulkan host as well as it
+/// serves D3D12, asked before the host is chosen ([`crate::host`]'s default
+/// by the card): `Err` only for a folder with the D3D12 runtime and no Vulkan
+/// one, where taking the Vulkan host would take FSR away. A folder with
+/// both, or no folder, is the same on either host.
+pub(crate) fn serves_vulkan() -> Result<(), String> {
+    let folder = match std::env::var("LARP_FSR_PATH").ok().filter(|p| !p.trim().is_empty()) {
+        Some(folder) => folder,
+        None => match beside_exe("fsr") {
+            Ok(folder) => folder,
+            Err(_) => return Ok(()),
+        },
+    };
+    vk_runtime_beside_dx12(&folder)
+}
+
+/// [`serves_vulkan`] of `folder`.
+fn vk_runtime_beside_dx12(folder: &str) -> Result<(), String> {
+    let folder = folder.trim_end_matches(['\\', '/']);
+    let has = |dll: &str| std::path::Path::new(&format!(r"{folder}\{dll}")).is_file();
+    if has(LOADER_DX12) && !has(LOADER_VK) {
+        return Err(format!("{folder} has {LOADER_DX12} but no {LOADER_VK}"));
+    }
+    Ok(())
+}
+
 /// The DLL to load for `library` on the Vulkan host, or why there is none:
 /// AMD's Vulkan loader from the folder the D3D12 one is looked for in;
 /// DittoSR, which has no Vulkan build, not at all. A folder that has the
@@ -800,4 +826,30 @@ pub fn open(path: &str) -> Result<Api, String> {
         }
     };
     Ok(api)
+}
+
+#[cfg(test)]
+mod vulkan_folder_tests {
+    use super::{LOADER_DX12, LOADER_VK, vk_runtime_beside_dx12};
+
+    #[test]
+    fn a_folder_with_the_d3d12_runtime_alone_does_not_serve_the_vulkan_host() {
+        let dir = std::env::temp_dir().join(format!("larp-ffx-serves-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let folder = format!(r"{}\", dir.display());
+        // No runtime at all: FSR is off on either host.
+        let empty = vk_runtime_beside_dx12(&folder);
+        std::fs::write(dir.join(LOADER_DX12), b"x").unwrap();
+        let dx12_only = vk_runtime_beside_dx12(&folder);
+        std::fs::write(dir.join(LOADER_VK), b"x").unwrap();
+        let both = vk_runtime_beside_dx12(&folder);
+        std::fs::remove_file(dir.join(LOADER_DX12)).unwrap();
+        let vk_only = vk_runtime_beside_dx12(&folder);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(empty, Ok(()));
+        let why = dx12_only.unwrap_err();
+        assert!(why.contains(LOADER_DX12) && why.contains(LOADER_VK), "{why}");
+        assert_eq!(both, Ok(()));
+        assert_eq!(vk_only, Ok(()));
+    }
 }

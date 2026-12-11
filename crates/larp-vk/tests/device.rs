@@ -45,3 +45,34 @@ fn every_adapter_is_read_and_the_default_one_makes_a_device() {
     assert!(device.caps().missing().is_empty());
     device.wait_idle().expect("an idle device");
 }
+
+/// What decides the host before a device is made asks whether the host runs
+/// on an adapter by its LUID: yes for the adapter a device is made on, and
+/// an error that says why for a LUID no Vulkan adapter has.
+#[test]
+fn runs_on_answers_for_an_adapter_by_luid_without_a_device() {
+    let instance = match Instance::new(false) {
+        Ok(instance) => instance,
+        Err(e) => {
+            eprintln!("skipped: {e:#}");
+            return;
+        }
+    };
+    let adapter = match instance.default_adapter() {
+        Ok(adapter) => adapter,
+        Err(e) => {
+            eprintln!("skipped: {e:#}");
+            return;
+        }
+    };
+    let Some(luid) = adapter.luid else {
+        eprintln!("skipped: the default adapter has no LUID");
+        return;
+    };
+    let requirements = larp_vk::vendor::Requirements::default();
+    larp_vk::d3d12::runs_on(luid, &requirements).expect("the default adapter runs the host");
+    let none = [0xa5; 8];
+    assert_ne!(luid, none);
+    let why = larp_vk::d3d12::runs_on(none, &requirements).expect_err("no adapter has this LUID");
+    assert!(format!("{why:#}").contains("no Vulkan adapter has that LUID"), "{why:#}");
+}

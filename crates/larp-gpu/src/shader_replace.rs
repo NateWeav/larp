@@ -459,6 +459,31 @@ fn folder() -> Result<PathBuf, String> {
     })
 }
 
+/// Whether this run's replacements serve the Vulkan host, asked before the
+/// host is chosen ([`crate::host`]'s default by the card): yes with the
+/// replacements switched off, or with a folder that holds SPIR-V ones. A
+/// folder of DXIL alone (a package made for D3D12) says so by name: on the
+/// Vulkan host none of its replacements would apply.
+pub(crate) fn serves_vulkan() -> Result<(), String> {
+    if switched_off() {
+        return Ok(());
+    }
+    has_spirv(&folder()?)
+}
+
+/// [`serves_vulkan`] of the folder `dir`: `Ok` when a file of it is a
+/// SPIR-V replacement (`<hash>.<stage>.spv`).
+fn has_spirv(dir: &Path) -> Result<(), String> {
+    let ext = Code::Spirv.extension();
+    let entries = std::fs::read_dir(dir)
+        .map_err(|e| format!("the replacement shaders' folder {} cannot be read: {e}", dir.display()))?;
+    if entries.flatten().any(|e| e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case(ext))) {
+        Ok(())
+    } else {
+        Err(format!("{} holds no SPIR-V replacement shaders (.{ext})", dir.display()))
+    }
+}
+
 /// Where the replacements' folder is looked for, in order, from the
 /// executable's folder `at`: beside the executable (a distribution's
 /// layout), then the build tree's `target\shader-replace`, which `build.rs`
@@ -1820,6 +1845,22 @@ mod spirv_tests {
         let mut dxil = with.clone();
         dxil.dxil = b"DXBC".to_vec();
         assert!(refused(&[], heap(), &dxil).contains("translated to DXIL"));
+    }
+
+    #[test]
+    fn a_folder_serves_the_vulkan_host_only_with_spirv_replacements() {
+        let dir = std::env::temp_dir().join(format!("larp-shader-replace-serves-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // A package made for D3D12: DXIL and its side files alone.
+        std::fs::write(dir.join("0123456789abcdef.compute.dxil"), b"x").unwrap();
+        std::fs::write(dir.join("0123456789abcdef.compute.views"), "0 1 8\n").unwrap();
+        let dxil_only = has_spirv(&dir);
+        std::fs::write(dir.join("0123456789abcdef.compute.SPV"), b"x").unwrap();
+        let with_spirv = has_spirv(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(dxil_only.unwrap_err().contains("holds no SPIR-V replacement shaders"));
+        assert_eq!(with_spirv, Ok(()));
+        assert!(has_spirv(&dir).unwrap_err().contains("cannot be read"), "a folder that is not there");
     }
 
     #[test]
