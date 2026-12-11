@@ -490,6 +490,10 @@ impl Queue {
 
 impl Drop for Queue {
     fn drop(&mut self) {
+        // Tile mappings still waiting for the queue's next submission are
+        // bound now: they hold their buffers, which hold the device, so
+        // left waiting they would keep the device from ever going.
+        let _ = self.device.core.flush_sparse(self.slot);
         let private = self.base.take();
         self.device.core.retire(move |_| drop(private));
     }

@@ -718,6 +718,7 @@ impl Device {
             .queues
             .iter()
             .chain(self.vendor_queues.iter().flatten())
+            .chain(self.sparse_queue.iter())
             .map(|q| q.raw.lock().unwrap_or_else(|e| e.into_inner()))
             .collect();
         // SAFETY: a live device; every queue is held, as the call wants.

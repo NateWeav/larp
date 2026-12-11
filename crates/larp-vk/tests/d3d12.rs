@@ -1479,3 +1479,75 @@ fn consecutive_tile_mappings_batch_and_preserve_overlapping_order() {
         assert_eq!(r, (0x44, 0x22, true, true));
     }
 }
+
+/// Tile mappings never followed by a submission are bound when their
+/// queue goes, and what they held (the buffer, its heap) goes with them:
+/// they wait for the queue's next submission, holding the buffer, which
+/// holds the device, so left waiting nothing of the three would ever go.
+#[test]
+fn tile_mappings_never_followed_by_a_submission_let_their_heap_go_with_the_queue() {
+    use larp_vk::d3d12::memory::live::{What, of};
+    const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
+    on_vulkan_alone(|device| {
+        let base = of(What::Heaps);
+        let mut reserved: Option<ID3D12Resource> = None;
+        // SAFETY: plain object creation.
+        let made = unsafe {
+            device.CreateReservedResource(
+                &buffer_desc(4 * TILE, D3D12_RESOURCE_FLAG_NONE),
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut reserved,
+            )
+        };
+        let Some(reserved) = made.ok().and(reserved) else {
+            eprintln!("skipped: no reserved buffers");
+            return;
+        };
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: 4 * TILE,
+            Properties: heap(D3D12_HEAP_TYPE_DEFAULT),
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        };
+        let mut h: Option<ID3D12Heap> = None;
+        // SAFETY: plain object creation.
+        unsafe { device.CreateHeap(&desc, &mut h) }.expect("a heap");
+        let h = h.expect("a heap");
+        assert_eq!(of(What::Heaps).1, base.1 + 1);
+        let q = queue(&device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+        let at = [D3D12_TILED_RESOURCE_COORDINATE::default()];
+        let size = [D3D12_TILE_REGION_SIZE {
+            NumTiles: 1,
+            ..Default::default()
+        }];
+        let (flags, offsets, counts) = ([D3D12_TILE_RANGE_FLAG_NONE], [0u32], [1u32]);
+        // SAFETY: arrays of one entry each.
+        unsafe {
+            q.UpdateTileMappings(
+                &reserved,
+                1,
+                Some(at.as_ptr()),
+                Some(size.as_ptr()),
+                &h,
+                1,
+                Some(flags.as_ptr()),
+                Some(offsets.as_ptr()),
+                Some(counts.as_ptr()),
+                D3D12_TILE_MAPPING_FLAG_NONE,
+            );
+        }
+        drop(reserved);
+        drop(h);
+        drop(q);
+        let began = Instant::now();
+        while of(What::Heaps) != base {
+            assert!(
+                began.elapsed() < Duration::from_secs(10),
+                "the heap of a mapping never submitted after is still held: {:?} against {base:?}",
+                of(What::Heaps)
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    });
+}
