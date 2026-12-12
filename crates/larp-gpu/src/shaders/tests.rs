@@ -199,12 +199,13 @@ fn every_pass_has_spirv_where_the_build_found_dxc_and_none_is_found_by_another_n
         "overlay_vs",
         "overlay_ps",
     ];
+    let detail = super::spirv_detail("no_such_pass").unwrap_err();
+    assert!(detail.contains("no_such_pass"), "{detail}");
     let error = super::spirv("no_such_pass").unwrap_err();
-    assert!(
-        error.message().contains("no_such_pass"),
-        "{}",
-        error.message()
-    );
+    assert_eq!(error.code(), windows::Win32::Foundation::E_NOTIMPL);
+    if !crate::host::on_wine() {
+        assert_eq!(error.message(), detail);
+    }
     match BUILT {
         Built::Yes(_) => {
             assert_eq!(MODULES.len(), names.len());
@@ -221,13 +222,13 @@ fn every_pass_has_spirv_where_the_build_found_dxc_and_none_is_found_by_another_n
         Built::NoCompiler(why) | Built::Failed(why) => {
             assert!(MODULES.is_empty());
             // Asked for one, the build says by name that it has none, and why.
-            let e = super::spirv("clamp").unwrap_err();
-            assert!(
-                e.message().contains("clamp") && e.message().contains(why),
-                "{}",
-                e.message()
-            );
-            assert!(super::code(true, "clamp", || Ok(vec![1])).is_err());
+            let detail = super::spirv_detail("clamp").unwrap_err();
+            assert!(detail.contains("clamp") && detail.contains(why), "{detail}");
+            let error = super::code(true, "clamp", || Ok(vec![1])).unwrap_err();
+            assert_eq!(error.code(), windows::Win32::Foundation::E_NOTIMPL);
+            if !crate::host::on_wine() {
+                assert_eq!(error.message(), detail);
+            }
         }
     }
     // The D3D12 host is given what its compiler gives, whatever the build has.

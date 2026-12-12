@@ -247,6 +247,8 @@ jobs:
       DXC_RELEASE: v1.10.2611
       DXC_ASSET: linux_dxc_2026_11_25.x86_x64.tar.gz
       DXC_SHA256: 71ee050836a94a9086dd8dfae37c7aa82e7bec55743f4601c3c38d6fb648f005
+      D3DCOMPILER_ASSET: fil3585cb2ea5db13cc0838f8d06b5c9679
+      D3DCOMPILER_SHA256: 3e56c1a0867aa04cbca948b3664fcac5d51275865cd044a45a3fd6ce636ee914
       VKD3D_PROTON_VERSION: "3.2"
       # WineHQ's development build for the runner's Ubuntu (26.04, resolute):
       # its d3dcompiler uses vkd3d 2.2, as players' GE-Proton 11 does. Ubuntu's
@@ -343,6 +345,7 @@ jobs:
           tar -xzf dxc.tar.gz -C "$RUNNER_TEMP/dxc"
           rm dxc.tar.gz
           echo "DXC=$RUNNER_TEMP/dxc/bin/dxc" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/dxc/bin" >> "$GITHUB_PATH"
           "$RUNNER_TEMP/dxc/bin/dxc" --version
 
       # Saved as soon as it is downloaded (a cold download took 8.5 min), so a
@@ -395,6 +398,21 @@ jobs:
           } >> "$GITHUB_ENV"
           WINEPREFIX="$RUNNER_TEMP/wineprefix" WINEDEBUG=-all wineboot --init
 
+      - name: Install native Microsoft d3dcompiler_47
+        if: steps.filter.outputs.code_changed == 'true'
+        run: |
+          sudo apt-get install -y -q --no-install-recommends cabextract
+          tmp="$RUNNER_TEMP/d3dcompiler"
+          mkdir -p "$tmp"
+          curl -fsSL \
+            'https://download.microsoft.com/download/38ab8f6d-3676-4860-ae84-3361308b9d7f/KIT_BUNDLE_WINDOWSSDK_MEDIACREATION/Installers/61d57a7a82309cd161a854a6f4619e52.cab' \
+            -o "$tmp/compiler.cab"
+          cabextract -q -L -F "$D3DCOMPILER_ASSET" -d "$tmp" "$tmp/compiler.cab"
+          echo "$D3DCOMPILER_SHA256  $tmp/$D3DCOMPILER_ASSET" | sha256sum -c -
+          cp "$tmp/$D3DCOMPILER_ASSET" \
+            "$WINEPREFIX/drive_c/windows/system32/d3dcompiler_47.dll"
+          sha256sum "$WINEPREFIX/drive_c/windows/system32/d3dcompiler_47.dll"
+
       # D3D12 for the tests that need a device: vkd3d-proton's d3d12 and
       # d3d12core in the prefix (chosen over Wine's own in the test step), on
       # Mesa's software Vulkan driver, lavapipe: no GPU needed.
@@ -420,7 +438,7 @@ jobs:
         if: steps.filter.outputs.code_changed == 'true'
         shell: xvfb-run --auto-servernum bash --noprofile --norc {0}
         env:
-          WINEDLLOVERRIDES: mscoree,mshtml=;winemenubuilder.exe=d;d3d12,d3d12core=n
+          WINEDLLOVERRIDES: mscoree,mshtml=;winemenubuilder.exe=d;d3d12,d3d12core=n;d3dcompiler_47=n
           WINE_D3D_CONFIG: renderer=no3d
           # VK_DRIVER_FILES (set at install) names lavapipe alone; the run
           # below gives it to larp-shader's binaries only. lavapipe lacks residencyNonResidentStrict, so vkd3d-proton caps

@@ -61,6 +61,11 @@ include!(concat!(env!("OUT_DIR"), "/own_spirv.rs"));
 /// The SPIR-V module of the pass `name` (a key of the table above), as built in; an error naming it, and why this
 /// build has no SPIR-V passes, where it has none.
 pub(crate) fn spirv(name: &str) -> windows::core::Result<&'static [u8]> {
+    spirv_detail(name)
+        .map_err(|why| windows::core::Error::new(windows::Win32::Foundation::E_NOTIMPL, why))
+}
+
+fn spirv_detail(name: &str) -> Result<&'static [u8], String> {
     if let Some((_, module)) = MODULES.iter().find(|(n, _)| *n == name) {
         return Ok(module);
     }
@@ -69,9 +74,8 @@ pub(crate) fn spirv(name: &str) -> windows::core::Result<&'static [u8]> {
         Built::NoCompiler(why) => format!("it was built without them ({why})"),
         Built::Failed(why) => format!("it was built without them ({why})"),
     };
-    Err(windows::core::Error::new(
-        windows::Win32::Foundation::E_NOTIMPL,
-        format!("the pass `{name}` has no SPIR-V for the Vulkan host in this build: {why}"),
+    Err(format!(
+        "the pass `{name}` has no SPIR-V for the Vulkan host in this build: {why}"
     ))
 }
 
