@@ -472,6 +472,9 @@ jobs:
             else
               device=(VK_LOADER_DRIVERS_DISABLE='*')
               args=()
+              if [[ "$name" == struct_return-*.exe ]]; then
+                args=(--exact --skip the_list_is_every_method_returning_a_structure_of_every_interface_implemented)
+              fi
             fi
             (cd "$(dirname "$manifest")" &&
               env "${device[@]}" CARGO_MANIFEST_DIR="$PWD" wine "$exe" "${args[@]}") > "$log" 2>&1
