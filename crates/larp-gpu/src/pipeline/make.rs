@@ -2684,6 +2684,11 @@ impl Queue {
     }
 }
 static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
+
+fn retire_worker(slot: usize) {
+    QUEUE.lock().unwrap_or_else(|error| error.into_inner()).done(slot);
+    WORKERS.fetch_sub(1, Ordering::Relaxed);
+}
 static AVAILABLE: Condvar = Condvar::new();
 
 /// Queues `p`, or puts it ahead of the queued for a draw that asks. Queue
@@ -3168,7 +3173,7 @@ fn spawn_worker_slot(hold_role: Option<(usize, usize)>) -> bool {
             if let Some((i, steady)) = hold_role
                 && leaves(i, steady, holding_input())
             {
-                WORKERS.fetch_sub(1, Ordering::Relaxed);
+                retire_worker(slot);
                 return;
             }
             let asked = Instant::now();
@@ -3784,7 +3789,7 @@ fn lost(slot: usize) {
     // The crashed worker never comes back from its compile: drop its busy
     // and worker counts before replacing it, and count its queue slot done.
     BUSY.fetch_sub(1, Ordering::Relaxed);
-    WORKERS.fetch_sub(1, Ordering::Relaxed);
+    retire_worker(slot);
     finished();
     // Each crashed worker stays parked with what the driver allocated for
     // its compile (hundreds of MB), so replacements are bounded: past that
@@ -4378,6 +4383,9 @@ mod tests {
         queue.push(&e1, QUEUED);
         queue.push(&e2, QUEUED);
         assert_eq!(took(&mut queue, 0), "m4+pf");
+        queue.done(0);
+        assert!(queue.compiling.iter().all(|&(slot, _)| slot != 0));
+        assert!(queue.compiling.iter().any(|&(slot, _)| slot == 1));
         assert_eq!(took(&mut queue, 1), "m4+pg");
         assert!(queue.pop(2).is_none());
         // A quad mask variant shares its base's mesh program, not its pixel one.

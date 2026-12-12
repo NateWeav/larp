@@ -65,7 +65,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, ID3D12GraphicsCommandList,
-    ID3D12Resource,
+    ID3D12Device, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R16G16B16A16_FLOAT};
 use windows::Win32::Graphics::Dxgi::IDXGISwapChain;
@@ -297,27 +297,25 @@ impl Context {
         flags: u32,
     ) -> Result<Context, String> {
         let api = ffx::api(library).ok_or("no FidelityFX runtime")?;
-        let backend = ffx::backend().ok_or("no host device")?;
-        let device = crate::host::host().and_then(|host| larp_vk::vendor::vulkan_device(&host.device));
-        Self::make_on(api, library, backend, device.as_deref(), size, format, render, flags)
+        let host = crate::host::host().ok_or("no host device")?;
+        Self::make_on(api, library, &host.device, size, format, render, flags)
     }
 
-    /// [`Context::make`] by runtime `api` on `backend`. On the Vulkan
-    /// backend (whose device `vulkan` is) the card's support of the format
+    /// [`Context::make`] by runtime `api` on `device`. On the Vulkan
+    /// backend the card's support of the format
     /// the runtime's passes store to and load from is checked first.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn make_on(
         api: &'static ffx::Api,
         library: ffx::Library,
-        backend: ffx::Backend,
-        vulkan_device: Option<&larp_vk::Device>,
+        device: &ID3D12Device,
         size: [u32; 2],
         format: DXGI_FORMAT,
         render: [u32; 2],
         flags: u32,
     ) -> Result<Context, String> {
+        let backend = ffx::Backend::of(device);
         let vulkan = backend.is_vulkan();
-        if vulkan && vulkan_device.is_some_and(|d| !larp_vk::vendor::amd::frame_generation_format(d)) {
+        if larp_vk::vendor::vulkan_device(device).is_some_and(|card| !larp_vk::vendor::amd::frame_generation_format(&card)) {
             return Err(
                 "the card's Vulkan driver cannot load storage images of R16G16B16A16_UNORM, which FSR frame generation                  requires (frame-interpolation-swap-chain.md, Limitations)"
                     .to_owned(),
@@ -344,7 +342,7 @@ impl Context {
             (result, handle)
         };
         let offered = if library == ffx::Library::Amd {
-            ffx::versions(library, ffx::CREATE_FRAMEGENERATION)
+            ffx::versions_on(api, device, ffx::CREATE_FRAMEGENERATION)
         } else {
             Vec::new()
         };

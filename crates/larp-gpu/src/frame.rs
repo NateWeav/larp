@@ -61,12 +61,13 @@ fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
 static CAP: AtomicU32 = AtomicU32::new(0);
 static ASKED_NS: AtomicU64 = AtomicU64::new(SIXTIETH.as_nanos() as u64);
 
-/// The interval to pace by: the cap's where there is one, else `asked`.
+/// Above 60 fps, keep the title's slower sequences at their requested rate.
 /// After a change of the cap in a run, the title goes on asking for the
 /// interval it had (#3556).
 fn paced(asked: Duration, cap: u32) -> Duration {
     match cap {
         0 => asked,
+        fps if fps > 60 && asked > SIXTIETH => asked,
         fps => Duration::from_nanos(1_000_000_000 / u64::from(fps)),
     }
 }
@@ -294,6 +295,9 @@ mod tests {
         let sixtieth = SIXTIETH;
         assert_eq!(paced(sixtieth, 30), Duration::from_nanos(33_333_333));
         assert_eq!(paced(sixtieth, 40), Duration::from_millis(25));
+        assert_eq!(paced(sixtieth, 120), Duration::from_nanos(8_333_333));
+        let thirtieth = Duration::from_micros(33_333);
+        assert_eq!(paced(thirtieth, 120), thirtieth);
         // No cap seen: the title's own.
         assert_eq!(paced(sixtieth, 0), sixtieth);
     }

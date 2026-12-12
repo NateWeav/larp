@@ -291,6 +291,7 @@ fn replacements() {
     }
     include = include.max(modified(&Path::new(env!("CARGO_MANIFEST_DIR")).join("build.rs")));
     let mut failed: Vec<String> = Vec::new();
+    let mut spirv_jobs = Vec::new();
     let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str, bool)> = Vec::new();
     for path in &files {
         let (Some(name), Some(kind)) =
@@ -356,11 +357,17 @@ fn replacements() {
         .collect();
         for (dir, heap_size, opt_flag, rt_counts) in variants {
             std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
-            let to = dir.join(format!("{name}.dxil"));
-            if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
-                continue;
+            let stale = |to: &Path| modified(to).is_none_or(|made| Some(made) < from || Some(made) < include);
+            let dxil = dir.join(format!("{name}.dxil"));
+            if stale(&dxil) {
+                jobs.push((path.as_path(), dxil, profile, heap_size, opt_flag, rt_counts));
             }
-            jobs.push((path.as_path(), to, profile, heap_size, opt_flag, rt_counts));
+            if opt_flag == "-O3" {
+                let spirv = dir.join(format!("{name}.spv"));
+                if stale(&spirv) {
+                    spirv_jobs.push((path.as_path(), spirv, profile, heap_size, rt_counts));
+                }
+            }
         }
     }
     if !jobs.is_empty() {
@@ -389,7 +396,7 @@ fn replacements() {
         compile_failed.sort_by_key(|(index, _)| *index);
         failed.extend(compile_failed.into_iter().map(|(_, e)| e));
     }
-    failed.extend(spirv_replacements(&files, &sources, &out, include));
+    failed.extend(spirv_replacements(&spirv_jobs, &sources));
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
 }
 
@@ -539,11 +546,13 @@ fn compile_spirv(
     to: &Path,
     profile: &str,
     heap_size: Option<u32>,
+    rt_counts: bool,
 ) -> Result<(), String> {
     let name = from.display();
     let compiled = to.with_extension("dxc.part");
     let run = Command::new(dxc)
         .args(spirv_args(profile, heap_size))
+        .args(rt_counts.then_some("-DLARP_RT_COUNTS=1"))
         .arg(from)
         .arg("-Fo")
         .arg(&compiled)
@@ -593,34 +602,13 @@ fn compile_spirv(
 
 /// Every replacement compiled for the Vulkan host where it is missing or
 /// older than its source or an include, as the DXIL: `<name>.spv` beside
-/// `<name>.dxil`, in the folder and in `heap-2097152/` (not `nvidia-od/`, a
+/// `<name>.dxil`, including `rt-counts/` and both heap sizes (not `nvidia-od/`, a
 /// D3D12 driver's workaround). Without a DXC that can, nothing is compiled,
 /// and a `.spv` older than its source is removed rather than left to be
 /// taken for the source's. The failures.
-fn spirv_replacements(files: &[PathBuf], sources: &Path, out: &Path, include: Option<SystemTime>) -> Vec<String> {
+fn spirv_replacements(jobs: &[(&Path, PathBuf, &str, Option<u32>, bool)], sources: &Path) -> Vec<String> {
     println!("cargo:rerun-if-env-changed=VULKAN_SDK");
     println!("cargo:rerun-if-env-changed=PATH");
-    let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>)> = Vec::new();
-    for path in files {
-        let (Some(name), Some("hlsl")) =
-            (path.file_stem().and_then(|s| s.to_str()), path.extension().and_then(|e| e.to_str()))
-        else {
-            continue;
-        };
-        let Some(profile) = profile(name) else { continue };
-        let source = std::fs::read_to_string(path).unwrap_or_default();
-        let uses_layout = source.lines().any(|line| line.trim() == "#include \"view_heap_layout.hlsli\"");
-        let from = modified(path);
-        for (dir, heap_size) in std::iter::once((out.to_owned(), uses_layout.then_some(1_000_000)))
-            .chain(uses_layout.then(|| (out.join("heap-2097152"), Some(2_097_152))))
-        {
-            let to = dir.join(format!("{name}.spv"));
-            if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
-                continue;
-            }
-            jobs.push((path.as_path(), to, profile, heap_size));
-        }
-    }
     if jobs.is_empty() {
         return Vec::new();
     }
@@ -636,7 +624,7 @@ fn spirv_replacements(files: &[PathBuf], sources: &Path, out: &Path, include: Op
                     dxc.display()
                 );
             }
-            for (_, to, _, _) in &jobs {
+            for (_, to, ..) in jobs {
                 if to.exists() {
                     let _ = std::fs::remove_file(to);
                 }
@@ -653,13 +641,10 @@ fn spirv_replacements(files: &[PathBuf], sources: &Path, out: &Path, include: Op
             scope.spawn(|| {
                 loop {
                     let index = next.fetch_add(1, Ordering::Relaxed);
-                    let Some((from, to, profile, heap_size)) = jobs.get(index) else {
+                    let Some((from, to, profile, heap_size, rt_counts)) = jobs.get(index) else {
                         break;
                     };
-                    if let Some(dir) = to.parent() {
-                        let _ = std::fs::create_dir_all(dir);
-                    }
-                    if let Err(e) = compile_spirv(&dxc, validator.as_deref(), from, to, profile, *heap_size) {
+                    if let Err(e) = compile_spirv(&dxc, validator.as_deref(), from, to, profile, *heap_size, *rt_counts) {
                         failed.lock().unwrap().push((index, e));
                     }
                 }

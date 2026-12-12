@@ -716,10 +716,9 @@ fn attach_variants(dir: &Path, code: Code, files: &mut HashMap<(String, &'static
             .expect("loaded from the folder")
             .to_owned();
         file.wide = load_variant(&dir.join("heap-2097152").join(&fname), code, file, "wide", refused).map(Box::new);
-        if code != Code::Dxil {
-            continue;
-        }
-        if let Some(mut od) = load_variant(&dir.join("nvidia-od").join(&fname), code, file, "-Od", refused) {
+        if code == Code::Dxil
+            && let Some(mut od) = load_variant(&dir.join("nvidia-od").join(&fname), code, file, "-Od", refused)
+        {
             od.wide = load_variant(
                 &dir.join("nvidia-od").join("heap-2097152").join(&fname),
                 code,
@@ -1427,11 +1426,15 @@ fn replaced(file: &File, host: &HostShader) -> Result<(HostShader, Vec<u8>), Str
     }
     // A program without a translation (an interface from the layout) has no code to say which host it is for.
     let translation = host.spirv();
+    let uses_16bit = match &file.code {
+        FileCode::Dxil { native_16bit, .. } => *native_16bit,
+        FileCode::Spirv { module, .. } => module.float16,
+    };
+    if let Some(why) = device_refusal(uses_16bit, crate::host::native_16bit_ops()) {
+        return Err(why.to_owned());
+    }
     match &file.code {
-        FileCode::Dxil { bytes, bindings, native_16bit, .. } => {
-            if let Some(why) = device_refusal(*native_16bit, crate::host::native_16bit_ops()) {
-                return Err(why.to_owned());
-            }
+        FileCode::Dxil { bytes, bindings, .. } => {
             if translation.is_some() {
                 return Err("a DXIL container for a program translated to SPIR-V".to_owned());
             }
@@ -2224,11 +2227,28 @@ mod spirv_tests {
     }
 
     #[test]
+    fn spirv_float16_capability_requires_native_operations() {
+        let mut words = module(&[], heap());
+        assert!(!spirv::read(&words).unwrap().float16);
+        words.splice(5..5, [2 << 16 | 17, 9]);
+        let uses = spirv::read(&words).unwrap().float16;
+        assert!(device_refusal(uses, Some(false)).is_some());
+        assert_eq!(device_refusal(uses, Some(true)), None);
+        assert_eq!(device_refusal(uses, None), None);
+    }
+
+    #[test]
     fn the_folder_is_read_for_one_host_s_code_and_the_other_s_files_are_passed_over() {
         let dir = std::env::temp_dir().join(format!("larp-shader-replace-code-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let words = module(&[("larp_t253", 64)], heap());
         std::fs::write(dir.join("0123456789abcdef.compute.spv"), spirv::bytes(&words)).unwrap();
+        let counted = dir.join("rt-counts");
+        let wide = counted.join("heap-2097152");
+        std::fs::create_dir_all(&wide).unwrap();
+        for variant in [counted, wide] {
+            std::fs::write(variant.join("0123456789abcdef.compute.spv"), spirv::bytes(&words)).unwrap();
+        }
         std::fs::write(dir.join("0123456789abcdef.compute.views"), "0 1 8\n").unwrap();
         // Not a container: refused when read as DXIL, not looked at when read as SPIR-V.
         std::fs::write(dir.join("0123456789abcdef.compute.dxil"), b"not a container").unwrap();
@@ -2237,6 +2257,11 @@ mod spirv_tests {
         std::fs::remove_dir_all(&dir).unwrap();
         let f = &spirv[&("0123456789abcdef".to_owned(), "compute")];
         assert!(matches!(f.code, FileCode::Spirv { .. }));
+        assert_eq!(f.counted.is_some(), cfg!(feature = "diagnostics"));
+        if let Some(counted) = &f.counted {
+            assert_eq!(counted.views, f.views);
+            assert_eq!(counted.wide.as_ref().unwrap().views, f.views);
+        }
         assert_eq!(f.views, [View { k: 0, slot: 1, dword: 8, positions: false }]);
         assert!(dxil.is_empty());
     }

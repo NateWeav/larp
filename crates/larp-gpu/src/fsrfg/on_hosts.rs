@@ -52,7 +52,6 @@ fn generate(host: Host, device: &ID3D12Device) -> Generated {
     let size = OUTPUT;
     let format = DXGI_FORMAT_R8G8B8A8_UNORM;
     let ((provider, memory, output), layer_errors, sdk_errors) = validated(&what, || {
-        let backend = ffx::Backend::of(device);
         let vulkan = larp_vk::vendor::vulkan_device(device);
         if let Some(v) = &vulkan {
             assert!(
@@ -63,8 +62,7 @@ fn generate(host: Host, device: &ID3D12Device) -> Generated {
         let context = Context::make_on(
             api,
             ffx::Library::Amd,
-            backend,
-            vulkan.as_deref(),
+            device,
             [size.0, size.1],
             format,
             [size.0, size.1],

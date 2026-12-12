@@ -130,6 +130,7 @@
 
 #include "view_heap_layout.hlsli"
 #include "larp_bindings.hlsli"
+#include "rt_counts.hlsli"
 
 static uint _593;
 static bool _40157;
@@ -151,6 +152,7 @@ static const uint _138[2346] = { 1065353216u, 0u, 0u, 0u, 1065353216u, 0u, 0u, 0
     /* triangles, then from byte 4 (G + 2) 36 bytes a triangle: its vertices' float3 in index order, */ \
     /* in the bottom level's space. Read only. */ \
     X(UAV, RWByteAddressBuffer, rt_pool, 254) \
+    LARP_RT_COUNTS_BINDING(X) \
     /* The instance arrays of the top levels at t248 and t249: per instance index, the pool offset of */ \
     /* the copy of its bottom level, or all ones. Read only. */ \
     X(UAV, RWByteAddressBuffer, rt_instances0, 248) \
@@ -175,7 +177,6 @@ uint rt_triangle(uint copy, uint geometry, uint primitive)
     return copy + 4u * (geometries + 2u) + 36u * (first.x + primitive);
 }
 #ifdef LARP_RT_COUNTS
-RWByteAddressBuffer rt_counts : register(u252, space1);
 #define RT_COUNTS_AT 34000u
 // Adds the active lanes where `lanes` holds to counter `i`, once a wave.
 void rt_count(uint i, bool lanes)
