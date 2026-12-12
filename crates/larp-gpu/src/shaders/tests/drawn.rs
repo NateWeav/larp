@@ -756,14 +756,14 @@ fn the_present_planes_and_the_overlay_draw_the_same_pictures_on_both_hosts() {
         for (blend, exposure) in [(false, 1.0f32), (true, 1.5)] {
             let pso = crate::planes::pipeline(device, &root, vulkan, rgba, blend)
                 .unwrap_or_else(|e| panic!("{e}\n{}", explain(device)));
-            let constants = [exposure.to_bits(), 200.0f32.to_bits(), 0];
+            let constants = [exposure.to_bits(), 200.0f32.to_bits(), 0, 0];
             // SAFETY: an open list; live objects; the table and constants the root signature declares.
             unsafe {
                 l.SetDescriptorHeaps(&[Some(views.clone())]);
                 l.SetGraphicsRootSignature(&root);
                 l.SetPipelineState(&pso);
                 l.SetGraphicsRootDescriptorTable(0, gpu(&views));
-                l.SetGraphicsRoot32BitConstants(1, 3, constants.as_ptr().cast(), 0);
+                l.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
                 l.OMSetRenderTargets(1, Some(&target), false, None);
                 whole(&l, [S, S]);
                 l.DrawInstanced(3, 1, 0, 0);

@@ -438,11 +438,11 @@ fn the_argument_clamp_bounds_records_and_charges_the_budget_alike_on_both_hosts(
         .collect();
     // Indexed draws (kind 1, 5 words) behind a count of 25 at word 3 of the count buffer.
     let indexed: Vec<u32> = (0..40u32).flat_map(|i| [6 + i, 2, i, i * 3, 77]).collect();
-    // Dispatches (kind 2, 3 words): past 65,535 in a dimension and past 2^20 groups, and one record split in two.
+    // Dispatches (kind 2, 3 words): past 65,535 in a dimension and past 2^20 groups, and one record split in four.
     let dispatches: Vec<u32> = vec![
         10, 20, 30, 70_000, 1, 1, 1024, 1024, 2, 65_535, 1, 1, 0, 9, 9, 3, 100_000, 1,
     ];
-    let split: Vec<u32> = vec![100_000, 1, 1];
+    let split: Vec<u32> = vec![230_000, 1, 1];
     // Mesh dispatches (kind 10, 3 words): past 65,535 runs empty; y and z cut to 1.
     let meshes: Vec<u32> = (0..20u32)
         .flat_map(|i| [if i % 6 == 0 { 70_000 } else { i * 100 }, 3, 2])
@@ -503,8 +503,11 @@ fn the_argument_clamp_bounds_records_and_charges_the_budget_alike_on_both_hosts(
         assert_eq!(&out[0][12..14], [0, 0]);
         // 25 of 40 indexed draws: the 26th is not written.
         assert_eq!(out[2][25 * 5], 0xffff_ffff);
-        // The dispatch split in two parts of at most 65,535 groups in x.
-        assert_eq!(&out[6][..6], [65_535, 1, 1, 100_000 - 65_535, 1, 1]);
+        // The dispatch split in four parts of at most 65,535 groups in x.
+        assert_eq!(
+            &out[6][..12],
+            [65_535, 1, 1, 65_535, 1, 1, 65_535, 1, 1, 230_000 - 3 * 65_535, 1, 1]
+        );
         // The heavy draws: eight fit 2^27, the rest ran empty, and the budget is spent.
         assert_eq!(out[10][7 * 4..7 * 4 + 2], [1 << 22, 4]);
         assert_eq!(out[10][8 * 4..8 * 4 + 2], [0, 0]);
@@ -518,7 +521,7 @@ fn the_argument_clamp_bounds_records_and_charges_the_budget_alike_on_both_hosts(
 // Host ray tracing's passes (crate::rt).
 
 /// One of `crate::rt`'s passes on `device` for `host`.
-fn rt_pass(
+pub(crate) fn rt_pass(
     device: &ID3D12Device,
     host: Host,
     name: &str,
@@ -563,6 +566,7 @@ fn the_packed_index_decode_writes_the_same_indices_on_both_hosts() {
     // which then reports every timeline at its greatest value.
     ib.resize(18 + 65_538 / 2, 0);
     ib.extend((0..64u32).map(|i| (3000 + i * 13) | (4000 + i * 17) << 16));
+    let ib_bytes = ib.len() as u32 * 4 - 8;
     let results = run(|host, device| {
         let pass = rt_pass(
             device,
@@ -579,7 +583,7 @@ fn the_packed_index_decode_writes_the_same_indices_on_both_hosts() {
             &l,
             &pass.root,
             &pass.pso,
-            &[7, 0, 8, 0],
+            &[7, 0, 8, 65_536, ib_bytes],
             &[View::Srv(&src), View::Uav(&plain)],
             1,
         );
@@ -587,7 +591,7 @@ fn the_packed_index_decode_writes_the_same_indices_on_both_hosts() {
             &l,
             &pass.root,
             &pass.pso,
-            &[7, 1, 8, 0],
+            &[7, 1, 8, 65_536, ib_bytes],
             &[View::Srv(&src), View::Uav(&swapped)],
             1,
         );
@@ -624,7 +628,7 @@ fn the_quantised_positions_decode_alike_on_both_hosts_to_within_a_unit_in_the_la
             host,
             "rt_positions",
             crate::rt::POSITIONS,
-            &crate::rt::DECODE_ROOT,
+            &crate::rt::POSITIONS_ROOT,
         );
         let (_allocator, l) = list(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
         let mut outs = Vec::new();

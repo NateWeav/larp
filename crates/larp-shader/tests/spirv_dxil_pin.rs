@@ -78,21 +78,21 @@ fn hashes() -> Vec<String> {
 
 #[test]
 fn the_dxil_of_synthetic_programs_is_unchanged() {
-    // (made by the translator before the SPIR-V writer came)
+    // Reference: upstream 3c5225dc without the SPIR-V writer.
     let pinned = [
-        "0bd7ee9369b02274",
-        "eb3e7e9af3bd4c7a",
-        "564eb3c0cc992c0b",
-        "42e4d3c0aff4444c",
-        "85b075d4e8d0e97a",
-        "d49706e8909fc7c4",
-        "f9b57d0d9a14b1c2",
-        "e70e3824a62c5c05",
-        "ab9d57383e8e7604",
-        "281c53ae51d916a2",
-        "309f803210a188f6",
-        "5085589b0d922086",
-        "ee7865f42f4890d2",
+        "90ef8476a328de37",
+        "181d0c4b0dc14b9f",
+        "45e9e9dc332e3680",
+        "06ee0b88f6239322",
+        "286f5ecf57a2d6eb",
+        "2913aa7b9ef3edc6",
+        "3b4419c76b3c4f62",
+        "cf6c871a6b6d7a09",
+        "a8e424a58e004ebe",
+        "774e595864fcc6d2",
+        "1594a79848b159bb",
+        "1b5e619a7652aca3",
+        "3d0cac8f7fd64693",
     ];
     assert_eq!(hashes(), pinned);
 }

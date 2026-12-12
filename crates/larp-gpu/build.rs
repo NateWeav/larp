@@ -22,6 +22,12 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=d3d12ma");
     spirv();
+    // The directory line covers files added or removed; these name the files
+    // compiled below and the header both of them include, so an edit of one
+    // reruns the build even where a directory timestamp would not.
+    println!("cargo:rerun-if-changed=d3d12ma/D3D12MemAlloc.cpp");
+    println!("cargo:rerun-if-changed=d3d12ma/D3D12MemAlloc.h");
+    println!("cargo:rerun-if-changed=d3d12ma/shim.cpp");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
@@ -158,7 +164,7 @@ const PASSES: &[Pass] = &[
         "rt_decode",
         &[HEADER, "hlsl/rt_decode.hlsl"],
         &[
-            (Arg::Constants(4), "triangles"),
+            (Arg::Constants(5), "triangles"),
             (Arg::Address, "ib"),
             (Arg::Address, "outb"),
         ],
@@ -275,7 +281,7 @@ const PASSES: &[Pass] = &[
         &[HEADER, "hlsl/planes.hlsl"],
         "texel",
         Stage::Pixel,
-        &[(Arg::Table, "views"), (Arg::Constants(3), "exposure_mul")],
+        &[(Arg::Table, "views"), (Arg::Constants(4), "exposure_mul")],
         1,
     ),
     // The overlay's blend: both stages see both parameters (its root signature's visibility is all); the vertex stage
