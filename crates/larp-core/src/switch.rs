@@ -20,14 +20,19 @@ use std::ffi::OsStr;
 /// call reads the variable again and warns again, so a caller that needs a
 /// fixed answer caches it.
 pub fn on(name: &str) -> bool {
-    value_on(name, std::env::var_os(name).as_deref())
+    on_or(name, false)
+}
+
+pub fn on_or(name: &str, default: bool) -> bool {
+    value_on(name, std::env::var_os(name).as_deref(), default)
 }
 
 /// Read a switch from a value already read, as [`on`] does; `name` is only
 /// for the warning.
-fn value_on(name: &str, value: Option<&OsStr>) -> bool {
+fn value_on(name: &str, value: Option<&OsStr>, default: bool) -> bool {
     match said(value) {
-        Said::Unset | Said::Off => false,
+        Said::Unset => default,
+        Said::Off => false,
         Said::On => true,
         Said::Unknown(value) => {
             tracing::warn!("{name}: {value:?} is not a switch word, read as on; use 1 or 0");
@@ -184,7 +189,7 @@ mod tests {
         assert_eq!(said_str("\"\"0\"\""), Said::Unknown(OsStr::new("\"\"0\"\"")));
         assert_eq!(said_str("\"garbage\""), Said::Unknown(OsStr::new("\"garbage\"")));
         assert!(
-            !value_on("LARP_TEST", Some(OsStr::new("\"0\""))),
+            !value_on("LARP_TEST", Some(OsStr::new("\"0\"")), false),
             "\"0\" (quoted) reads as off, not as an unknown word read as on"
         );
     }
@@ -201,7 +206,7 @@ mod tests {
                 "{bytes:?} is not text, so it is no switch word"
             );
             assert!(
-                !value_on("LARP_TEST", Some(value)),
+                !value_on("LARP_TEST", Some(value), false),
                 "{bytes:?} reads as off, not as an unknown word read as on"
             );
         }
@@ -221,7 +226,7 @@ mod tests {
                 "{wide:?} is not text, so it is no switch word"
             );
             assert!(
-                !value_on("LARP_TEST", Some(&value)),
+                !value_on("LARP_TEST", Some(&value), false),
                 "{wide:?} reads as off, not as an unknown word read as on"
             );
         }
@@ -229,12 +234,22 @@ mod tests {
 
     #[test]
     fn on_reads_unset_and_off_words_as_off_and_anything_else_as_on() {
-        let on = |value: Option<&str>| value_on("LARP_TEST", value.map(OsStr::new));
+        let on = |value: Option<&str>| value_on("LARP_TEST", value.map(OsStr::new), false);
         assert!(!on(None), "unset");
         assert!(!on(Some("0")), "\"0\", the documented off");
         assert!(!on(Some("")), "empty");
         assert!(on(Some("1")), "\"1\"");
         assert!(on(Some("garbage")), "an unknown word reads as on");
+    }
+
+    #[test]
+    fn default_on_accepts_padded_and_quoted_off_switches() {
+        let on = |value: Option<&str>| value_on("LARP_TEST", value.map(OsStr::new), true);
+        assert!(on(None));
+        assert!(on(Some("1 ")));
+        for value in ["0 ", " \"0\" ", "OFF", "False", "no", ""] {
+            assert!(!on(Some(value)), "{value:?}");
+        }
     }
 
     #[test]
