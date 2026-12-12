@@ -224,9 +224,9 @@ fn the_dxil_of_hand_built_modules_is_unchanged() {
         let p = random(&mut rng, 3, 0);
         h.update(&build(&p).finish());
     }
-    // (made by upstream's DXIL writer alone, origin/release/amd-v1.2.4, with
-    // these programs: the SPIR-V writer beside it changes none of its bytes)
-    assert_eq!(&h.finalize().to_hex()[..16], "cc18240a0484a94d");
+    // Upstream 3c5225dc's DXIL writer with and without the fork's empty-edge pass.
+    let expected = if crate::emit::join_edges() { "1360a683c9f6822a" } else { "1b7a16d38eb693cf" };
+    assert_eq!(&h.finalize().to_hex()[..16], expected);
 }
 
 /// Runs the random programs that end on the host's Vulkan driver and

@@ -65,7 +65,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, ID3D12GraphicsCommandList,
-    ID3D12Resource,
+    ID3D12Device, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R16G16B16A16_FLOAT};
 use windows::Win32::Graphics::Dxgi::IDXGISwapChain;
@@ -105,39 +105,6 @@ struct CreateDesc {
 struct CreateVersion {
     header: Header,
     version: u32,
-}
-
-/// `ffxOverrideVersion`.
-#[repr(C)]
-struct OverrideVersion {
-    header: Header,
-    id: u64,
-}
-
-/// The version id `LARP_FSR_FG_VERSION` asks for (`3.1`, `4.0`, `3.1.6`: the first version
-/// the runtime offers whose name holds it), if it names one the card has. `None`: the
-/// runtime picks the newest, as without the switch.
-fn pinned_version(library: ffx::Library) -> Option<(u64, String)> {
-    static PINNED: std::sync::OnceLock<Option<(u64, String)>> = std::sync::OnceLock::new();
-    PINNED
-        .get_or_init(|| {
-            let asked = std::env::var("LARP_FSR_FG_VERSION").ok()?.trim().to_owned();
-            if asked.is_empty() || asked.eq_ignore_ascii_case("default") {
-                return None;
-            }
-            let offered = ffx::versions(library, ffx::CREATE_FRAMEGENERATION);
-            let found = offered.iter().find(|(_, name)| name.contains(asked.as_str())).cloned();
-            match &found {
-                Some((_, name)) => tracing::info!(asked, version = %name, "FSR frame generation: version pinned by LARP_FSR_FG_VERSION"),
-                None => tracing::warn!(
-                    asked,
-                    offered = ?offered.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>(),
-                    "FSR frame generation: LARP_FSR_FG_VERSION names no version the card offers; the newest is taken"
-                ),
-            }
-            found
-        })
-        .clone()
 }
 
 /// `ffxConfigureDescFrameGeneration`.
@@ -330,27 +297,25 @@ impl Context {
         flags: u32,
     ) -> Result<Context, String> {
         let api = ffx::api(library).ok_or("no FidelityFX runtime")?;
-        let backend = ffx::backend().ok_or("no host device")?;
-        let device = crate::host::host().and_then(|host| larp_vk::vendor::vulkan_device(&host.device));
-        Self::make_on(api, library, backend, device.as_deref(), size, format, render, flags)
+        let host = crate::host::host().ok_or("no host device")?;
+        Self::make_on(api, library, &host.device, size, format, render, flags)
     }
 
-    /// [`Context::make`] by runtime `api` on `backend`. On the Vulkan
-    /// backend (whose device `vulkan` is) the card's support of the format
+    /// [`Context::make`] by runtime `api` on `device`. On the Vulkan
+    /// backend the card's support of the format
     /// the runtime's passes store to and load from is checked first.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn make_on(
         api: &'static ffx::Api,
         library: ffx::Library,
-        backend: ffx::Backend,
-        vulkan_device: Option<&larp_vk::Device>,
+        device: &ID3D12Device,
         size: [u32; 2],
         format: DXGI_FORMAT,
         render: [u32; 2],
         flags: u32,
     ) -> Result<Context, String> {
+        let backend = ffx::Backend::of(device);
         let vulkan = backend.is_vulkan();
-        if vulkan && vulkan_device.is_some_and(|d| !larp_vk::vendor::amd::frame_generation_format(d)) {
+        if larp_vk::vendor::vulkan_device(device).is_some_and(|card| !larp_vk::vendor::amd::frame_generation_format(&card)) {
             return Err(
                 "the card's Vulkan driver cannot load storage images of R16G16B16A16_UNORM, which FSR frame generation                  requires (frame-interpolation-swap-chain.md, Limitations)"
                     .to_owned(),
@@ -360,7 +325,7 @@ impl Context {
         // pinned version if any (`LARP_FSR_FG_VERSION`), the backend.
         let create = |pin: Option<u64>| -> (u32, ffx::Context) {
             let mut backend = backend;
-            let mut over = OverrideVersion { header: Header { kind: ffx::OVERRIDE_VERSION, next: backend.header() }, id: pin.unwrap_or(0) };
+            let mut over = ffx::OverrideVersion { header: Header { kind: ffx::OVERRIDE_VERSION, next: backend.header() }, version_id: pin.unwrap_or(0) };
             let after: *mut Header = if pin.is_some() { &mut over.header } else { backend.header() };
             let mut version = CreateVersion { header: Header { kind: ffx::CREATE_FRAMEGENERATION_VERSION, next: after }, version: HEADERS_VERSION };
             let mut desc = CreateDesc {
@@ -376,17 +341,21 @@ impl Context {
             let result = ffx::sdk(|| unsafe { (api.create)(&mut handle, &mut desc.header, std::ptr::null()) });
             (result, handle)
         };
-        // AMD's runtime only: DittoSR's answers no version query.
-        let pinned = if matches!(library, ffx::Library::Amd) { pinned_version(library) } else { None };
-        let (mut result, mut handle) = create(pinned.as_ref().map(|(id, _)| *id));
-        if pinned.is_some() && (result != OK || handle.is_null()) {
-            // The pin refused: the runtime's own pick, as without the switch.
-            tracing::warn!(result, "FSR frame generation: the pinned version was refused; made with the newest instead");
-            (result, handle) = create(None);
-        }
-        if result != OK || handle.is_null() {
-            return Err(format!("the context could not be made (FidelityFX {result})"));
-        }
+        let offered = if library == ffx::Library::Amd {
+            ffx::versions_on(api, device, ffx::CREATE_FRAMEGENERATION)
+        } else {
+            Vec::new()
+        };
+        let requested = std::env::var("LARP_FSR_FG_VERSION").ok();
+        let pinned = resolve_fg_version_override(library, requested.as_deref(), &offered);
+        let mut handle = create_fg_context_with_fallback(library, pinned.as_ref(), &offered, |override_id| {
+            let (result, h) = create(override_id);
+            if result != OK || h.is_null() {
+                Err(format!("the context could not be made (FidelityFX {result})"))
+            } else {
+                Ok(h)
+            }
+        })?;
         // (DittoSR's own context answers no version query.)
         let provider = ffx::provider_of(api, &mut handle).unwrap_or_else(|| match library {
             ffx::Library::Amd => "?".to_owned(),
@@ -614,5 +583,208 @@ fn vk_swap_chain(swap_chain: *mut c_void) -> *mut c_void {
     }
 }
 
+fn parse_version_tuple(name: &str) -> Vec<u32> {
+    name.trim()
+        .split('.')
+        .map(|part| part.chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse::<u32>().unwrap_or(0))
+        .collect()
+}
+
+fn version_matches(requested: &str, offered: &str) -> bool {
+    let req = requested.trim();
+    let off = offered.trim();
+    if req.is_empty() {
+        return false;
+    }
+    off.eq_ignore_ascii_case(req)
+        || (off.len() > req.len()
+            && off.get(..req.len()).is_some_and(|p| p.eq_ignore_ascii_case(req))
+            && off.as_bytes().get(req.len()) == Some(&b'.'))
+}
+
+/// Resolves `LARP_FSR_FG_VERSION` against AMD's offered frame-generation providers.
+/// Ignored on non-AMD runtimes (e.g. DittoSR).
+fn resolve_fg_version_override(
+    library: ffx::Library,
+    requested: Option<&str>,
+    offered: &[(u64, String)],
+) -> Option<(u64, String)> {
+    if library != ffx::Library::Amd {
+        return None;
+    }
+    let req = requested.map(str::trim).filter(|s| !s.is_empty())?;
+    let best = offered
+        .iter()
+        .filter(|(_, name)| version_matches(req, name))
+        .max_by(|(_, a), (_, b)| parse_version_tuple(a).cmp(&parse_version_tuple(b)))
+        .cloned();
+    if let Some((id, name)) = best {
+        tracing::info!(requested = req, selected = %name, id, "FSR frame generation: LARP_FSR_FG_VERSION selected provider");
+        Some((id, name))
+    } else {
+        let list = offered.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>().join(", ");
+        tracing::warn!(
+            requested = req,
+            offered = %list,
+            "FSR frame generation: LARP_FSR_FG_VERSION matched no offered provider; using runtime default"
+        );
+        None
+    }
+}
+
+/// Returns older offered AMD FG providers in descending version order, skipping
+/// the highest (default) provider already tried by an unpinned create call.
+fn fallback_fg_providers(offered: &[(u64, String)]) -> Vec<(u64, String)> {
+    if offered.len() <= 1 {
+        return Vec::new();
+    }
+    let mut sorted = offered.to_vec();
+    sorted.sort_by(|(_, a), (_, b)| parse_version_tuple(b).cmp(&parse_version_tuple(a)));
+    sorted.into_iter().skip(1).collect()
+}
+
+/// Attempts context creation with either a pinned `LARP_FSR_FG_VERSION` provider
+/// (retrying once unpinned on failure) or the runtime default (automatically
+/// falling back to older offered AMD FG providers on creation failure).
+fn create_fg_context_with_fallback<T, F>(
+    library: ffx::Library,
+    pinned: Option<&(u64, String)>,
+    offered: &[(u64, String)],
+    mut try_create: F,
+) -> Result<T, String>
+where
+    F: FnMut(Option<u64>) -> Result<T, String>,
+{
+    if library != ffx::Library::Amd {
+        return try_create(None);
+    }
+    if let Some((id, name)) = pinned {
+        match try_create(Some(*id)) {
+            Ok(ctx) => return Ok(ctx),
+            Err(err) => {
+                tracing::warn!(
+                    provider = %name,
+                    id,
+                    %err,
+                    "FSR frame generation: pinned LARP_FSR_FG_VERSION provider failed; retrying unpinned"
+                );
+                return try_create(None);
+            }
+        }
+    }
+    match try_create(None) {
+        Ok(ctx) => Ok(ctx),
+        Err(first_err) => {
+            let fallbacks = fallback_fg_providers(offered);
+            if fallbacks.is_empty() {
+                return Err(first_err);
+            }
+            tracing::warn!(
+                err = %first_err,
+                "FSR frame generation: default provider failed context creation; trying older offered providers"
+            );
+            let mut last_err = first_err;
+            for (id, name) in fallbacks {
+                match try_create(Some(id)) {
+                    Ok(ctx) => {
+                        tracing::info!(
+                            provider = %name,
+                            id,
+                            "FSR frame generation: fallback provider succeeded"
+                        );
+                        return Ok(ctx);
+                    }
+                    Err(err) => {
+                        tracing::warn!(provider = %name, id, %err, "FSR frame generation: fallback provider failed");
+                        last_err = err;
+                    }
+                }
+            }
+            Err(last_err)
+        }
+    }
+}
+
 #[cfg(test)]
 mod on_hosts;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_fg_version_override_picks_newest_matching_amd_provider() {
+        let offered = vec![
+            (1, "2.3.4".to_owned()),
+            (2, "3.1.4".to_owned()),
+            (3, "3.1.6".to_owned()),
+            (4, "4.0.1".to_owned()),
+            (5, "4.1.2".to_owned()),
+        ];
+
+        assert_eq!(
+            resolve_fg_version_override(ffx::Library::Amd, Some("3.1"), &offered),
+            Some((3, "3.1.6".to_owned()))
+        );
+        assert_eq!(
+            resolve_fg_version_override(ffx::Library::Amd, Some("4"), &offered),
+            Some((5, "4.1.2".to_owned()))
+        );
+        assert_eq!(
+            resolve_fg_version_override(ffx::Library::Amd, Some("4.0.1"), &offered),
+            Some((4, "4.0.1".to_owned()))
+        );
+        // Must not match "3.1" against "3.10.0" or unknown prefix
+        assert_eq!(
+            resolve_fg_version_override(ffx::Library::Amd, Some("3.1"), &[(9, "3.10.0".to_owned())]),
+            None
+        );
+        assert_eq!(
+            resolve_fg_version_override(ffx::Library::Amd, Some("9.9"), &offered),
+            None
+        );
+        // Non-AMD runtimes ignore LARP_FSR_FG_VERSION
+        assert_eq!(
+            resolve_fg_version_override(ffx::Library::Ditto, Some("3.1"), &offered),
+            None
+        );
+    }
+
+    #[test]
+    fn create_fg_context_falls_back_from_default_to_older_providers_in_order() {
+        let offered = vec![
+            (10, "2.3.4".to_owned()),
+            (30, "4.0.1".to_owned()),
+            (20, "3.1.6".to_owned()),
+        ];
+        let mut tried = Vec::new();
+        let res = create_fg_context_with_fallback(ffx::Library::Amd, None, &offered, |ov| {
+            tried.push(ov);
+            match ov {
+                None => Err("FidelityFX 6".to_owned()),
+                Some(20) => Ok("ctx-3.1.6"),
+                other => Err(format!("unexpected {other:?}")),
+            }
+        });
+        assert_eq!(res.as_deref(), Ok("ctx-3.1.6"));
+        // Default (None) failed -> tried 3.1.6 (id 20) next and succeeded.
+        assert_eq!(tried, vec![None, Some(20)]);
+    }
+
+    #[test]
+    fn create_fg_context_pinned_override_retries_unpinned_on_failure() {
+        let offered = vec![(20, "3.1.6".to_owned()), (30, "4.0.1".to_owned())];
+        let pinned = (30, "4.0.1".to_owned());
+        let mut tried = Vec::new();
+        let res = create_fg_context_with_fallback(ffx::Library::Amd, Some(&pinned), &offered, |ov| {
+            tried.push(ov);
+            match ov {
+                Some(30) => Err("FidelityFX 6".to_owned()),
+                None => Ok("ctx-default"),
+                _ => Err("other".to_owned()),
+            }
+        });
+        assert_eq!(res.as_deref(), Ok("ctx-default"));
+        assert_eq!(tried, vec![Some(30), None]);
+    }
+}

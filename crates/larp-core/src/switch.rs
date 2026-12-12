@@ -3,9 +3,15 @@
 //!
 //! The switch words: `1`, `on`, `true` and `yes` turn a switch on; `0`,
 //! `off`, `false`, `no` and an empty value turn it off. Any other value turns
-//! the switch on, with a warning. A word variable ([`word`]) takes one of the
-//! words its reader lists. Both ignore case, and surrounding whitespace,
-//! which cmd keeps: `set LARP_X=0 && ...` stores `"0 "`.
+//! the switch on, with a warning -- except a value that is not text at all,
+//! which reads as off with a warning rather than being lossily decoded into
+//! an unknown word (a lossy decode can only substitute U+FFFD, so it could
+//! never decode into an on word; it only flipped non-text off values on).
+//! A word variable ([`word`]) takes one of the words its reader lists. Both
+//! ignore case, and surrounding whitespace, which cmd keeps:
+//! `set LARP_X=0 && ...` stores `"0 "`. A switch also ignores one pair of
+//! surrounding double quotes (`set LARP_X="0"` stores `"0"`), as the config
+//! paths in [`crate::config`] do.
 
 use std::ffi::OsStr;
 
@@ -14,18 +20,27 @@ use std::ffi::OsStr;
 /// call reads the variable again and warns again, so a caller that needs a
 /// fixed answer caches it.
 pub fn on(name: &str) -> bool {
-    value_on(name, std::env::var_os(name).as_deref())
+    on_or(name, false)
+}
+
+pub fn on_or(name: &str, default: bool) -> bool {
+    value_on(name, std::env::var_os(name).as_deref(), default)
 }
 
 /// Read a switch from a value already read, as [`on`] does; `name` is only
 /// for the warning.
-fn value_on(name: &str, value: Option<&OsStr>) -> bool {
+fn value_on(name: &str, value: Option<&OsStr>, default: bool) -> bool {
     match said(value) {
-        Said::Unset | Said::Off => false,
+        Said::Unset => default,
+        Said::Off => false,
         Said::On => true,
         Said::Unknown(value) => {
             tracing::warn!("{name}: {value:?} is not a switch word, read as on; use 1 or 0");
             true
+        }
+        Said::NonUtf8(value) => {
+            tracing::warn!("{name}: {value:?} is not Unicode text, read as off; use 1 or 0");
+            false
         }
     }
 }
@@ -55,6 +70,18 @@ pub fn word_in<'a>(name: &str, value: Option<&OsStr>, words: &[&'a str]) -> Opti
     found
 }
 
+/// Read an opt-in switch that is enabled only by `word`. The usual off words
+/// disable it; case and surrounding whitespace are ignored, and unknown
+/// values are ignored with a warning.
+pub fn exact_on(name: &str, word: &str) -> bool {
+    exact_on_in(name, std::env::var_os(name).as_deref(), word)
+}
+
+fn exact_on_in(name: &str, value: Option<&OsStr>, word: &str) -> bool {
+    let accepted = [word, "0", "off", "false", "no"];
+    word_in(name, value, &accepted).is_some_and(|found| found.eq_ignore_ascii_case(word))
+}
+
 /// What a switch's raw value says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Said<'a> {
@@ -62,6 +89,23 @@ enum Said<'a> {
     Off,
     On,
     Unknown(&'a OsStr),
+    /// The value is not text (`to_str` failed: invalid UTF-8, or on
+    /// Windows unpaired surrogates). Kept apart from [`Said::Unknown`] so
+    /// [`value_on`] can read it as off: a lossy decode of e.g. `0\xFF`
+    /// (`"0\u{FFFD}"`) is no switch word either, and reading that as on
+    /// flipped an off value on.
+    NonUtf8(&'a OsStr),
+}
+
+/// One pair of surrounding double quotes gone, and the spaces inside them:
+/// `set LARP_X="0"` stores `"0"` (as the config paths do, in
+/// [`crate::config`]). An unpaired quote is left alone.
+fn unquoted_once(value: &str) -> &str {
+    let value = value.trim();
+    value
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+        .map_or(value, str::trim)
 }
 
 /// Classify a switch's raw value (see the module docs).
@@ -69,7 +113,10 @@ fn said(value: Option<&OsStr>) -> Said<'_> {
     let Some(value) = value else {
         return Said::Unset;
     };
-    match value.to_string_lossy().trim().to_ascii_lowercase().as_str() {
+    let Some(text) = value.to_str() else {
+        return Said::NonUtf8(value);
+    };
+    match unquoted_once(text).to_ascii_lowercase().as_str() {
         "1" | "on" | "true" | "yes" => Said::On,
         "" | "0" | "off" | "false" | "no" => Said::Off,
         _ => Said::Unknown(value),
@@ -78,7 +125,7 @@ fn said(value: Option<&OsStr>) -> Said<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Said, said, value_on, word_in};
+    use super::{Said, exact_on_in, said, value_on, word_in};
     use std::ffi::OsStr;
 
     fn said_str(value: &str) -> Said<'_> {
@@ -112,7 +159,7 @@ mod tests {
 
     #[test]
     fn other_values_are_unknown() {
-        for value in ["2", "00", "offline", "disabled", "\"0\""] {
+        for value in ["2", "00", "offline", "disabled", "\"0", "0\"", "\""] {
             assert_eq!(
                 said_str(value),
                 Said::Unknown(OsStr::new(value)),
@@ -122,13 +169,106 @@ mod tests {
     }
 
     #[test]
+    fn one_pair_of_surrounding_double_quotes_is_ignored() {
+        // `set LARP_X="0"` stores `"0"`; the quotes are not part of the word.
+        for value in ["\"0\"", "\"off\"", " \"0\" ", "\" 0 \"", "\"\"", "\"NO\""] {
+            assert_eq!(
+                said_str(value),
+                Said::Off,
+                "{value:?} should be an off word once its quotes are gone"
+            );
+        }
+        for value in ["\"1\"", "\"yes\"", " \"1\" "] {
+            assert_eq!(
+                said_str(value),
+                Said::On,
+                "{value:?} should be an on word once its quotes are gone"
+            );
+        }
+        // Only one pair goes: a second pair is part of the value.
+        assert_eq!(said_str("\"\"0\"\""), Said::Unknown(OsStr::new("\"\"0\"\"")));
+        assert_eq!(said_str("\"garbage\""), Said::Unknown(OsStr::new("\"garbage\"")));
+        assert!(
+            !value_on("LARP_TEST", Some(OsStr::new("\"0\"")), false),
+            "\"0\" (quoted) reads as off, not as an unknown word read as on"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn on_reads_a_value_that_is_not_utf8_as_off() {
+        use std::os::unix::ffi::OsStrExt;
+        for bytes in [&b"0\xFF"[..], b"\xFF", b"0\xFF1"] {
+            let value = OsStr::from_bytes(bytes);
+            assert_eq!(
+                said(Some(value)),
+                Said::NonUtf8(value),
+                "{bytes:?} is not text, so it is no switch word"
+            );
+            assert!(
+                !value_on("LARP_TEST", Some(value), false),
+                "{bytes:?} reads as off, not as an unknown word read as on"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn on_reads_a_value_that_is_not_utf16_text_as_off() {
+        use std::os::windows::ffi::OsStringExt;
+        // `0` with a lone surrogate in it, a lone surrogate alone, and
+        // `0`, a lone surrogate, `1`.
+        for wide in [&[0x30, 0xD800][..], &[0xD800][..], &[0x30, 0xD800, 0x31][..]] {
+            let value = std::ffi::OsString::from_wide(wide);
+            assert_eq!(
+                said(Some(&value)),
+                Said::NonUtf8(&value),
+                "{wide:?} is not text, so it is no switch word"
+            );
+            assert!(
+                !value_on("LARP_TEST", Some(&value), false),
+                "{wide:?} reads as off, not as an unknown word read as on"
+            );
+        }
+    }
+
+    #[test]
     fn on_reads_unset_and_off_words_as_off_and_anything_else_as_on() {
-        let on = |value: Option<&str>| value_on("LARP_TEST", value.map(OsStr::new));
+        let on = |value: Option<&str>| value_on("LARP_TEST", value.map(OsStr::new), false);
         assert!(!on(None), "unset");
         assert!(!on(Some("0")), "\"0\", the documented off");
         assert!(!on(Some("")), "empty");
         assert!(on(Some("1")), "\"1\"");
         assert!(on(Some("garbage")), "an unknown word reads as on");
+    }
+
+    #[test]
+    fn default_on_accepts_padded_and_quoted_off_switches() {
+        let on = |value: Option<&str>| value_on("LARP_TEST", value.map(OsStr::new), true);
+        assert!(on(None));
+        assert!(on(Some("1 ")));
+        for value in ["0 ", " \"0\" ", "OFF", "False", "no", ""] {
+            assert!(!on(Some(value)), "{value:?}");
+        }
+    }
+
+    #[test]
+    fn exact_on_only_accepts_its_word_and_trims_cmd_padding() {
+        let on = |value: Option<&str>| exact_on_in("LARP_TEST", value.map(OsStr::new), "1");
+        assert!(on(Some("1")));
+        assert!(on(Some(" 1 ")));
+        for value in [
+            None,
+            Some(""),
+            Some("0 "),
+            Some("off"),
+            Some("false"),
+            Some("true"),
+            Some("yes"),
+            Some("2"),
+        ] {
+            assert!(!on(value), "{value:?} must not enable an exact-word switch");
+        }
     }
 
     const WORDS: &[&str] = &["fast", "title", "free"];

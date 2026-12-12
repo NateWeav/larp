@@ -33,14 +33,14 @@
 //! | `card_compare` | compute | 6 constants b0, SRV t0, UAV u0, UAV u1 | [`crate::host::card_compare_pipeline`] | `Host::card_before` (host.rs) |
 //! | `card_fetch` | compute | 8 constants b0, SRV t0, UAV u0, u1, u2 | [`crate::host::card_fetch_pipeline`] | `Host::card_before` (host.rs) |
 //! | `clamp` | compute | 6 constants b0, SRV t0, t1, UAV u0, u1 | [`crate::indirect::make_with`] | `indirect::record_check`, `record_passes` |
-//! | `rt_decode`, `rt_positions` | compute | 4 constants b0, SRV t0, UAV u0 | [`crate::rt`]'s `pass` | `rt.rs` |
+//! | `rt_decode`, `rt_positions` | compute | 5 / 4 constants b0, SRV t0, UAV u0 | [`crate::rt`]'s `pass` | `rt.rs` |
 //! | `rt_instances` | compute | 4 constants b0, SRV t0-t2, UAV u0-u2 | [`crate::rt`]'s `pass` | `rt.rs` |
 //! | `rt_triangles` | compute | 16 constants b0, SRV t0-t2, UAV u0 | [`crate::rt`]'s `pass` | `rt.rs` |
 //! | `rt_copy` | compute | 4 constants b0, UAV u0 | [`crate::rt`]'s `pass` | `rt.rs` |
 //! | `mvfg_pass0`-`7` | compute | 16 constants b0, table (t0-t5, u0-u9), sampler s0 | [`crate::mvfg::pipelines`] | `mvfg::Context::generate`, `mvfg::interface` |
 //! | `nis_sdr`, `nis_hdr` | compute | 28 constants b0, table (t0, u0), sampler s0 | [`crate::sharpen::pipeline`] | `sharpen::record` |
 //! | `depth_plane_vs`, `depth_plane_steps_ps`, `depth_plane_floats_ps` | vertex, pixel | table (t0), pixel | [`crate::host::plane_pipeline`] | `host::record_plane_pass` |
-//! | `planes_vs`, `planes_ps` | vertex, pixel | table (t0), 3 constants b0, sampler s0, pixel | [`crate::planes::pipeline`] | `planes::record` |
+//! | `planes_vs`, `planes_ps` | vertex, pixel | table (t0), 4 constants b0, sampler s0, pixel | [`crate::planes::pipeline`] | `planes::record` |
 //! | `overlay_vs`, `overlay_ps` | vertex, pixel | 8 constants b0, SRV t0, all (inside the DXBC) | [`crate::overlay::blend::make`] | `overlay`'s `blend::draw` |
 
 use std::borrow::Cow;
@@ -61,6 +61,11 @@ include!(concat!(env!("OUT_DIR"), "/own_spirv.rs"));
 /// The SPIR-V module of the pass `name` (a key of the table above), as built in; an error naming it, and why this
 /// build has no SPIR-V passes, where it has none.
 pub(crate) fn spirv(name: &str) -> windows::core::Result<&'static [u8]> {
+    spirv_detail(name)
+        .map_err(|why| windows::core::Error::new(windows::Win32::Foundation::E_NOTIMPL, why))
+}
+
+fn spirv_detail(name: &str) -> Result<&'static [u8], String> {
     if let Some((_, module)) = MODULES.iter().find(|(n, _)| *n == name) {
         return Ok(module);
     }
@@ -69,9 +74,8 @@ pub(crate) fn spirv(name: &str) -> windows::core::Result<&'static [u8]> {
         Built::NoCompiler(why) => format!("it was built without them ({why})"),
         Built::Failed(why) => format!("it was built without them ({why})"),
     };
-    Err(windows::core::Error::new(
-        windows::Win32::Foundation::E_NOTIMPL,
-        format!("the pass `{name}` has no SPIR-V for the Vulkan host in this build: {why}"),
+    Err(format!(
+        "the pass `{name}` has no SPIR-V for the Vulkan host in this build: {why}"
     ))
 }
 

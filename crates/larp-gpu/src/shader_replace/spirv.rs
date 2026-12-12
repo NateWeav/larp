@@ -67,6 +67,7 @@ fn string(words: &[u32]) -> String {
 
 // The opcodes, storage classes and decorations read here (the SPIR-V specification, 3.x).
 const OP_CAPABILITY: u32 = 17;
+const CAP_FLOAT16: u32 = 9;
 const CAP_RAY_QUERY: u32 = 4472;
 const OP_ENTRY_POINT: u32 = 15;
 const OP_MEMBER_NAME: u32 = 6;
@@ -176,6 +177,7 @@ pub struct Module {
     pub io_types: Vec<(Io, String)>,
     /// It traces ray queries (`RayQueryKHR`).
     pub ray_queries: bool,
+    pub float16: bool,
     pub notes: Notes,
 }
 
@@ -197,7 +199,10 @@ pub fn read(words: &[u32]) -> Result<Module, String> {
     for &(at, n) in &list {
         let i = &words[at..at + n];
         match i[0] & 0xffff {
-            OP_CAPABILITY if n >= 2 => m.ray_queries |= i[1] == CAP_RAY_QUERY,
+            OP_CAPABILITY if n >= 2 => {
+                m.ray_queries |= i[1] == CAP_RAY_QUERY;
+                m.float16 |= i[1] == CAP_FLOAT16;
+            }
             OP_ENTRY_POINT if n >= 4 => {
                 m.stage = match i[1] {
                     0 => Some(Stage::Vertex),

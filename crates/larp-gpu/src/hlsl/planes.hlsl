@@ -1,8 +1,8 @@
 // The display planes drawn into the window's back buffer (crate::planes). Root signature (crate::planes, Pass::new):
-// one table of t0, then 3 constants at b0, and the static sampler s0, all seen by the pixel stage.
+// one table of t0, then 4 constants at b0, and the static sampler s0, all seen by the pixel stage.
 #define VIEWS LARP_ONE(views, Texture2D<float4>, plane, t0, 0, sampled_float4)
 #define PARAMS \
-    LARP_MEMBER(float, exposure_mul) LARP_MEMBER(float, paper_white_nits) LARP_MEMBER(uint, flags)
+    LARP_MEMBER(float, exposure_mul) LARP_MEMBER(float, paper_white_nits) LARP_MEMBER(uint, flags) LARP_MEMBER(float, bar_u_scale)
 #define ROOT \
     LARP_TABLE(views, VIEWS) \
     LARP_SAMPLER(stretch, s0, 0) \
@@ -32,7 +32,28 @@ float3 linear_to_pq(float3 nits) {
     return pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 78.84375);
 }
 float4 texel(Corner c) : SV_Target {
-    float4 col = plane.Sample(stretch, c.uv);
+    // bar_u_scale != 0: a 16:9 interface plane over a native output of
+    // another aspect, drawn over the whole width. The plane's 16:9 area is
+    // the middle: on a taller output (16:10) its sides are cropped; on a
+    // wider one (21:9, 32:9), past it only the rows that are opaque black at
+    // both of the plane's edges (a cinematic's bars) go on, so the bars span
+    // the output (issue #1266). A row black at one edge only is left out, so
+    // a dark texel at one edge cannot paint a line across that side.
+    float2 uv = c.uv;
+    if (bar_u_scale != 0.0) {
+        uv.x = (uv.x - 0.5) * bar_u_scale + 0.5;
+    }
+    float4 col = plane.Sample(stretch, saturate(uv));
+    if (uv.x < 0.0 || uv.x > 1.0) {
+        float4 l = plane.SampleLevel(stretch, float2(0.0, uv.y), 0);
+        float4 r = plane.SampleLevel(stretch, float2(1.0, uv.y), 0);
+        float a = min(l.a, r.a);
+        float m = max(max(l.r, max(l.g, l.b)), max(r.r, max(r.g, r.b)));
+        if (a < 0.90 || m > 0.03) {
+            discard;
+        }
+        col = float4(0.0, 0.0, 0.0, a);
+    }
     // flags & 2: SDR UI plane over HDR10 PQ back buffer
     if ((flags & 2u) != 0u) {
         float3 lin709 = pow(saturate(col.rgb), 2.2);
